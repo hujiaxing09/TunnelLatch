@@ -166,6 +166,15 @@ impl Panel {
             on,
         );
         // Enter submits, except where a slip would cut or free a connection.
+        // egui also reports Enter on a focused button as a click, so that has
+        // to be refused as well. The mouse and Space remain deliberate choices.
+        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        let clicked = if danger && enter {
+            response.clicked_by(PointerButton::Primary)
+        } else {
+            response.clicked()
+        };
+        // A held key must not run from one dialog into the next.
         let enter = on
             && !danger
             && ui.memory(|m| m.focused().is_none())
@@ -182,7 +191,6 @@ impl Panel {
                     )
                 })
             });
-        let clicked = response.clicked();
         if let Some(reason) = job.err().or(self.busy.then_some(BUSY)) {
             response.on_hover_text(reason);
         }

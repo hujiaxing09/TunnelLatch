@@ -621,6 +621,67 @@ fn enter_confirms_only_harmless_dialogs_and_f5_refreshes() {
     assert!(matches!(press(&mut panel, Key::F5), Some(Action::Refresh)));
 }
 
+/// egui turns Enter on a focused button into a click, so the default button
+/// rule alone does not protect the dangerous ones.
+#[test]
+fn enter_never_confirms_danger_even_with_the_button_focused() {
+    let path = r"C:\Apps\Browser\Browser.exe";
+    let main = fixture().report.groups.unwrap().remove(0).main;
+    let edit =
+        |command: String| Dialog::Confirm("title".into(), "text".into(), Action::Edit(command));
+    // Open a dialog, walk to the button with Tab and press one key on it.
+    let run = |dialog: Dialog, tabs: usize, key: Key| {
+        let ctx = Context::default();
+        style::fonts(&ctx).unwrap();
+        let mut panel = fixture();
+        panel.dialog = Some(dialog);
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, vec![]);
+        }
+        let mut send = |key, pressed, repeat| {
+            // A submitted or closed dialog must not receive further keys.
+            if panel.next.is_none() && panel.dialog.is_some() {
+                let event = Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&ctx, &mut panel, vec![event]);
+            }
+        };
+        for _ in 0..tabs {
+            send(Key::Tab, true, false);
+            send(Key::Tab, false, false);
+        }
+        // Holding the key repeats it.
+        send(key, true, false);
+        send(key, true, true);
+        send(key, false, false);
+        (panel.next.is_some(), panel.dialog.is_some())
+    };
+    let cases: [(&dyn Fn() -> Dialog, bool); 6] = [
+        (&|| edit("disable".into()), true),
+        (&|| edit(format!("remove-path {path}")), true),
+        (
+            &|| edit(format!("remove-family {path}|C:\\child.exe")),
+            true,
+        ),
+        (&|| Dialog::End(main.clone()), true),
+        (&|| edit(format!("add {path}")), false),
+        (&|| edit("select id auto".into()), false),
+    ];
+    for (n, (open, danger)) in cases.into_iter().enumerate() {
+        // Space submits only from the confirm button, which proves the focus.
+        let tabs = (1..12)
+            .find(|&tabs| run(open(), tabs, Key::Space).0)
+            .expect("the confirm button cannot be reached by keyboard");
+        let (submitted, kept) = run(open(), tabs, Key::Enter);
+        assert_eq!((submitted, kept), (!danger, danger), "case {n}");
+    }
+}
+
 #[test]
 fn a_click_beside_a_dialog_keeps_choices_made_in_it() {
     let ctx = Context::default();
