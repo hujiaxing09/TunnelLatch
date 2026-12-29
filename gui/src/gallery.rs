@@ -245,6 +245,74 @@ fn grouped_fixture() -> Panel {
     panel
 }
 
+fn multiple_families() -> Panel {
+    let mut panel = grouped_fixture();
+    let s = panel.report.policy.as_mut().unwrap();
+    for (i, count) in [(0, 5), (1, 2)] {
+        let children = s
+            .families
+            .as_mut()
+            .unwrap()
+            .entry(s.paths[i].clone())
+            .or_default();
+        for n in 0..count {
+            let path = format!(r"C:\Tools\App{i}\bin{n}\helper.exe");
+            s.paths.push(path.clone());
+            children.push(path);
+        }
+    }
+    panel
+}
+
+#[test]
+fn protection_groups_collapse_after_add_and_toggle_independently() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = multiple_families();
+    let paths = panel.report.policy.as_ref().unwrap().paths.clone();
+    panel.expanded.insert(paths[0].to_lowercase());
+    frame(&ctx, &mut panel, vec![]);
+    let first = pos2(710., 453.);
+    let second = pos2(710., 536.);
+    // The second row is another application, even with six saved children above it.
+    click(&ctx, &mut panel, second);
+    assert!(panel.expanded_families.contains(&paths[1]));
+    click(&ctx, &mut panel, first);
+    assert_eq!(panel.expanded_families.len(), 2);
+    click(&ctx, &mut panel, first);
+    assert!(!panel.expanded_families.contains(&paths[0]));
+    assert_eq!(panel.expanded.len(), 1);
+    assert!(panel.page == Page::Home && panel.next.is_none());
+
+    let mut report = panel.report.clone();
+    report.groups.clear();
+    panel.receive(
+        Update {
+            report: report.clone(),
+            reply: None,
+        },
+        None,
+    );
+    assert!(panel.expanded_families.contains(&paths[1]));
+    let s = report.policy.as_mut().unwrap();
+    let child = r"C:\Added\helper.exe".to_owned();
+    s.paths.push(child.clone());
+    s.families
+        .as_mut()
+        .unwrap()
+        .get_mut(&paths[1])
+        .unwrap()
+        .push(child);
+    panel.receive(
+        Update {
+            report,
+            reply: Some(Ok(String::new())),
+        },
+        None,
+    );
+    assert!(panel.expanded_families.is_empty());
+}
+
 #[test]
 fn protection_center_confirms_one_child_or_the_exact_group() {
     let root = r"C:\Apps\Browser\Browser.exe";
@@ -257,6 +325,9 @@ fn protection_center_confirms_one_child_or_the_exact_group() {
         style::fonts(&ctx).unwrap();
         let mut panel = grouped_fixture();
         frame(&ctx, &mut panel, vec![]);
+        if command.starts_with("remove-path ") {
+            click(&ctx, &mut panel, pos2(710., 453.));
+        }
         click(&ctx, &mut panel, pos);
         assert!(
             matches!(panel.dialog, Some(Dialog::Confirm(_,detail,Action::Edit(cmd))) if cmd == command && detail.contains(child)),
@@ -349,8 +420,16 @@ impl eframe::App for Gallery {
         if self.2 == 0 {
             self.0 = fixture();
             match self.1 {
-                0 => self.0 = grouped_fixture(),
-                1 => self.0.dark = true,
+                0 => {
+                    self.0 = grouped_fixture();
+                    self.0
+                        .expanded_families
+                        .insert(self.0.report.groups[0].main.path.clone());
+                }
+                1 => {
+                    self.0 = multiple_families();
+                    self.0.dark = true;
+                }
                 2 => {
                     self.0.page = Page::Processes;
                     self.0

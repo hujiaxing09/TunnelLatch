@@ -445,6 +445,8 @@ impl Panel {
         }
         for path in s.roots() {
             let r = rect(ui, 75.);
+            let members = s.members(path).filter(|m| !m.is_empty());
+            let right = r.right_center();
             let p = ui.painter();
             panel(p, r, c);
             tile(
@@ -454,7 +456,7 @@ impl Panel {
                 path,
                 38.,
             );
-            let area = slot(r, 70., 284.);
+            let area = slot(r, 70., if members.is_some() { 396. } else { 284. });
             line(
                 p,
                 area.translate(vec2(0., -11.)),
@@ -470,13 +472,35 @@ impl Panel {
                 .iter()
                 .find(|g| g.root == path.to_lowercase());
             let count = group.map_or(0, |g| 1 + g.others.len() - g.unlisted());
-            let members = s.members(path).filter(|m| !m.is_empty());
             let waiting = s.group_waiting(path);
             let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
             if hit(ui, area, true).on_hover_text(hint).clicked() {
                 self.page = Page::Processes;
             }
-            let right = r.right_center();
+            if let Some(children) = members {
+                let open = self.expanded_families.contains(path);
+                if button(
+                    ui,
+                    center(right - vec2(337., 0.), 100., 30.),
+                    &format!("子程序 {}", children.len()),
+                    if open { "\u{E70D}" } else { "\u{E76C}" },
+                    Kind::Soft,
+                    true,
+                )
+                .on_hover_text(if open {
+                    "收起子程序"
+                } else {
+                    "展开已加入保护的子程序"
+                })
+                .clicked()
+                {
+                    if open {
+                        self.expanded_families.remove(path);
+                    } else {
+                        self.expanded_families.insert(path.clone());
+                    }
+                }
+            }
             let color = if waiting {
                 c.amber
             } else if count > 0 {
@@ -486,7 +510,7 @@ impl Panel {
             };
             p_marker(
                 ui.painter(),
-                right - vec2(249., 0.),
+                right - vec2(266., 0.),
                 if waiting {
                     "待退出".into()
                 } else if count > 0 {
@@ -559,8 +583,14 @@ impl Panel {
                     Action::Edit(command),
                 ));
             }
+            if !self.expanded_families.contains(path) {
+                continue;
+            }
             for child in members.into_iter().flatten() {
                 let row = rect(ui, 52.);
+                if !ui.is_rect_visible(row) {
+                    continue;
+                }
                 let p = ui.painter();
                 let left = row.left_center();
                 p.rect_filled(slot(row, 30., 0.), 10, c.card);

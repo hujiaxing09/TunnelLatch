@@ -40,6 +40,7 @@ struct Panel {
     brand: Option<TextureHandle>,
     icons: app_icon::Icons,
     expanded: std::collections::HashSet<String>,
+    expanded_families: std::collections::HashSet<String>,
     picker: Option<picker::Picker>,
     page: Page,
     report: Report,
@@ -149,6 +150,15 @@ impl Panel {
             self.expanded
                 .retain(|key| r.groups.iter().any(|g| g.root == *key));
         }
+        // Saved groups can outlive every running instance. Keep their UI
+        // state separate and collapse a group when new children are added.
+        self.expanded_families.retain(|root| {
+            let old = self.report.policy.as_ref().and_then(|s| s.members(root));
+            let new = r.policy.as_ref().and_then(|s| s.members(root));
+            old.zip(new).is_some_and(|(old, new)| {
+                !new.is_empty() && new.iter().all(|child| old.contains(child))
+            })
+        });
         self.report = r;
         if processes_changed && self.picker.is_none() {
             self.prune_icons();
