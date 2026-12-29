@@ -30,7 +30,7 @@ ShowUninstDetails show
 Var StartupBox
 Var StartupArg
 
-!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择本机固定磁盘上的专用空目录。配置和日志会保存在该目录中。若上级目录可被其他用户修改，请选择系统盘上的新路径。安装器会在此创建指向 Program Files 下受保护目录的联接。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择本机固定磁盘上的专用空目录。配置和日志会保存在该目录中。若普通权限的程序可以修改上级目录，请选择系统盘上的新路径。安装器会在此创建指向 Program Files 下受保护目录的联接。"
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom Options OptionsLeave
 !insertmacro MUI_PAGE_INSTFILES
@@ -96,7 +96,7 @@ Section
     nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Install.ps1" -InstallDir "$INSTDIR" -SetupVersion "${VERSION}" $StartupArg'
     Pop $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "安装失败，请查看安装详情。若回滚中止，请保留安装目录并检查服务状态。" /SD IDOK
+        MessageBox MB_ICONSTOP "安装失败，请查看安装详情。若提示回滚未完成，请先在 Windows 设置中卸载，再重新安装。" /SD IDOK
         Abort
     ${EndIf}
 SectionEnd
@@ -125,7 +125,7 @@ Section "Uninstall"
     nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Uninstall.ps1" -RemoveProtection -InstallDir "$INSTDIR"'
     Pop $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "卸载失败，请查看详情。请确认已从托盘退出程序，再重试。" /SD IDOK
+        MessageBox MB_ICONSTOP "卸载未完成，请查看详情。请确认已从托盘退出程序，处理提示的问题后再次卸载即可继续。" /SD IDOK
         Abort
     ${EndIf}
 SectionEnd

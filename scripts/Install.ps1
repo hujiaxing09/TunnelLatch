@@ -8,24 +8,47 @@ $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adminis
 if (!$CheckOnly -and !$elevated) {
     throw 'Installation requires an elevated administrator session.'
 }
-function Test-InstallParent([IO.DirectoryInfo] $Parent) {
-    # A service executable must not be replaceable by renaming its parent.
+# Accept write access for SYSTEM, Administrators and TrustedInstaller only. The
+# installing account is not trusted: its unelevated processes use the same SID.
+function Test-ProtectedAcl([Security.AccessControl.FileSystemSecurity] $Acl, [switch] $Contents) {
     $sid = [Security.Principal.SecurityIdentifier]
-    $trusted = 'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',
-        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $acl = Get-Acl -LiteralPath $Parent.FullName
-    $unsafeRights = [Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
-    if ($acl.GetOwner($sid).Value -notin $trusted) {
-        return $false
-    }
-    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
-        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
-            !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-            ($rule.FileSystemRights -band $unsafeRights)) {
+    $trusted = 'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $rights = 'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    if ($Contents) { $rights += ',WriteData,AppendData,WriteAttributes,WriteExtendedAttributes' }
+    # An ACE can also hold unmapped GENERIC_ALL and GENERIC_WRITE bits.
+    $unsafe = [int][Security.AccessControl.FileSystemRights]$rights -bor 0x50000000
+    $ownerLimited = $false
+    foreach ($rule in $Acl.GetAccessRules($true, $true, $sid)) {
+        if ($rule.AccessControlType -ne 'Allow' -or
+            ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        # OWNER RIGHTS replaces the implicit right of an owner to change the ACL.
+        if ($rule.IdentityReference.Value -eq 'S-1-3-4') { $ownerLimited = $true }
+        if ($rule.IdentityReference.Value -notin $trusted -and ([int]$rule.FileSystemRights -band $unsafe)) {
             return $false
         }
     }
-    return $true
+    $owner = $Acl.GetOwner($sid)
+    return $ownerLimited -or ($owner -and $owner.Value -in $trusted)
+}
+
+function New-ProtectedFolder([string] $Path) {
+    # Apply the ACL while creating the folder. Setting it afterwards would let
+    # another process keep a handle opened with the inherited rights.
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm(
+        'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)(A;;0x1200a9;;;BU)')
+    if (Test-Path -LiteralPath $Path) { throw "Folder appeared during setup: $Path" }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $null = [IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path)
+    } else {
+        $null = [IO.Directory]::CreateDirectory($Path, $acl)
+    }
+    # CreateDirectory also succeeds for a folder created by someone else.
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        !(Test-ProtectedAcl (Get-Acl -LiteralPath $Path) -Contents) -or (Get-ChildItem -LiteralPath $Path -Force)) {
+        throw "Cannot protect the installation folder: $Path"
+    }
 }
 
 function Get-InstallFolder([string] $Path) {
@@ -39,13 +62,14 @@ function Get-InstallFolder([string] $Path) {
         throw 'The service needs a fixed local NTFS or ReFS volume.'
     }
     $dir = [IO.DirectoryInfo]::new($full)
-    $trusted = $true
+    $weak = $null
     while ($dir) {
         if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Choose a location without junctions or symbolic links: $dir"
         }
         if ($dir.Exists -and $dir.FullName -ne $full) {
-            if (!(Test-InstallParent $dir)) { $trusted = $false }
+            # A service executable must not be replaceable by renaming its parent.
+            if (!(Test-ProtectedAcl (Get-Acl -LiteralPath $dir.FullName))) { $weak = $dir.FullName }
             if ($dir.FullName -eq [Environment]::GetFolderPath('ProgramFiles')) { break }
         }
         $dir = $dir.Parent
@@ -54,14 +78,14 @@ function Get-InstallFolder([string] $Path) {
         (!(Test-Path -LiteralPath $full -PathType Container) -or (Get-ChildItem -LiteralPath $full -Force))) {
         throw "The destination is not empty. Choose a new folder: $full"
     }
-    if ($trusted) { return $full }
+    if (!$weak) { return $full }
 
     # Never let SCM, the login task or the uninstaller execute through a
     # user-replaceable parent. Publish a directory junction for access only.
     $safe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TunnelLatch'
     if ($full -eq $safe -or $drive.Name -ne [IO.Path]::GetPathRoot($safe) -or
         [IO.Directory]::Exists($full) -or ![IO.Directory]::Exists([IO.Path]::GetDirectoryName($full))) {
-        throw "Choose a protected folder or a new path in an existing system drive folder: $full"
+        throw "Standard processes can replace $weak. Choose a protected folder or a new path in an existing system drive folder: $full"
     }
     return Get-InstallFolder $safe
 }
@@ -97,6 +121,63 @@ function Test-OrphanedPoc($Service, $Task, [string] $ShortcutTarget, [string] $D
     if ($Task -and (@($Task.Actions).Count -ne 1 -or $Task.Actions.Execute -ne $oldUi -or
         $Task.Actions.Arguments -ne '--tray' -or $Task.State -eq 'Running')) { return $false }
     return $true
+}
+
+function Stop-TunnelService {
+    # Disabled also cancels a restart that SCM has already scheduled.
+    Set-Service -Name TunnelLatch -StartupType Disabled
+    $service = Get-Service -Name TunnelLatch
+    try {
+        for ($i = 0; $i -lt 35 -and $service.Status -eq 'StartPending'; $i++) {
+            Start-Sleep -Seconds 1
+            $service.Refresh()
+        }
+        if ($service.Status -ne 'Stopped') {
+            Stop-Service -Name TunnelLatch
+            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        }
+    } finally {
+        $service.Dispose()
+    }
+}
+
+# Restart after 5 and 30 seconds, then every 2 minutes. An hour without a
+# failure starts over. The flag covers a service that reports an error and
+# stops. A requested stop always reports success and is never restarted.
+function Set-ServiceRecovery {
+    & $sc failure TunnelLatch reset= 3600 actions= restart/5000/restart/30000/restart/120000 | Out-Host
+    if ($LASTEXITCODE) { throw 'Cannot configure service recovery.' }
+    & $sc failureflag TunnelLatch 1 | Out-Host
+    if ($LASTEXITCODE) { throw 'Cannot configure service recovery for reported errors.' }
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch'
+    if ((Get-ItemPropertyValue -LiteralPath $key -Name FailureActionsOnNonCrashFailures) -ne 1 -or
+        !(Get-ItemPropertyValue -LiteralPath $key -Name FailureActions)) {
+        throw 'Service recovery settings were not saved.'
+    }
+}
+
+function Remove-InstallFile([string] $Path) {
+    # Virus scanners and exiting processes hold new files for a moment.
+    for ($i = 1; Test-Path -LiteralPath $Path -PathType Leaf; $i++) {
+        try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        catch {
+            if ($i -ge 10) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
+# Undo every independent step even if one fails. A failed required step ends
+# the rollback: the older steps would remove files that it still needs.
+function Invoke-Rollback($Steps) {
+    while ($Steps.Count) {
+        $undoStep = $Steps.Pop()
+        try { & $undoStep.Action | Out-Host }
+        catch {
+            "$($undoStep.Name): $_"
+            if ($undoStep.Required) { return }
+        }
+    }
 }
 
 function Set-TunnelLatchImage([string] $ImagePath, [string] $DisplayName) {
@@ -158,34 +239,45 @@ if ($CheckOnly) {
 }
 
 $sc = "$env:SystemRoot\System32\sc.exe"
-$undo = [Collections.Generic.Stack[scriptblock]]::new()
+$undo = [Collections.Generic.Stack[object]]::new()
+function Add-Undo([string] $Name, [scriptblock] $Action, [switch] $Required) {
+    $undo.Push([pscustomobject]@{ Name = $Name; Action = $Action; Required = [bool]$Required })
+}
 try {
     if (Test-Path -LiteralPath $folder) {
+        # Recreate a selected empty folder. A handle opened by another process
+        # would otherwise keep its old rights after the ACL is replaced.
         $oldAcl = Get-Acl -LiteralPath $folder
-        $undo.Push({ Set-Acl -LiteralPath $folder -AclObject $oldAcl })
-    } else {
-        New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
-        $undo.Push({ [IO.Directory]::Delete($folder, $false) })
+        [IO.Directory]::Delete($folder, $false)
+        Add-Undo 'Selected folder' {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            Set-Acl -LiteralPath $folder -AclObject $oldAcl
+        }
     }
-    # Recheck newly created ancestors and the empty destination before locking it down.
+    $missing = @()
+    for ($dir = [IO.DirectoryInfo]::new($folder); $dir -and !$dir.Exists; $dir = $dir.Parent) {
+        $missing = @($dir.FullName) + $missing
+    }
+    $created = [Collections.Generic.Stack[string]]::new()
+    Add-Undo 'Installation folder' {
+        while ($created.Count) { [IO.Directory]::Delete($created.Peek(), $false); $null = $created.Pop() }
+    }
+    foreach ($path in $missing) {
+        New-ProtectedFolder $path
+        $created.Push($path)
+    }
+    # Recheck every ancestor and the empty destination after creating them.
     if ((Get-InstallFolder $folder) -ne $folder) { throw 'Parent permissions changed during setup.' }
-    # Replace explicit write grants too, including on a selected empty folder.
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)')
-    Set-Acl -LiteralPath $folder -AclObject $acl
-    if (Get-ChildItem -LiteralPath $folder -Force) { throw 'Destination changed during installation.' }
-    New-Item -ItemType Directory -Path $logDir | Out-Null
-    $undo.Push({
+    Add-Undo 'Installed files' {
         foreach ($name in ($files + @('Uninstall.ps1','Uninstall.exe','THIRD_PARTY.txt','policy.toml','worker.lock','policy.tmp'))) {
-            $item = Join-Path $folder $name
-            if (Test-Path -LiteralPath $item -PathType Leaf) { Remove-Item -LiteralPath $item -Force }
+            Remove-InstallFile (Join-Path $folder $name)
         }
         foreach ($name in 'install.log','events.log','previous.log','ui.log','ui-previous.log') {
-            $item = Join-Path $logDir $name
-            if (Test-Path -LiteralPath $item -PathType Leaf) { Remove-Item -LiteralPath $item -Force }
+            Remove-InstallFile (Join-Path $logDir $name)
         }
-        [IO.Directory]::Delete($logDir, $false)
-    })
+        if ([IO.Directory]::Exists($logDir)) { [IO.Directory]::Delete($logDir, $false) }
+    }
+    New-Item -ItemType Directory -Path $logDir | Out-Null
     $installLog = Join-Path $logDir 'install.log'
     Set-Content -LiteralPath $installLog -Encoding UTF8 -Value "$(Get-Date -Format o) Install $SetupVersion in $folder. Location: $location. Repair PoC: $repair"
     foreach ($file in $files) {
@@ -204,54 +296,23 @@ try {
         }
     }
     foreach ($name in $desktopFiles) {
-        & "$env:SystemRoot\System32\icacls.exe" (Join-Path $folder $name) /grant:r '*S-1-5-32-545:RX'
+        & "$env:SystemRoot\System32\icacls.exe" (Join-Path $folder $name) /grant:r '*S-1-5-32-545:RX' | Out-Host
         if ($LASTEXITCODE) { throw "Cannot set read/execute permission on $name" }
     }
     Set-Content -LiteralPath (Join-Path $folder 'policy.toml') -Encoding ASCII -Value @(
         'version = 1', 'enabled = false', 'apps = []'
     )
-    $image = '"' + (Join-Path $folder 'tlservice.exe') + '"'
-    if ($repair) {
-        Write-Output 'Repairing orphaned TunnelLatch (PoC) registration.'
-        Set-TunnelLatchImage $image 'TunnelLatch'
-    } else {
-        New-Service -Name TunnelLatch -BinaryPathName $image -DisplayName 'TunnelLatch' -StartupType Automatic -DependsOn 'BFE' | Out-Null
-    }
-    $undo.Push({
-        Stop-Service -Name TunnelLatch
-        # A fresh, disabled policy creates no persistent rules. Keep recovery
-        # tools if unexpected policy is present instead of erasing it.
-        & $ctl check-clean
-        if ($LASTEXITCODE) { throw 'Cannot verify clean WFP state.' }
-        if ($repair) {
-            Set-TunnelLatchImage $oldService.PathName $oldService.DisplayName
-        } else {
-            & $sc delete TunnelLatch
-            if ($LASTEXITCODE) { throw 'Service removal failed.' }
+    foreach ($item in @(Get-Item -LiteralPath $folder,$logDir -Force) + @(Get-ChildItem -LiteralPath $folder -File -Force)) {
+        if (!(Test-ProtectedAcl (Get-Acl -LiteralPath $item.FullName) -Contents)) {
+            throw "Standard processes can modify $($item.FullName)"
         }
-    })
-    if ((Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch' -Name ImagePath) -ne $image) {
-        throw 'Unexpected registered service path.'
     }
-    Start-Service -Name TunnelLatch
-    & (Join-Path $folder 'tlctl.exe') status
-    if ($LASTEXITCODE -ne 0) { throw 'Service status check failed.' }
     $ui = Join-Path $folder 'TunnelLatch.exe'
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-    $shortcut.TargetPath = $ui
-    $shortcut.WorkingDirectory = $folder
-    $undo.Push({
-        if ($oldLink) { [IO.File]::WriteAllBytes($link, $oldLink) }
-        elseif (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
-    })
-    $shortcut.Save()
     if ($SetupVersion) {
-        if ($location -ne $folder) {
-            New-InstallJunction $location $folder
-            $undo.Push({ Remove-InstallJunction $location $folder })
-        }
+        # Register before the service. If rollback cannot remove the service,
+        # the uninstaller stays available in Windows Settings.
+        Add-Undo 'Uninstall entry' { if (Test-Path -LiteralPath $arp) { Remove-Item -LiteralPath $arp } }
         New-Item -Path $arp | Out-Null
-        $undo.Push({ Remove-Item -LiteralPath $arp })
         Set-ItemProperty -LiteralPath $arp -Name DisplayName -Value 'TunnelLatch (Standard)'
         Set-ItemProperty -LiteralPath $arp -Name DisplayVersion -Value $SetupVersion
         Set-ItemProperty -LiteralPath $arp -Name DisplayIcon -Value $ui
@@ -260,6 +321,51 @@ try {
         Set-ItemProperty -LiteralPath $arp -Name UninstallString -Value ('"' + (Join-Path $folder 'Uninstall.exe') + '"')
         Set-ItemProperty -LiteralPath $arp -Name NoModify -Value 1 -Type DWord
         Set-ItemProperty -LiteralPath $arp -Name NoRepair -Value 1 -Type DWord
+    }
+    $image = '"' + (Join-Path $folder 'tlservice.exe') + '"'
+    Add-Undo 'Service' -Required {
+        $service = Get-Service -Name TunnelLatch -ErrorAction SilentlyContinue
+        if ($service) { Stop-TunnelService }
+        # A fresh, disabled policy creates no persistent rules. Keep recovery
+        # tools if unexpected policy is present instead of erasing it.
+        & $ctl check-clean
+        if ($LASTEXITCODE) { throw 'Cannot verify clean WFP state.' }
+        if ($repair) {
+            # Recovery settings may remain. They have no effect on a service
+            # whose executable is missing.
+            Set-TunnelLatchImage $oldService.PathName $oldService.DisplayName
+            Set-Service -Name TunnelLatch -StartupType Automatic
+        } elseif ($service) {
+            & $sc delete TunnelLatch
+            # Not installed, or already marked for deletion.
+            if ($LASTEXITCODE -notin 0,1060,1072) { throw 'Service removal failed.' }
+        }
+    }
+    if ($repair) {
+        Write-Output 'Repairing orphaned TunnelLatch (PoC) registration.'
+        Set-TunnelLatchImage $image 'TunnelLatch'
+    } else {
+        New-Service -Name TunnelLatch -BinaryPathName $image -DisplayName 'TunnelLatch' -StartupType Automatic -DependsOn 'BFE' | Out-Null
+    }
+    if ((Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch' -Name ImagePath) -ne $image) {
+        throw 'Unexpected registered service path.'
+    }
+    Start-Service -Name TunnelLatch
+    & (Join-Path $folder 'tlctl.exe') status
+    if ($LASTEXITCODE -ne 0) { throw 'Service status check failed.' }
+    # Only after a good start, so a broken install is not restarted by SCM.
+    Set-ServiceRecovery
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $shortcut.TargetPath = $ui
+    $shortcut.WorkingDirectory = $folder
+    Add-Undo 'Start menu shortcut' {
+        if ($oldLink) { [IO.File]::WriteAllBytes($link, $oldLink) }
+        elseif (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
+    }
+    $shortcut.Save()
+    if ($SetupVersion -and $location -ne $folder) {
+        New-InstallJunction $location $folder
+        Add-Undo 'Folder junction' { Remove-InstallJunction $location $folder }
     }
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute $ui -Argument '--tray' -WorkingDirectory $folder
@@ -270,10 +376,9 @@ try {
     Register-ScheduledTask -Force:([bool]$oldTask) -TaskName 'TunnelLatch UI' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
 } catch {
     $failure = $_
-    try {
-        while ($undo.Count) { & ($undo.Pop()) }
-    } catch {
-        throw "Install failed: $failure Rollback stopped: $_ Inspect $folder and use the recovery tools before retrying."
+    $problems = @(Invoke-Rollback $undo)
+    if ($problems) {
+        throw "Install failed: $failure Rollback incomplete: $($problems -join '; ') Inspect $folder, then run the uninstaller before retrying."
     }
     throw $failure
 }

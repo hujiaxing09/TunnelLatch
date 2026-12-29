@@ -1,16 +1,67 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
+# Every step can be repeated. A failed run keeps the recovery tools, this script
+# and the entry in Windows Settings until everything else has been removed.
 [CmdletBinding()]
 param([switch] $RemoveProtection, [string] $InstallDir)
 $ErrorActionPreference = 'Stop'
 if (!$RemoveProtection) { throw 'This removes the persistent deny rules and local policy. Specify -RemoveProtection to continue.' }
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell.' }
+
+function Stop-TunnelService {
+    # Disabled also cancels a restart that SCM has already scheduled.
+    Set-Service -Name TunnelLatch -StartupType Disabled
+    $service = Get-Service -Name TunnelLatch
+    try {
+        for ($i = 0; $i -lt 35 -and $service.Status -eq 'StartPending'; $i++) {
+            Start-Sleep -Seconds 1
+            $service.Refresh()
+        }
+        if ($service.Status -ne 'Stopped') {
+            Stop-Service -Name TunnelLatch
+            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        }
+    } finally {
+        $service.Dispose()
+    }
+}
+
+function Remove-InstallFile([string] $Path) {
+    # Virus scanners and exiting processes hold files for a moment.
+    for ($i = 1; Test-Path -LiteralPath $Path -PathType Leaf; $i++) {
+        try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        catch {
+            if ($i -ge 10) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
+function Remove-InstallJunction([string] $Path, [string] $Target) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item.LinkType -eq 'Junction' -and @($item.Target)[0] -eq $Target) {
+        [IO.Directory]::Delete($Path, $false)
+    }
+}
+
+$failures = [Collections.Generic.List[string]]::new()
+function Invoke-Step([string] $StepName, [scriptblock] $StepAction) {
+    try { & $StepAction } catch { $failures.Add("${StepName}: $_") }
+}
+
+# Get-ItemPropertyValue ignores -ErrorAction for a missing value in 5.1.
+function Get-RegistryValue([string] $Key, [string] $ValueName) {
+    $item = Get-ItemProperty -LiteralPath $Key -ErrorAction SilentlyContinue
+    if ($item) { $item.$ValueName }
+}
+
 $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch'
-$location = Get-ItemPropertyValue -LiteralPath $arp -Name InstallLocation -ErrorAction SilentlyContinue
-$registered = Get-ItemPropertyValue -LiteralPath $arp -Name RuntimeDirectory -ErrorAction SilentlyContinue
+$serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch'
+$location = Get-RegistryValue $arp InstallLocation
+$registered = Get-RegistryValue $arp RuntimeDirectory
 if (!$registered) { $registered = $location }
 if (!$InstallDir) {
-    $image = Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch' -Name ImagePath -ErrorAction SilentlyContinue
+    $image = Get-RegistryValue $serviceKey ImagePath
     $InstallDir = if ($registered) { $registered }
         elseif ($image -match '^"([a-z]:\\.+)\\tlservice\.exe"$') { $Matches[1] }
         else { Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TunnelLatch' }
@@ -19,78 +70,109 @@ $folder = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 if (($registered -and $registered -ne $folder) -or $folder -notmatch '^[a-z]:\\.') {
     throw 'Uninstaller path does not match the installation.'
 }
-$dir = Get-Item -LiteralPath $folder
-if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+$dir = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+if ($dir -and (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
     throw 'Unexpected installation path.'
 }
-$recovery = Join-Path $folder 'tlrecover.exe'
 $ui = Join-Path $folder 'TunnelLatch.exe'
 if (Get-Process -Name TunnelLatch,tlprobe -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $ui,(Join-Path $folder 'tlprobe.exe') }) {
     throw 'Close the TunnelLatch window (or exit from the tray) and tlprobe before uninstalling.'
 }
-$files = 'TunnelLatch.exe','THIRD_PARTY.txt'
-if (-not (Test-Path -LiteralPath $recovery -PathType Leaf)) { throw 'Restore the recovery tool first.' }
 if (Test-Path -LiteralPath (Join-Path $folder 'driver-build.json')) {
     throw 'Use the uninstaller that came with the previous installation.'
 }
 $service = Get-Service -Name TunnelLatch -ErrorAction SilentlyContinue
 if ($service) {
-    $path = Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch' -Name ImagePath
-    $expected = '"' + (Join-Path $folder 'tlservice.exe') + '"'
-    if ($path -ne $expected) { throw 'Service image mismatch.' }
-    Stop-Service -Name TunnelLatch -ErrorAction Stop
-    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
     $service.Dispose()
+    $expected = '"' + (Join-Path $folder 'tlservice.exe') + '"'
+    if ((Get-RegistryValue $serviceKey ImagePath) -ne $expected) { throw 'Service image mismatch.' }
 }
-& $recovery cleanup --confirm
-if ($LASTEXITCODE -ne 0) { throw 'Cleanup failed. Service stopped, recovery tool and configuration retained.' }
-& (Join-Path $folder 'tlctl.exe') check-clean
-if ($LASTEXITCODE -ne 0) { throw 'WFP cleanup could not be verified. Files retained.' }
-if ($service) {
-    & "$env:SystemRoot\System32\sc.exe" delete TunnelLatch
-    if ($LASTEXITCODE -ne 0) { throw 'SCM removal failed. Files retained.' }
-}
-$files += 'tlservice.exe','tlprobe.exe','policy.tmp','worker.lock','policy.toml','tlctl.exe','tlrecover.exe'
-$logDir = Join-Path $folder 'log'
-if ((Test-Path -LiteralPath $logDir -PathType Container) -and
-    !((Get-Item -LiteralPath $logDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    foreach ($name in 'install.log','events.log','previous.log','ui.log','ui-previous.log') {
-        $item = Join-Path $logDir $name
-        if (Test-Path -LiteralPath $item -PathType Leaf) { Remove-Item -LiteralPath $item -Force }
-    }
-    if (!(Get-ChildItem -LiteralPath $logDir -Force)) { [IO.Directory]::Delete($logDir, $false) }
-}
-$task = Get-ScheduledTask -TaskName 'TunnelLatch UI' -TaskPath '\' -ErrorAction SilentlyContinue
-if ($task -and $task.Actions.Execute -eq $ui) { $task | Unregister-ScheduledTask -Confirm:$false }
-$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'TunnelLatch.lnk'
-if ((Test-Path -LiteralPath $link) -and ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq $ui)) {
-    Remove-Item -LiteralPath $link
-}
-$prefs = 'HKCU:\Software\TunnelLatch'
-if (Test-Path -LiteralPath $prefs) {
-    Remove-ItemProperty -LiteralPath $prefs -Name Dark,Tray,CloseToTray -ErrorAction SilentlyContinue
-    $key = Get-Item -LiteralPath $prefs
-    if (!$key.ValueCount -and !$key.SubKeyCount) { Remove-Item -LiteralPath $prefs }
-}
-# Keep the uninstaller available if an application file is still in use.
-foreach ($name in ($files + @('Uninstall.exe','Uninstall.ps1'))) {
-    $item = Join-Path $folder $name
-    if (Test-Path -LiteralPath $item -PathType Leaf) { Remove-Item -LiteralPath $item -Force }
-}
-function Remove-InstallJunction([string] $Path, [string] $Target) {
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    if ($item.LinkType -eq 'Junction' -and @($item.Target)[0] -eq $Target) {
-        [IO.Directory]::Delete($Path, $false)
-    }
+# Written once the rules and the service are gone. Only then may a retry
+# continue without the recovery tools. A release package can replace them.
+$state = Join-Path $folder 'uninstall.state'
+$tools = @($folder, $PSScriptRoot) | Where-Object {
+    (Test-Path -LiteralPath (Join-Path $_ 'tlrecover.exe') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $_ 'tlctl.exe') -PathType Leaf)
+} | Select-Object -First 1
+if (!$tools -and ($service -or !(Test-Path -LiteralPath $state -PathType Leaf))) {
+    throw 'Recovery tools are missing. Extract the release package and run its Uninstall.cmd.'
 }
 
-if ($location -and $location -ne $folder) { Remove-InstallJunction $location $folder }
-if (-not (Get-ChildItem -LiteralPath $folder -Force)) {
-    [IO.Directory]::Delete($folder, $false)
-} else {
-    Write-Warning 'Unrecognized files retained in the installation folder.'
+try {
+    if ($service) { Stop-TunnelService }
+    if ($tools) {
+        & (Join-Path $tools 'tlrecover.exe') cleanup --confirm
+        if ($LASTEXITCODE -ne 0) { throw 'Cleanup failed. Service stopped, recovery tool and configuration retained.' }
+        & (Join-Path $tools 'tlctl.exe') check-clean
+        if ($LASTEXITCODE -ne 0) { throw 'WFP cleanup could not be verified. Files retained.' }
+    }
+} catch {
+    # The rules may still be active. Let the service manage them after a reboot.
+    if ($service) { Set-Service -Name TunnelLatch -StartupType Automatic -ErrorAction Continue }
+    throw
 }
-if ($registered -eq $folder) {
-    Remove-Item -LiteralPath $arp
+if ($service) {
+    & "$env:SystemRoot\System32\sc.exe" delete TunnelLatch
+    # Not installed, or already marked for deletion by an earlier attempt.
+    if ($LASTEXITCODE -notin 0,1060,1072) { throw 'SCM removal failed. Files retained.' }
+}
+if ($dir) { Set-Content -LiteralPath $state -Encoding ASCII -Value 'rules and service removed' }
+
+foreach ($name in 'TunnelLatch.exe','THIRD_PARTY.txt','tlservice.exe','tlprobe.exe','policy.tmp','worker.lock','policy.toml') {
+    Invoke-Step $name { Remove-InstallFile (Join-Path $folder $name) }
+}
+if ($tools -and $tools -ne $folder) {
+    Invoke-Step 'Recovery lock' { Remove-InstallFile (Join-Path $tools 'worker.lock') }
+}
+$logDir = Join-Path $folder 'log'
+if ((Test-Path -LiteralPath $logDir -PathType Container) -and
+    !((Get-Item -LiteralPath $logDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    Invoke-Step 'Logs' {
+        foreach ($name in 'install.log','events.log','previous.log','ui.log','ui-previous.log') {
+            Remove-InstallFile (Join-Path $logDir $name)
+        }
+        if (!(Get-ChildItem -LiteralPath $logDir -Force)) { [IO.Directory]::Delete($logDir, $false) }
+    }
+}
+Invoke-Step 'Startup task' {
+    $task = Get-ScheduledTask -TaskName 'TunnelLatch UI' -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($task -and $task.Actions.Execute -eq $ui) { $task | Unregister-ScheduledTask -Confirm:$false }
+}
+Invoke-Step 'Start menu shortcut' {
+    $link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'TunnelLatch.lnk'
+    if ((Test-Path -LiteralPath $link) -and ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq $ui)) {
+        Remove-Item -LiteralPath $link
+    }
+}
+Invoke-Step 'Preferences' {
+    $prefs = 'HKCU:\Software\TunnelLatch'
+    if (Test-Path -LiteralPath $prefs) {
+        Remove-ItemProperty -LiteralPath $prefs -Name Dark,Tray,CloseToTray -ErrorAction SilentlyContinue
+        $key = Get-Item -LiteralPath $prefs
+        if (!$key.ValueCount -and !$key.SubKeyCount) { Remove-Item -LiteralPath $prefs }
+    }
+}
+if ($location -and $location -ne $folder) {
+    Invoke-Step 'Folder junction' { Remove-InstallJunction $location $folder }
+}
+if ($failures.Count) {
+    throw "Protection rules and service removed. Some items remain, the recovery tools were kept. Uninstall again to finish. $($failures -join '; ')"
+}
+
+# Last stage. Settings and Uninstall.ps1 outlive Uninstall.exe, so any failure
+# above this point still leaves a working way to retry.
+foreach ($name in 'tlctl.exe','tlrecover.exe','Uninstall.exe') { Remove-InstallFile (Join-Path $folder $name) }
+if (Test-Path -LiteralPath $arp) { Remove-Item -LiteralPath $arp }
+try {
+    foreach ($name in 'uninstall.state','Uninstall.ps1') { Remove-InstallFile (Join-Path $folder $name) }
+    if ([IO.Directory]::Exists($folder)) {
+        if (Get-ChildItem -LiteralPath $folder -Force) {
+            Write-Warning "Unrecognized files retained in $folder"
+        } else {
+            [IO.Directory]::Delete($folder, $false)
+        }
+    }
+} catch {
+    Write-Warning "TunnelLatch is removed. Delete the remaining folder manually: $folder. $_"
 }
 Write-Output 'TunnelLatch removed.'

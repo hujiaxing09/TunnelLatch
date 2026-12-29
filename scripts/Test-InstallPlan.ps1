@@ -9,12 +9,53 @@ foreach ($name in 'Install.ps1','Uninstall.ps1') {
     if ($name -eq 'Install.ps1') {
         foreach ($node in $ast.EndBlock.Statements) {
             if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Test-InstallParent',
-                    'New-InstallJunction','Remove-InstallJunction') {
+                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Test-ProtectedAcl',
+                    'New-InstallJunction','Remove-InstallJunction','Invoke-Rollback','Remove-InstallFile') {
                 . ([scriptblock]::Create($node.Extent.Text))
             }
         }
     }
+}
+
+# Parent folders, then installed files. The last field is the expected result
+# for each. S-1-5-21-1-2-3-1001 stands for the installing account.
+$system = '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+foreach ($case in @(
+    @("O:BAD:P$system(A;;0x1200a9;;;BU)", $true, $true),
+    @("O:SYD:P$system", $true, $true),
+    @("O:BAD:P$system(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)", $true, $true),
+    # Users may add folders next to ours, but not files into ours.
+    @("O:BAD:P$system(A;;0x4;;;AU)", $true, $false),
+    @("O:BAD:P$system(A;OICIIO;0x1301bf;;;AU)", $true, $true),
+    @("O:BAD:P$system(A;OICI;0x1301bf;;;AU)", $false, $false),
+    @("O:BAD:P$system(A;;0x40;;;BU)", $false, $false),
+    @("O:BAD:P$system(A;;WD;;;BU)", $false, $false),
+    @("O:BAD:P$system(A;;GA;;;WD)", $false, $false),
+    # The unelevated processes of an administrator have this SID as well.
+    @("O:BAD:P$system(A;OICI;FA;;;S-1-5-21-1-2-3-1001)", $false, $false),
+    @("O:S-1-5-21-1-2-3-1001D:P$system", $false, $false),
+    # An owner limited by OWNER RIGHTS cannot change the ACL.
+    @("O:S-1-5-21-1-2-3-1001D:P$system(A;OICI;RC;;;OW)", $true, $true),
+    @("O:S-1-5-21-1-2-3-1001D:P$system(A;OICI;WD;;;OW)", $false, $false)
+)) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm($case[0])
+    if ((Test-ProtectedAcl $acl) -ne $case[1]) { throw "Unexpected parent result: $($case[0])" }
+    if ((Test-ProtectedAcl $acl -Contents) -ne $case[2]) { throw "Unexpected content result: $($case[0])" }
+}
+
+# One failed step must not hide the others. A failed service step keeps files.
+foreach ($required in $false,$true) {
+    $done = [Collections.Generic.List[string]]::new()
+    $steps = [Collections.Generic.Stack[object]]::new()
+    $steps.Push([pscustomobject]@{ Name = 'files'; Required = $false; Action = { $done.Add('files') } })
+    $steps.Push([pscustomobject]@{ Name = 'service'; Required = $required; Action = { throw 'busy' } })
+    $steps.Push([pscustomobject]@{ Name = 'shortcut'; Required = $false; Action = { $done.Add('shortcut'); 'native output' } })
+    $steps.Push([pscustomobject]@{ Name = 'task'; Required = $false; Action = { throw 'denied' } })
+    $problems = @(Invoke-Rollback $steps)
+    if (($problems -join '|') -ne 'task: denied|service: busy') { throw "Unexpected rollback report: $problems" }
+    $expected = if ($required) { 'shortcut' } else { 'shortcut files' }
+    if (($done -join ' ') -ne $expected) { throw "Unexpected rollback steps: $done" }
 }
 
 $folder = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('TunnelLatch Test ' + [guid]::NewGuid())
@@ -69,4 +110,4 @@ foreach ($field in $service.Keys) {
 if (Test-OrphanedPoc $service $task 'other.exe' $folder) { throw 'Foreign shortcut accepted.' }
 $task.Actions.Execute = 'other.exe'
 if (Test-OrphanedPoc $service $task $ui $folder) { throw 'Foreign task accepted.' }
-Write-Output 'Installer path and orphan detection tests passed.'
+Write-Output 'Installer path, permission, rollback and orphan detection tests passed.'
