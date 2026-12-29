@@ -44,13 +44,16 @@ try {
         $hashes[$file] = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
     }
     $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'binaries.json') -Encoding ASCII
-    foreach ($file in 'scripts\Install.cmd','scripts\Uninstall.cmd','scripts\Install.ps1','scripts\Uninstall.ps1','README.md','ARCHITECTURE.md','PLAN.md','TEST_REPORT.md','Cargo.lock') {
+    foreach ($file in 'scripts\Install.cmd','scripts\Uninstall.cmd','scripts\Install.ps1','scripts\Uninstall.ps1','README.md','ARCHITECTURE.md','PLAN.md','TEST_REPORT.md','Cargo.lock','LICENSE') {
         Copy-Item -LiteralPath $file -Destination $stage
     }
     $lab = New-Item -ItemType Directory -Path (Join-Path $stage 'lab')
     Get-ChildItem -LiteralPath 'lab' -File | Where-Object { $_.Extension -in '.py','.md','.txt','.ps1' } |
         Copy-Item -Destination $lab.FullName
+    # The setup program installs this one file, so it starts with our own license.
     $notices = Join-Path $stage 'THIRD_PARTY.txt'
+    Add-Content -LiteralPath $notices -Encoding UTF8 -Value '=== TunnelLatch [Apache-2.0] Copyright 2026 TunnelLatch contributors ==='
+    Get-Content -LiteralPath 'LICENSE' -Raw -Encoding UTF8 | Add-Content -LiteralPath $notices -Encoding UTF8
     foreach ($package in $metadata.packages) {
         if (-not $package.source) { continue }
         Add-Content -LiteralPath $notices -Encoding UTF8 -Value "=== $($package.name) $($package.version) [$($package.license)] ==="
