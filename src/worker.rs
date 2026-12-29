@@ -1,4 +1,5 @@
 use crate::{
+    loopback::Loopback,
     network::{self, Grant},
     pipe,
     policy::{self, Base, Config},
@@ -104,6 +105,74 @@ impl<T> Gate<T> {
     }
 }
 
+/// Loopback permits follow the policy only. Network and power events, which
+/// close the gate above, must not interrupt local connections.
+struct Local<T> {
+    lease: Option<(Vec<Vec<u8>>, Scopes, T)>,
+    issue: String,
+}
+type Scopes = Vec<(usize, Loopback)>;
+impl<T> Local<T> {
+    fn closed() -> Self {
+        Self {
+            lease: None,
+            issue: String::new(),
+        }
+    }
+    fn get(&self) -> Option<&T> {
+        self.lease.as_ref().map(|(_, _, lease)| lease)
+    }
+    fn revoke(&mut self, reason: &str) {
+        if self.lease.take().is_some() {
+            tracing::info!(%reason, "本机回环授权已撤销");
+        }
+    }
+    fn sync(&mut self, ids: &[Vec<u8>], scopes: Scopes, issue: impl FnOnce(&Scopes) -> Result<T>) {
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|(old, current, _)| old == ids && *current == scopes)
+        {
+            return;
+        }
+        self.revoke("重新核对");
+        if scopes.is_empty() {
+            self.issue.clear();
+            return;
+        }
+        match issue(&scopes) {
+            Ok(lease) => {
+                tracing::info!(applications = scopes.len(), "已提交本机回环授权");
+                self.lease = Some((ids.to_vec(), scopes, lease));
+                self.issue.clear();
+            }
+            // Fail closed for loopback only. The tunnel does not depend on it.
+            Err(e) => {
+                let reason = format!("{e:#}");
+                if self.issue != reason {
+                    tracing::warn!(error=%reason, "本机回环保持阻断");
+                }
+                self.issue = reason;
+            }
+        }
+    }
+}
+
+// Same exclusions as the tunnel permit: no unconfirmed identity, no instance
+// that was already running before its image was blocked.
+fn loopback_scopes(config: &Config, base: &Base, waiting: &[usize]) -> Scopes {
+    if !config.enabled || base.issue.is_some() {
+        return Vec::new();
+    }
+    config
+        .apps
+        .iter()
+        .enumerate()
+        .filter(|(i, app)| !app.loopback.is_strict() && !waiting.contains(i))
+        .map(|(i, app)| (i, app.loopback.clone()))
+        .collect()
+}
+
 enum Event {
     Change,
     Stop,
@@ -120,6 +189,10 @@ impl Signals {
         if self.revision.invalidate() {
             let _ = self.tx.send(Event::Change);
         }
+    }
+    /// A requested stop is final, even if the worker fails while stopping.
+    pub fn stopping(&self) -> bool {
+        self.revision.stopping.load(SeqCst)
     }
     pub fn handle(&self, control: ServiceControl) -> bool {
         match control {
@@ -152,6 +225,7 @@ pub struct Worker {
     rx: Receiver<Event>,
     installed: Base,
     waiting: Vec<usize>,
+    local: Local<wfp::Lease>,
 }
 impl Worker {
     pub fn channel() -> (Self, Signals) {
@@ -166,6 +240,7 @@ impl Worker {
                 rx,
                 installed: Base::default(),
                 waiting: Vec::new(),
+                local: Local::closed(),
             },
             signals,
         )
@@ -193,17 +268,47 @@ impl Worker {
         } else if gate.lease.is_some() && !gate.granted(&self.signals.revision) {
             gate.revoke("网络或电源事件");
         }
-        if let Err(e) = gate.audit(|lease| lease.audit(&base.ids)) {
+        if base.ids != self.installed.ids {
+            self.local.revoke("应用身份变更");
+        }
+        let permits = self.loopback_permits();
+        let audit = gate
+            .audit(|lease| lease.audit(&base.ids, &permits))
+            .and_then(|()| match self.local.get() {
+                Some(local) if gate.lease.is_none() => local.audit(&base.ids, &wfp::Permits::new()),
+                _ => Ok(()),
+            });
+        if let Err(e) = audit {
             tracing::error!(error=%e, "策略复核失败，仅修复拒绝，等待下次验证");
+            self.local.revoke("策略复核失败");
             wfp::replace_base(&base.ids)?;
             return Ok(());
         }
         if config.enabled && gate.lease.is_none() {
-            wfp::replace_base(&base.ids)?;
+            wfp::replace_base_keeping(&base.ids, permits)?;
         }
         self.installed = base;
+        self.sync_loopback(gate, config);
         self.check_network(gate, config);
         Ok(())
+    }
+    fn loopback_permits(&self) -> wfp::Permits {
+        self.local
+            .get()
+            .map(|lease| lease.permits().clone())
+            .unwrap_or_default()
+    }
+    fn sync_loopback(&mut self, gate: &Gate<wfp::Lease>, config: &Config) {
+        let scopes = loopback_scopes(config, &self.installed, &self.waiting);
+        let tunnel = gate
+            .lease
+            .as_ref()
+            .map(|(_, _, lease)| lease.permits().clone())
+            .unwrap_or_default();
+        let ids = &self.installed.ids;
+        self.local.sync(ids, scopes, |scopes| {
+            wfp::authorize_loopback(ids, scopes, &tunnel)
+        });
     }
     fn check_network(&self, gate: &mut Gate<wfp::Lease>, config: &Config) {
         if !config.enabled {
@@ -228,7 +333,15 @@ impl Worker {
                     config.source,
                 )
             },
-            |grant, n| wfp::authorize(&self.installed.ids, &self.waiting, grant, || rev.valid(n)),
+            |grant, n| {
+                wfp::authorize(
+                    &self.installed.ids,
+                    &self.waiting,
+                    grant,
+                    &self.loopback_permits(),
+                    || rev.valid(n),
+                )
+            },
         );
         if let Err(e) = result
             && previous != gate.reason
@@ -243,13 +356,20 @@ impl Worker {
         config: &mut Config,
         mut new: Config,
     ) -> Result<()> {
-        gate.revoke("应用保护配置变更");
+        // Existing tunnel connections survive an edit of the loopback mode.
+        if !config.differs_only_in_loopback(&new) {
+            gate.revoke("应用保护配置变更");
+        }
+        self.local.revoke("应用保护配置变更");
         if new.enabled && !config.enabled {
             // Block the saved identities before doing any filesystem probes.
             self.installed.ids = new.ids();
             wfp::replace_base(&self.installed.ids)?;
         }
         let base = new.base();
+        if base.ids != self.installed.ids {
+            gate.revoke("应用身份变更");
+        }
         policy::commit(dir, &self.installed.ids, &mut new, &base)?;
         self.installed = base;
         *config = new;
@@ -259,6 +379,7 @@ impl Worker {
             applications = config.apps.len(),
             "配置已提交"
         );
+        self.sync_loopback(gate, config);
         self.check_network(gate, config);
         Ok(())
     }
@@ -298,6 +419,7 @@ impl Worker {
         });
         let mut gate = Gate::closed();
         self.check_instances(&mut gate, &config);
+        self.sync_loopback(&gate, &config);
         self.check_network(&mut gate, &config);
         ready()?;
         let mode = "标准模式";
@@ -365,6 +487,8 @@ impl Worker {
                             };
                             let mut snapshot = config.snapshot(granted, reason);
                             snapshot.waiting.clone_from(&self.waiting);
+                            snapshot.loopback_granted = self.local.get().is_some();
+                            snapshot.loopback_issue.clone_from(&self.local.issue);
                             if let Some(path) = path {
                                 ensure!(
                                     snapshot.paths.iter().any(|p| p == path),
@@ -409,11 +533,15 @@ impl Worker {
                     for i in &self.waiting {
                         summary.push_str(&format!("{}  仅阻断，等待旧实例退出\n", i + 1));
                     }
+                    if !self.local.issue.is_empty() {
+                        summary.push_str(&format!("本机回环保持阻断  {}\n", self.local.issue));
+                    }
                     let _ = reply.send(Ok(format!("{mode}  {state}  {reason}\n{summary}")));
                 }
             }
         }
         gate.revoke("服务停止");
+        self.local.revoke("服务停止");
         Ok(())
     }
 }
@@ -446,6 +574,125 @@ mod tests {
         assert_eq!(count.get(), 1);
         assert!(gate.reason.contains("missing filter"));
         gate.audit(|_| unreachable!()).unwrap();
+    }
+    #[test]
+    fn loopback_survives_network_loss_but_not_a_policy_change() {
+        let (worker, signals) = Worker::channel();
+        let count = Cell::new(0);
+        let issued = Cell::new(0);
+        let mut local = Local::closed();
+        let ids = vec![vec![1], vec![2]];
+        let scopes = vec![(0, Loopback::Compatible)];
+        let issue = |_: &Scopes| {
+            issued.set(issued.get() + 1);
+            Ok(Token(&count))
+        };
+        local.sync(&ids, scopes.clone(), issue);
+        signals.changed();
+        signals.handle(ServiceControl::PowerEvent(PowerEventParam::Suspend));
+        assert!(!worker.signals.revision.valid(0));
+        local.sync(&ids, scopes.clone(), issue);
+        assert_eq!((issued.get(), count.get()), (1, 0));
+        // The exact identities and ports must match, never only their number.
+        local.sync(&ids, vec![(1, Loopback::Compatible)], issue);
+        assert_eq!((issued.get(), count.get()), (2, 1));
+        local.sync(&[vec![1], vec![3]], vec![(1, Loopback::Compatible)], issue);
+        assert_eq!((issued.get(), count.get()), (3, 2));
+        local.sync(&ids, scopes.clone(), |_| bail!("no condition"));
+        assert!(local.get().is_none() && local.issue.contains("no condition"));
+        assert_eq!(count.get(), 3);
+        local.sync(&ids, scopes, issue);
+        assert!(local.get().is_some() && local.issue.is_empty());
+        local.sync(&ids, vec![], |_| unreachable!());
+        assert!(local.get().is_none());
+        assert_eq!(count.get(), 4);
+    }
+    #[test]
+    fn loopback_excludes_strict_waiting_disabled_and_unconfirmed_apps() {
+        let config: Config = toml::from_str(
+            "version = 1\nenabled = true\n\
+             [interface]\nguid = 'g'\ndescription = 't'\nkind = 53\n\
+             [[apps]]\npath = 'C:\\1.exe'\nid = [1, 0, 0, 0]\n\
+             [[apps]]\npath = 'C:\\2.exe'\nid = [2, 0, 0, 0]\nloopback = 'compatible'\n\
+             [[apps]]\npath = 'C:\\3.exe'\nid = [3, 0, 0, 0]\nloopback = '8080'\n",
+        )
+        .unwrap();
+        let base = Base::default();
+        let picked = |config: &Config, base: &Base, waiting: &[usize]| {
+            loopback_scopes(config, base, waiting)
+                .iter()
+                .map(|(i, _)| *i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(picked(&config, &base, &[]), [1, 2]);
+        assert_eq!(picked(&config, &base, &[1]), [2]);
+        let unconfirmed = Base {
+            issue: Some("changed".into()),
+            ..Base::default()
+        };
+        assert!(picked(&config, &unconfirmed, &[]).is_empty());
+        let off = Config {
+            enabled: false,
+            ..config
+        };
+        assert!(picked(&off, &base, &[]).is_empty());
+    }
+    #[test]
+    #[ignore = "elevated isolated Windows host only, requires TL_TEST_DENY_ONLY=1"]
+    fn isolated_loopback_without_an_adapter() -> Result<()> {
+        ensure!(
+            std::env::var("TL_TEST_DENY_ONLY")? == "1",
+            "test not enabled"
+        );
+        wfp::require_clean()?;
+        ensure!(
+            pipe::service_status()?.is_none(),
+            "run before installing service"
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = wfp::cleanup();
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tl-loopback-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let guard = Cleanup(dir.clone());
+        // An image that is never started, so no instance predates its deny.
+        let exe = dir.join("idle.exe");
+        std::fs::copy(std::env::current_exe()?, &exe)?;
+        let mut config: Config = toml::from_str(
+            "version = 1\nenabled = false\napps = []\n\
+             [interface]\nguid = 'missing'\ndescription = 'none'\nkind = 53\n",
+        )?;
+        let (mut worker, signals) = Worker::channel();
+        let mut gate = Gate::closed();
+        let mut edit = |worker: &mut Worker, gate: &mut Gate<_>, cmd: &str| -> Result<()> {
+            let new = config.edit(cmd)?;
+            worker.publish(&dir, gate, &mut config, new)?;
+            // The periodic check and a network event must both keep the lease.
+            signals.changed();
+            worker.refresh(gate, &config)?;
+            assert!(gate.lease.is_none());
+            Ok(())
+        };
+        edit(&mut worker, &mut gate, &format!("add {}", exe.display()))?;
+        let path = policy::load(&dir)?.apps[0].path.clone();
+        edit(&mut worker, &mut gate, "enable")?;
+        assert_eq!(wfp::audit_denies()?, (4, 4));
+        for (mode, count) in [("compatible", 2), ("80,443,8080", 6), ("80", 2)] {
+            edit(&mut worker, &mut gate, &format!("loopback {mode} {path}"))?;
+            assert_eq!(worker.loopback_permits().len(), count, "{mode}");
+        }
+        edit(&mut worker, &mut gate, &format!("loopback strict {path}"))?;
+        assert!(worker.local.get().is_none());
+        assert_eq!(wfp::audit_denies()?, (4, 4));
+        edit(&mut worker, &mut gate, &format!("loopback 80 {path}"))?;
+        edit(&mut worker, &mut gate, "disable")?;
+        assert!(worker.local.get().is_none());
+        drop(guard);
+        wfp::require_clean()
     }
     #[test]
     fn revoke_on_probe_failure_and_recover() {

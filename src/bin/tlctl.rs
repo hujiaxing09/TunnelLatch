@@ -2,7 +2,8 @@ use anyhow::{Context, Result, bail};
 use tunnellatch::{network, pipe, policy, wfp};
 
 const USAGE: &str = "TunnelLatch 标准版。支持独立 TUN 和全隧道 TAP-Windows，不支持纯系统代理。\n\
-tlctl doctor | interfaces | route <GUID> <IP> | id <EXE> | status | select <GUID> [auto|IPv4] | add <EXE> | remove <编号> | enable | disable";
+tlctl doctor | interfaces | route <GUID> <IP> | id <EXE> | status | select <GUID> [auto|IPv4] | add <EXE> | remove <编号> | enable | disable\n\
+tlctl loopback <strict|compatible|端口[,端口]> <EXE>    本机回环访问，默认 strict";
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -48,7 +49,7 @@ fn main() -> Result<()> {
         }
         ["status" | "enable" | "disable" | "snapshot"]
         | ["select" | "add" | "remove", _]
-        | ["select", _, _] => {
+        | ["select" | "loopback", _, _] => {
             print!("{}", pipe::request(&args.join(" "))?)
         }
         _ => bail!("{USAGE}"),

@@ -1,4 +1,5 @@
 use crate::{
+    loopback::Loopback,
     network::{self, Identity},
     pipe,
     process::Families,
@@ -24,6 +25,8 @@ pub struct App {
     // FILETIME sampled after the first deny commit, never before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Loopback::is_strict")]
+    pub loopback: Loopback,
 }
 fn local(path: &str) -> Result<()> {
     let s = path.as_bytes();
@@ -59,6 +62,7 @@ impl App {
             path: path.to_owned(),
             id,
             blocked_at: None,
+            loopback: Loopback::Strict,
         })
     }
 }
@@ -90,6 +94,13 @@ pub struct Snapshot {
     /// Indices into paths. These EXEs have denies but no permit.
     #[serde(default)]
     pub waiting: Vec<usize>,
+    /// One mode per entry in paths. None comes from a service without support.
+    pub loopback: Option<Vec<Loopback>>,
+    /// Loopback permits are committed. Unrelated to the selected interface.
+    #[serde(default)]
+    pub loopback_granted: bool,
+    #[serde(default)]
+    pub loopback_issue: String,
     pub interface: Option<Identity>,
 }
 
@@ -161,6 +172,10 @@ impl Snapshot {
             .iter()
             .any(|&i| self.paths.get(i).is_some_and(|p| p.to_lowercase() == key))
     }
+    pub fn loopback_of(&self, path: &str) -> Option<&Loopback> {
+        let i = self.paths.iter().position(|p| p == path)?;
+        self.loopback.as_ref()?.get(i)
+    }
     pub fn group_waiting(&self, path: &str) -> bool {
         self.waiting_for(path)
             || self
@@ -217,6 +232,9 @@ impl Config {
             source: self.source,
             paths: self.apps.iter().map(|a| a.path.clone()).collect(),
             waiting: Vec::new(),
+            loopback: Some(self.apps.iter().map(|a| a.loopback.clone()).collect()),
+            loopback_granted: false,
+            loopback_issue: String::new(),
             interface: self.interface.clone(),
         }
     }
@@ -263,6 +281,14 @@ impl Config {
             "保护列表过长，请减少选择"
         );
         Ok(())
+    }
+    /// Loopback edits must not interrupt connections over the tunnel.
+    pub(crate) fn differs_only_in_loopback(&self, other: &Self) -> bool {
+        let mut copy = other.clone();
+        copy.apps.iter_mut().zip(&self.apps).for_each(|(new, old)| {
+            new.loopback.clone_from(&old.loopback);
+        });
+        self != other && *self == copy
     }
     pub(crate) fn ids(&self) -> Vec<Vec<u8>> {
         self.apps.iter().map(|app| app.id.clone()).collect()
@@ -363,6 +389,19 @@ impl Config {
                     new.enabled = false;
                 }
             }
+            ("loopback", arg) => {
+                let (mode, paths) = arg.split_once(' ').context("缺少程序路径")?;
+                let mode: Loopback = mode.parse()?;
+                for path in paths.split('|') {
+                    new.apps
+                        .iter_mut()
+                        .find(|a| a.path == path)
+                        .context("列表已更新，请刷新后重试")?
+                        .loopback
+                        .clone_from(&mode);
+                }
+                new.check_size()?;
+            }
             ("select", arg) => {
                 let (guid, mode) = arg.split_once(' ').unwrap_or((arg, "auto"));
                 let a = network::adapters()?
@@ -400,7 +439,11 @@ impl Config {
             }
         }
         for (idx, a) in self.apps.iter().enumerate() {
-            s.push_str(&format!("{}  {}\n", idx + 1, a.path));
+            s.push_str(&format!("{}  {}", idx + 1, a.path));
+            if !a.loopback.is_strict() {
+                s.push_str(&format!("  loopback={}", a.loopback));
+            }
+            s.push('\n');
         }
         s
     }
@@ -501,6 +544,7 @@ mod tests {
                 path: format!(r"C:\{n}.exe"),
                 id: vec![n, 0, 0, 0],
                 blocked_at: None,
+                loopback: Loopback::Strict,
             }],
         }
     }
@@ -510,6 +554,72 @@ mod tests {
         let decoded: Snapshot = toml::from_str(&toml::to_string(&state).unwrap()).unwrap();
         assert!(decoded.standard && decoded.families.unwrap().is_empty());
         assert!(state.contains(r"C:\1.exe") && !state.contains(r"C:\helper.exe"));
+    }
+    #[test]
+    fn loopback_is_strict_by_default_and_set_per_image() {
+        let mut c = fixture(1);
+        c.apps.extend(fixture(2).apps);
+        c.families
+            .insert(r"C:\1.exe".into(), vec![r"C:\2.exe".into()]);
+        // A 0.2.1 policy has no loopback key. Strict must not add one either.
+        let old = toml::to_string(&c).unwrap();
+        assert!(!old.contains("loopback"));
+        assert_eq!(toml::from_str::<Config>(&old).unwrap(), c);
+
+        let one = c.edit(r"loopback compatible C:\1.exe").unwrap();
+        assert_eq!(one.apps[0].loopback, Loopback::Compatible);
+        assert!(one.apps[1].loopback.is_strict());
+        assert!(c.differs_only_in_loopback(&one) && !c.differs_only_in_loopback(&c));
+        assert!(!c.differs_only_in_loopback(&one.edit("disable").unwrap()));
+
+        let both = one.edit(r"loopback 9000,8080 C:\1.exe|C:\2.exe").unwrap();
+        let restored: Config = toml::from_str(&toml::to_string(&both).unwrap()).unwrap();
+        assert_eq!(restored, both);
+        assert!(both.summary().contains(r"C:\2.exe  loopback=8080,9000"));
+        let state: Snapshot =
+            toml::from_str(&toml::to_string(&both.snapshot(true, "")).unwrap()).unwrap();
+        assert_eq!(
+            state.loopback_of(r"C:\2.exe").unwrap().to_string(),
+            "8080,9000"
+        );
+        assert_eq!(both.edit(r"loopback strict C:\1.exe|C:\2.exe").unwrap(), c);
+
+        for bad in [
+            "loopback compatible",
+            r"loopback open C:\1.exe",
+            r"loopback 0 C:\1.exe",
+            r"loopback 80 C:\1.exe|C:\3.exe",
+            r"loopback 80 C:\1.exe|",
+        ] {
+            assert!(c.edit(bad).is_err(), "{bad}");
+        }
+        assert!(
+            toml::from_str::<Config>(&old.replacen("[[apps]]", "[[apps]]\nloopback='any'", 1))
+                .is_err()
+        );
+        // The service list stays readable by the GUI even with every port in use.
+        let mut full = fixture(1);
+        full.apps = (0..MAX_APPS)
+            .map(|n| App {
+                path: format!(r"C:\{}\{n}.exe", "a".repeat(370)),
+                id: vec![n as u8, 1, 0, 0],
+                blocked_at: None,
+                loopback: Loopback::Strict,
+            })
+            .collect();
+        full.validate().unwrap();
+        full.check_size().unwrap();
+        let ports = (60000..60016)
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let paths = full
+            .apps
+            .iter()
+            .map(|a| a.path.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(full.edit(&format!("loopback {ports} {paths}")).is_err());
     }
     #[test]
     fn service_rejects_legacy_discovery_commands() {

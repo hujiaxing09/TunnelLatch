@@ -220,6 +220,7 @@ fn validate_command(cmd: &str) -> Result<()> {
     let limit = if cmd.starts_with("add-many ")
         || cmd.starts_with("add-children ")
         || cmd.starts_with("remove-family ")
+        || cmd.starts_with("loopback ")
     {
         MAX_BATCH
     } else {

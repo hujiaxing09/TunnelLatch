@@ -22,8 +22,9 @@ fn service_main(_: Vec<OsString>) {
 
 fn run() -> Result<()> {
     let (worker, signals) = Worker::channel();
+    let control = signals.clone();
     let scm = service_control_handler::register(SERVICE, move |event| {
-        if signals.handle(event) {
+        if control.handle(event) {
             ServiceControlHandlerResult::NoError
         } else {
             ServiceControlHandlerResult::NotImplemented
@@ -67,6 +68,9 @@ fn run() -> Result<()> {
     if let Err(e) = &result {
         tracing::error!("服务错误 {e:#}");
     }
-    status(ServiceState::Stopped, if result.is_err() { 1 } else { 0 })?;
+    // A nonzero code makes SCM restart the service. A requested stop must stay
+    // stopped, or it would race the uninstaller and the recovery tool.
+    let failed = result.is_err() && !signals.stopping();
+    status(ServiceState::Stopped, failed as u32)?;
     result
 }
