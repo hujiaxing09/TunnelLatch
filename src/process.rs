@@ -1,0 +1,307 @@
+use anyhow::Result;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{
+            Diagnostics::ToolHelp::*, SystemInformation::GetSystemTimeAsFileTime, Threading::*,
+        },
+    },
+    core::PWSTR,
+};
+
+pub fn name(path: &str) -> &str {
+    path.rsplit('\\').next().unwrap_or(path)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub path: String,
+    pub created: u64,
+    pub protected: bool,
+}
+
+pub struct Handle(pub HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn ticks(time: FILETIME) -> u64 {
+    (time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64
+}
+
+pub(crate) fn now() -> u64 {
+    ticks(unsafe { GetSystemTimeAsFileTime() })
+}
+
+pub fn identity(handle: HANDLE) -> Result<(String, u64)> {
+    let mut buf = vec![0u16; 32768];
+    let mut n = buf.len() as u32;
+    let mut times = [FILETIME::default(); 4];
+    unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n)?;
+        GetProcessTimes(
+            handle,
+            &mut times[0],
+            &mut times[1],
+            &mut times[2],
+            &mut times[3],
+        )?;
+    }
+    Ok((String::from_utf16(&buf[..n as usize])?, ticks(times[0])))
+}
+
+pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
+    let snap = Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut entries = Vec::new();
+    unsafe { Process32FirstW(snap.0, &mut entry)? };
+    loop {
+        let n = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let exe = String::from_utf16_lossy(&entry.szExeFile[..n]).to_lowercase();
+        entries.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
+        if let Err(e) = unsafe { Process32NextW(snap.0, &mut entry) } {
+            if e.code() != ERROR_NO_MORE_FILES.to_hresult() {
+                return Err(e.into());
+            }
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+// A pre-existing socket cannot be made safe retroactively. Withhold the
+// entire image's permit until every instance predating its deny has exited.
+pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Vec<usize>> {
+    let entries = snapshot()?;
+    let mut pending = Vec::new();
+    for (i, app) in apps.iter().enumerate() {
+        let Some(since) = app.blocked_at else {
+            continue;
+        };
+        let key = app.path.to_lowercase();
+        for (pid, _, exe) in &entries {
+            if name(&key) != exe {
+                continue;
+            }
+            let image = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) }
+                .ok()
+                .and_then(|h| identity(Handle(h).0).ok());
+            // An unreadable same-name candidate must not unlock this path.
+            if image.is_none_or(|(path, created)| created <= since && path.to_lowercase() == key) {
+                pending.push(i);
+                break;
+            }
+        }
+    }
+    Ok(pending)
+}
+
+// Match directory boundaries, not just EXE names. Keep third-party Store apps
+// and browsers such as Edge while skipping Windows' packaged UI and hosts.
+pub fn windows_root() -> String {
+    std::env::var("SystemRoot")
+        .unwrap_or_else(|_| r"C:\Windows".into())
+        .to_lowercase()
+}
+
+pub fn system_app(path: &str, windows: &str) -> bool {
+    let path = path.to_lowercase();
+    if Path::new(&path).starts_with(windows) {
+        return true;
+    }
+    if let Some((_, package)) = path.split_once(r"\windowsapps\") {
+        let id = package.split('_').next().unwrap_or_default();
+        if id.starts_with("microsoft.windows")
+            || id.starts_with("microsoftwindows.")
+            || matches!(
+                id,
+                "microsoft.yourphone"
+                    | "microsoft.gethelp"
+                    | "microsoft.getstarted"
+                    | "microsoft.paint"
+                    | "microsoft.screensketch"
+                    | "microsoft.sechealthui"
+                    | "microsoft.gamingapp"
+                    | "microsoft.xboxgamingoverlay"
+                    | "microsoft.zunemusic"
+                    | "microsoft.zunevideo"
+                    | "microsoft.bingweather"
+                    | "microsoft.bingnews"
+            )
+        {
+            return true;
+        }
+    }
+    [
+        r"\program files\",
+        r"\program files (x86)\",
+        r"\programdata\microsoft\",
+    ]
+    .iter()
+    .filter_map(|root| path.split_once(root))
+    .any(|(_, rest)| {
+        [
+            r"windows defender\",
+            r"windows defender advanced threat protection\",
+            r"windows security\",
+            r"windows nt\",
+            r"windows media player\",
+            r"windows mail\",
+            r"internet explorer\",
+            r"common files\microsoft shared\ink\",
+            r"microsoft\edgewebview\",
+        ]
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+    })
+}
+
+pub fn list(paths: &[String]) -> Result<Vec<Process>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries = snapshot()?;
+    // Match full paths first. Follow only children whose parent predates them.
+    let mut found = HashMap::<u32, Process>::new();
+    let targets: Vec<_> = paths.iter().map(|s| s.to_lowercase()).collect();
+    loop {
+        let before = found.len();
+        for (pid, parent, exe) in &entries {
+            if found.contains_key(pid) {
+                continue;
+            }
+            let candidate = before == 0 && targets.iter().any(|p| name(p) == exe);
+            if !candidate && !found.contains_key(parent) {
+                continue;
+            }
+            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) })
+            else {
+                continue;
+            };
+            let Ok((path, created)) = identity(Handle(h).0) else {
+                continue;
+            };
+            let protected = targets.contains(&path.to_lowercase());
+            if protected || found.get(parent).is_some_and(|p| p.created <= created) {
+                found.insert(
+                    *pid,
+                    Process {
+                        pid: *pid,
+                        parent: *parent,
+                        path,
+                        created,
+                        protected,
+                    },
+                );
+            }
+        }
+        if before == found.len() {
+            break;
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessGroup {
+    pub root: String,
+    pub main: Process,
+    pub others: Vec<Process>,
+}
+
+impl ProcessGroup {
+    pub fn unlisted(&self) -> usize {
+        self.others.iter().filter(|p| !p.protected).count()
+    }
+
+    pub fn unlisted_paths(&self) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        self.others
+            .iter()
+            .filter(|p| !p.protected && seen.insert(p.path.to_lowercase()))
+            .map(|p| p.path.as_str())
+            .collect()
+    }
+}
+
+/// Shared helpers appear under their actual running application. Fall back
+/// to the saved group for standalone launches or after a parent exits.
+pub fn monitor(processes: Vec<Process>, families: &Families) -> Vec<ProcessGroup> {
+    let mut owners = HashMap::new();
+    for (root, members) in families {
+        for member in members {
+            owners.insert(member.to_lowercase(), root.to_lowercase());
+        }
+    }
+    let mut by_pid = HashMap::new();
+    for p in &processes {
+        by_pid.insert(p.pid, p);
+    }
+    let mut groups = std::collections::BTreeMap::<String, Vec<&Process>>::new();
+    for p in &processes {
+        let mut owner = p;
+        let mut group = None;
+        // Bound the walk even for a malformed snapshot with equal creation times.
+        for _ in 0..processes.len() {
+            if owner.protected {
+                let key = owner.path.to_lowercase();
+                if let Some(saved) = owners.get(&key) {
+                    group.get_or_insert_with(|| saved.clone());
+                } else {
+                    group = Some(key);
+                    break;
+                }
+            }
+            let Some(parent) = by_pid
+                .get(&owner.parent)
+                .filter(|a| a.created <= owner.created)
+            else {
+                break;
+            };
+            owner = parent;
+        }
+        if let Some(key) = group {
+            groups.entry(key).or_default().push(p);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(key, mut rows)| {
+            // Prefer a root instance. Creation time and PID break ties between
+            // independent launches or surviving instances whose parents exited.
+            rows.sort_by_cached_key(|p| {
+                let image = p.path.to_lowercase();
+                let same_parent = p.protected
+                    && by_pid
+                        .get(&p.parent)
+                        .is_some_and(|a| a.created <= p.created && a.path.to_lowercase() == image);
+                (!p.protected, image != key, same_parent, p.created, p.pid)
+            });
+            let mut rows = rows.into_iter().cloned();
+            ProcessGroup {
+                root: key,
+                main: rows.next().unwrap(),
+                others: rows.collect(),
+            }
+        })
+        .collect()
+}
+
+pub type Families = BTreeMap<String, Vec<String>>;

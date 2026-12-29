@@ -1,0 +1,980 @@
+use super::*;
+use crate::{process::name, style::*};
+use std::net::Ipv4Addr;
+
+const NAV: [(Page, &str, &str); 4] = [
+    (Page::Home, "保护中心", "\u{E83D}"),
+    (Page::Processes, "进程监控", "\u{E9D9}"),
+    (Page::Events, "事件日志", "\u{E81C}"),
+    (Page::Settings, "偏好设置", "\u{E713}"),
+];
+
+fn subtitle(r: &Report) -> String {
+    let Some(s) = &r.policy else {
+        return r.error.clone();
+    };
+    if !s.waiting.is_empty() {
+        return format!(
+            "{} 个 EXE 仅阻断。请完全退出，等待授权后重启相关应用",
+            s.waiting.len()
+        );
+    }
+    match r.status() {
+        Status::Active => format!(
+            "{} 个应用已配置，共 {} 个 EXE 仅允许通过指定网卡联网",
+            s.roots().count(),
+            s.paths.len()
+        ),
+        Status::Blocked => s.reason.clone(),
+        _ if s.paths.is_empty() => "添加需要保护的程序，然后选择网卡".into(),
+        _ if s.interface.is_none() => "选择允许联网的网卡和本机地址".into(),
+        _ => "开启后再启动程序，避免已有连接直接联网".into(),
+    }
+}
+
+pub(super) fn tile(icons: &mut app_icon::Icons, p: &Painter, pos: Pos2, path: &str, size: f32) {
+    let r = center(pos, size, size);
+    if !p.clip_rect().intersects(r) {
+        return;
+    }
+    if let Some(id) = icons.get(p.ctx(), path) {
+        p.image(id, r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), WHITE);
+        return;
+    }
+    let n = name(path);
+    let color = rgb([0x5566dd, 0x08867c, 0x8551bd, 0x246daa, 0xba5e24]
+        [n.bytes().next().unwrap_or_default() as usize % 5]);
+    p.rect_filled(r, size * 0.26, color);
+    if n.eq_ignore_ascii_case("tlprobe.exe") {
+        icon(p, pos, "\u{E774}", size * 0.53, WHITE);
+    } else {
+        p.text(
+            pos,
+            Align2::CENTER_CENTER,
+            n.chars().next().unwrap_or('A').to_uppercase(),
+            FontId::new(size * 0.48, FontFamily::Name("bold".into())),
+            WHITE,
+        );
+    }
+}
+
+impl Panel {
+    pub fn draw(&mut self, ctx: &Context) {
+        let c = Colors::new(self.dark);
+        if ctx.style().visuals.dark_mode != self.dark {
+            ctx.set_visuals(if self.dark {
+                Visuals::dark()
+            } else {
+                Visuals::light()
+            });
+        }
+        let compact = ctx.content_rect().width() < 940.;
+        SidePanel::left("navigation")
+            .exact_width(if compact { 164. } else { 198. })
+            .resizable(false)
+            .frame(
+                Frame::NONE
+                    .fill(c.card)
+                    .inner_margin(Margin::symmetric(15, 24)),
+            )
+            .show(ctx, |ui| {
+                let r = rect(ui, 38.);
+                let p = ui.painter();
+                let x = r.left_center() + vec2(5., 0.);
+                let brand = self.brand.get_or_insert_with(|| {
+                    let logo = desktop::logo();
+                    ctx.load_texture(
+                        "TunnelLatch",
+                        ColorImage::from_rgba_unmultiplied(
+                            [logo.width as usize, logo.height as usize],
+                            &logo.rgba,
+                        ),
+                        TextureOptions::LINEAR,
+                    )
+                });
+                p.image(
+                    brand.id(),
+                    center(x + vec2(17., 0.), 34., 34.),
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    WHITE,
+                );
+                bold(
+                    p,
+                    x + vec2(43., 0.),
+                    "TunnelLatch",
+                    if compact { 15. } else { 18. },
+                    c.fg,
+                );
+                ui.add_space(31.);
+                for (page, label, glyph) in NAV {
+                    let r = rect(ui, 44.);
+                    let res = hit(ui, r, true);
+                    if res.clicked() {
+                        self.page = page;
+                    }
+                    let selected = page == self.page;
+                    let fg = if selected { c.blue } else { c.dim };
+                    let p = ui.painter();
+                    if selected || res.hovered() || res.has_focus() {
+                        p.rect_filled(r, 9, if selected { c.soft } else { c.bg });
+                    }
+                    if selected {
+                        p.rect_filled(center(r.left_center() + vec2(2., 0.), 3., 18.), 2, c.blue);
+                    }
+                    icon(p, r.left_center() + vec2(24., 0.), glyph, 17., fg);
+                    bold(p, r.left_center() + vec2(46., 0.), label, 14., fg);
+                }
+                let r = ui.max_rect();
+                let a = r.left_bottom() + vec2(10., -49.);
+                ui.painter().hline(r.x_range(), a.y - 26., (1., c.line));
+                let live = self.report.policy.is_some();
+                let color = if live { c.green } else { c.amber };
+                ui.painter().circle_filled(a + vec2(6., 0.), 4., color);
+                text(
+                    ui.painter(),
+                    a + vec2(19., 0.),
+                    if live {
+                        "标准模式"
+                    } else {
+                        "服务未连接"
+                    },
+                    13.,
+                    c.dim,
+                );
+                text(
+                    ui.painter(),
+                    a + vec2(0., 31.),
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    12.,
+                    c.dim,
+                );
+            });
+        CentralPanel::default()
+            .frame(
+                Frame::NONE
+                    .fill(c.bg)
+                    .inner_margin(Margin::symmetric(if compact { 22 } else { 32 }, 24)),
+            )
+            .show(ctx, |ui| {
+                let r = rect(ui, 38.);
+                let title = NAV.iter().find(|n| n.0 == self.page).unwrap().1;
+                bold(ui.painter(), r.left_center(), title, 25., c.fg);
+                if button(
+                    ui,
+                    center(r.right_center() - vec2(18., 0.), 36., 36.),
+                    "",
+                    if self.dark { "\u{E706}" } else { "\u{E708}" },
+                    Kind::Ghost,
+                    true,
+                )
+                .on_hover_text("切换明暗主题")
+                .clicked()
+                {
+                    self.switch_theme();
+                }
+                if button(
+                    ui,
+                    center(r.right_center() - vec2(61., 0.), 36., 36.),
+                    "",
+                    "\u{E72C}",
+                    Kind::Ghost,
+                    !self.busy,
+                )
+                .on_hover_text("刷新状态")
+                .clicked()
+                {
+                    self.next = Some(Action::Refresh);
+                }
+                if self.busy {
+                    text(
+                        ui.painter(),
+                        r.right_center() - vec2(150., 0.),
+                        "同步中…",
+                        13.,
+                        c.dim,
+                    );
+                }
+                ui.add_space(10.);
+                ScrollArea::vertical()
+                    .id_salt(title)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.page {
+                            Page::Home => self.home(ui, c),
+                            Page::Processes => self.processes(ui, c),
+                            Page::Events => self.events(ui, c),
+                            Page::Settings => self.settings(ui, c),
+                        }
+                    });
+            });
+        if let Some(d) = self.dialog.take() {
+            self.modal(ctx, c, d);
+        } else if let Some(picker) = self.picker.take() {
+            self.show_picker(ctx, c, picker);
+        }
+        if let Some((time, s)) = &self.notice {
+            let duration = Duration::from_secs(6);
+            if time.elapsed() < duration {
+                Area::new("notice".into())
+                    .order(Order::Tooltip)
+                    .anchor(Align2::CENTER_BOTTOM, [0., -24.])
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        Frame::NONE
+                            .fill(rgb(0x202946))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(18, 11))
+                            .show(ui, |ui| ui.label(RichText::new(s).color(WHITE).size(14.)));
+                    });
+                ctx.request_repaint_after(duration.saturating_sub(time.elapsed()));
+            } else {
+                self.notice = None;
+            }
+        }
+    }
+
+    fn home(&mut self, ui: &mut Ui, c: Colors) {
+        let status = self.report.status();
+        let active = status == Status::Active;
+        let blocked = status == Status::Blocked;
+        let live = self.report.policy.is_some() && !self.busy;
+        let empty = policy::Snapshot::default();
+        let s = self.report.policy.as_ref().unwrap_or(&empty);
+        let r = rect(ui, 168.);
+        let p = ui.painter();
+        let pending = !s.waiting.is_empty();
+        hero(p, r, active && !pending, blocked || pending);
+        let a = r.min + vec2(26., 37.);
+        let dot = if active && !pending {
+            rgb(0x72f3cb)
+        } else if blocked || pending {
+            rgb(0xffcb7e)
+        } else {
+            rgb(0xced6ff)
+        };
+        p.circle_filled(a + vec2(6., 0.), 8., dot.gamma_multiply(0.22));
+        p.circle_filled(a + vec2(6., 0.), 4., dot);
+        bold(p, a + vec2(23., 0.), self.report.label(), 24., WHITE);
+        let sub = subtitle(&self.report);
+        let info = slot(r.translate(vec2(0., -13.)), 26., 218.);
+        line(p, info, &sub, 14., Color32::from_white_alpha(228), false);
+        ui.interact(
+            center(info.center(), info.width(), 22.),
+            ui.id().with("why"),
+            Sense::hover(),
+        )
+        .on_hover_text(&sub);
+        let button_rect = center(a + vec2(63., 88.), 126., 37.);
+        let (label, ic) = if status == Status::Offline {
+            if self.report.installed {
+                ("重新连接", "\u{E72C}")
+            } else {
+                ("安装说明", "\u{E946}")
+            }
+        } else if s.enabled {
+            ("停用保护", "\u{E7E8}")
+        } else if s.paths.is_empty() {
+            ("添加应用", "\u{E710}")
+        } else if s.interface.is_none() {
+            ("选择网卡", "\u{E774}")
+        } else {
+            ("开启保护", "\u{E72E}")
+        };
+        if button(ui, button_rect, label, ic, Kind::Light, !self.busy).clicked() {
+            if status == Status::Offline {
+                if self.report.installed {
+                    self.next = Some(Action::Refresh);
+                } else {
+                    self.dialog = Some(Dialog::Details(
+                        "请运行 TunnelLatch 标准版安装程序。标准模式使用 Windows 自带的网络过滤功能，无需另装驱动。若已安装界面预览版，请先卸载。".into(),
+                    ));
+                }
+            } else if s.enabled {
+                self.dialog = Some(Dialog::Confirm(
+                    "停用全部保护？".into(),
+                    "所有列表应用都将恢复自由联网，包括正在运行的进程。停用不会结束程序。".into(),
+                    Action::Edit("disable".into()),
+                ));
+            } else if s.paths.is_empty() {
+                self.pick();
+                return;
+            } else if s.interface.is_none() {
+                self.dialog = Some(Dialog::Adapter);
+            } else {
+                self.next = Some(Action::Edit("enable".into()));
+            }
+        }
+        if blocked
+            && button(
+                ui,
+                center(a + vec2(192., 88.), 106., 37.),
+                "查看原因",
+                "",
+                Kind::Light,
+                true,
+            )
+            .clicked()
+        {
+            self.dialog = Some(Dialog::Details(sub));
+        }
+        ui.add_space(7.);
+        let r = rect(ui, 82.);
+        let half = (r.width() - 14.) / 2.;
+        let selected = self
+            .report
+            .adapters
+            .iter()
+            .find(|a| Some(&a.identity) == s.interface.as_ref());
+        let adapter = selected
+            .map(|a| a.alias.as_str())
+            .or_else(|| s.interface.as_ref().map(|i| i.description.as_str()))
+            .unwrap_or("选择网卡");
+        let (ip_title, ip) = match s.source {
+            Some(ip) => ("本机 IPv4  ·  固定", ip.to_string()),
+            None => selected
+                .and_then(|a| a.addresses.first())
+                .map(|ip| ("本机 IPv4  ·  跟随网卡", ip.to_string()))
+                .unwrap_or_else(|| ("本机 IPv4", "自动跟随网卡".into())),
+        };
+        for (i, title, desc, glyph) in [
+            (0, "网络接口", adapter, "\u{E774}"),
+            (1, ip_title, ip.as_str(), "\u{E8CE}"),
+        ] {
+            let card = Rect::from_min_size(
+                r.min + vec2((half + 14.) * i as f32, 0.),
+                vec2(half, r.height()),
+            );
+            let response = hit(ui, card, live).on_hover_text(desc);
+            let p = ui.painter();
+            panel(p, card, c);
+            if live && (response.hovered() || response.has_focus()) {
+                p.rect_stroke(card, 13, (1., c.blue), StrokeKind::Inside);
+            }
+            let pos = card.left_center() + vec2(37., 0.);
+            p.rect_filled(center(pos, 39., 39.), 11, c.soft);
+            icon(p, pos, glyph, 19., c.blue);
+            text(p, pos + vec2(34., -13.), title, 12., c.dim);
+            line(
+                p,
+                slot(card.translate(vec2(0., 11.)), 71., 42.),
+                desc,
+                15.,
+                c.fg,
+                true,
+            );
+            icon(
+                p,
+                card.right_center() - vec2(22., 0.),
+                "\u{E70D}",
+                12.,
+                c.dim,
+            );
+            if response.clicked() {
+                self.dialog = Some(match (i, selected) {
+                    (1, Some(a)) => Dialog::Source(a.clone()),
+                    _ => Dialog::Adapter,
+                });
+            }
+        }
+        ui.add_space(12.);
+        let r = rect(ui, 40.);
+        bold(ui.painter(), r.left_center(), "保护列表", 18., c.fg);
+        let badge = r.left_center() + vec2(94., 0.);
+        ui.painter().rect_filled(center(badge, 30., 22.), 7, c.soft);
+        ui.painter().text(
+            badge,
+            Align2::CENTER_CENTER,
+            s.roots().count(),
+            FontId::proportional(13.),
+            c.blue,
+        );
+        if button(
+            ui,
+            center(r.right_center() - vec2(55., 0.), 110., 36.),
+            "添加应用",
+            "\u{E710}",
+            Kind::Solid,
+            live,
+        )
+        .clicked()
+        {
+            self.pick();
+            return;
+        }
+        ui.add_space(2.);
+        if s.paths.is_empty() {
+            let r = rect(ui, 171.);
+            let p = ui.painter();
+            panel(p, r, c);
+            let mid = r.center();
+            icon(p, mid - vec2(0., 46.), "\u{E8A9}", 27., c.blue);
+            p.text(
+                mid - vec2(0., 7.),
+                Align2::CENTER_CENTER,
+                if live {
+                    "从运行中的应用或 EXE 文件添加，也可以先试用测试程序"
+                } else {
+                    "连接服务后即可管理应用"
+                },
+                FontId::proportional(14.),
+                c.dim,
+            );
+            if live
+                && button(
+                    ui,
+                    center(mid + vec2(0., 37.), 162., 35.),
+                    "添加测试程序",
+                    "\u{E710}",
+                    Kind::Soft,
+                    true,
+                )
+                .clicked()
+            {
+                match policy::directory() {
+                    Ok(dir) => {
+                        self.next = Some(Action::Edit(format!(
+                            "add {}",
+                            dir.join("tlprobe.exe").display()
+                        )))
+                    }
+                    Err(e) => self.message(e.to_string(), true),
+                }
+            }
+            return;
+        }
+        for path in s.roots() {
+            let r = rect(ui, 75.);
+            let p = ui.painter();
+            panel(p, r, c);
+            tile(
+                &mut self.icons,
+                p,
+                r.left_center() + vec2(37., 0.),
+                path,
+                38.,
+            );
+            let area = slot(r, 70., 284.);
+            line(
+                p,
+                area.translate(vec2(0., -11.)),
+                name(path),
+                15.,
+                c.fg,
+                true,
+            );
+            line(p, area.translate(vec2(0., 12.)), path, 12.5, c.dim, false);
+            let group = self
+                .report
+                .groups
+                .iter()
+                .find(|g| g.root == path.to_lowercase());
+            let count = group.map_or(0, |g| 1 + g.others.len() - g.unlisted());
+            let members = s.members(path).filter(|m| !m.is_empty());
+            let waiting = s.group_waiting(path);
+            let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
+            if hit(ui, area, true).on_hover_text(hint).clicked() {
+                self.page = Page::Processes;
+            }
+            let right = r.right_center();
+            let color = if waiting {
+                c.amber
+            } else if count > 0 {
+                c.green
+            } else {
+                c.dim
+            };
+            p_marker(
+                ui.painter(),
+                right - vec2(249., 0.),
+                if waiting {
+                    "待退出".into()
+                } else if count > 0 {
+                    format!("{count} 个进程")
+                } else {
+                    "未运行".into()
+                },
+                color,
+            );
+            if button(
+                ui,
+                center(right - vec2(171., 0.), 30., 32.),
+                "",
+                "\u{E9D9}",
+                Kind::Ghost,
+                true,
+            )
+            .on_hover_text("查看进程")
+            .clicked()
+            {
+                self.page = Page::Processes;
+            }
+            if button(
+                ui,
+                center(right - vec2(105., 0.), 80., 33.),
+                "启动",
+                "\u{E768}",
+                Kind::Soft,
+                active && live && !waiting,
+            )
+            .on_hover_text(if waiting {
+                "请先退出本组的旧实例，等待授权"
+            } else if active {
+                "启动一个新实例"
+            } else {
+                "开启保护并获得联网授权后可启动"
+            })
+            .clicked()
+            {
+                self.next = Some(Action::Launch(path.clone()));
+            }
+            if button(
+                ui,
+                center(right - vec2(33., 0.), 34., 34.),
+                "",
+                "\u{E74D}",
+                Kind::Ghost,
+                live,
+            )
+            .on_hover_text("从保护列表移除")
+            .clicked()
+            {
+                let (command, extra) = if let Some(children) = members {
+                    (
+                        format!("remove-family {path}|{}", children.join("|")),
+                        format!(
+                            "\n\n将同时移除以下 {} 个子程序的保护，包括其他应用调用的同路径实例。\n{}",
+                            children.len(),
+                            children.join("\n")
+                        ),
+                    )
+                } else {
+                    (format!("remove-path {path}"), String::new())
+                };
+                self.dialog = Some(Dialog::Confirm(
+                    format!("移除 {}？", name(path)),
+                    format!(
+                        "将解除该程序所有实例的网络限制，保留程序和进程。移除最后一项会停用保护。\n\n{path}{extra}"
+                    ),
+                    Action::Edit(command),
+                ));
+            }
+            for child in members.into_iter().flatten() {
+                let row = rect(ui, 52.);
+                let p = ui.painter();
+                let left = row.left_center();
+                p.rect_filled(slot(row, 30., 0.), 10, c.card);
+                tile(&mut self.icons, p, left + vec2(58., 0.), child, 28.);
+                let area = slot(row, 84., 86.);
+                line(
+                    p,
+                    area.translate(vec2(0., -10.)),
+                    &format!(
+                        "{}  ·  {}",
+                        if s.waiting_for(child) {
+                            "子程序待重启"
+                        } else {
+                            "子程序"
+                        },
+                        name(child)
+                    ),
+                    13.5,
+                    c.fg,
+                    true,
+                );
+                line(p, area.translate(vec2(0., 10.)), child, 12., c.dim, false);
+                ui.interact(area, ui.id().with(child), Sense::hover())
+                    .on_hover_text(child);
+                if button(
+                    ui,
+                    center(row.right_center() - vec2(42., 0.), 68., 30.),
+                    "移除",
+                    "",
+                    Kind::Ghost,
+                    live,
+                )
+                .on_hover_text("仅移除此子程序")
+                .clicked()
+                {
+                    self.dialog = Some(Dialog::Confirm(
+                        format!("移除 {}？", name(child)),
+                        format!(
+                            "{child}\n\n将解除此路径所有实例的网络限制。主程序和其他子程序仍保留在保护列表中。"
+                        ),
+                        Action::Edit(format!("remove-path {child}")),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn pick(&mut self) {
+        self.picker = Some(picker::Picker::open());
+    }
+
+    fn processes(&mut self, ui: &mut Ui, c: Colors) {
+        let r = rect(ui, 43.);
+        let msg = if self.report.policy.is_none() {
+            "服务未连接，无法核对程序列表"
+        } else if !self.report.error.is_empty() {
+            &self.report.error
+        } else {
+            "范围外的 EXE 即使所选网卡在线也可能直连。加入后请重启相关应用和子程序，无需重复加入。"
+        };
+        line(ui.painter(), r, msg, 14., c.dim, false);
+        if self.report.groups.is_empty() {
+            let r = rect(ui, 182.);
+            panel(ui.painter(), r, c);
+            ui.painter().text(
+                r.center() - vec2(0., 22.),
+                Align2::CENTER_CENTER,
+                "暂未发现匹配的进程",
+                FontId::proportional(16.),
+                c.dim,
+            );
+            if button(
+                ui,
+                center(r.center() + vec2(0., 27.), 128., 36.),
+                "返回保护中心",
+                "",
+                Kind::Soft,
+                true,
+            )
+            .clicked()
+            {
+                self.page = Page::Home;
+            }
+        }
+        for group in &self.report.groups {
+            let key = group.root.clone();
+            let mut open = self.expanded.contains(&key);
+            let paths = group.unlisted_paths();
+            for (index, proc) in std::iter::once(&group.main)
+                .chain(&group.others)
+                .enumerate()
+            {
+                let main = index == 0;
+                if !main && !open {
+                    break;
+                }
+                let r = rect(ui, if main { 76. } else { 56. });
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
+                let expandable = main && !group.others.is_empty();
+                let bulk = main && !paths.is_empty();
+                let extra = if bulk { 106. } else { 0. };
+                let row = ui.interact(
+                    slot(r, 0., 106. + extra),
+                    ui.id().with((proc.pid, proc.created)),
+                    if expandable {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let hovered = expandable && (row.hovered() || row.has_focus());
+                if expandable && row.clicked() {
+                    open = !open;
+                    if open {
+                        self.expanded.insert(key.clone());
+                    } else {
+                        self.expanded.remove(&key);
+                    }
+                }
+                if expandable {
+                    row.on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "{}其他实例和子进程\n{}\n父进程  {}",
+                            if open { "收起" } else { "展开" },
+                            proc.path,
+                            proc.parent
+                        ));
+                } else {
+                    row.on_hover_text(format!("{}\n父进程  {}", proc.path, proc.parent));
+                }
+                let p = ui.painter();
+                let left = r.left_center();
+                let end = r.right_center();
+                let area = slot(r, if main { 92. } else { 108. }, 298. + extra);
+                if main {
+                    panel(p, r, c);
+                    if hovered {
+                        p.rect_stroke(r, 13, (1., c.blue), StrokeKind::Inside);
+                    }
+                    if expandable {
+                        icon(
+                            p,
+                            left + vec2(20., 0.),
+                            if open { "\u{E70D}" } else { "\u{E76C}" },
+                            14.,
+                            c.blue,
+                        );
+                    }
+                    tile(&mut self.icons, p, left + vec2(58., 0.), &proc.path, 38.);
+                } else {
+                    let x = left.x + 20.;
+                    p.vline(
+                        x,
+                        r.top() - 8.0..=if index == group.others.len() {
+                            left.y
+                        } else {
+                            r.bottom()
+                        },
+                        (1.5, c.line),
+                    );
+                    p.hline(x..=x + 34., left.y, (1.5, c.line));
+                    p.rect_filled(slot(r, 54., 0.), 10, c.card);
+                    tile(&mut self.icons, p, left + vec2(81., 0.), &proc.path, 28.);
+                }
+                line(
+                    p,
+                    area.translate(vec2(0., -11.)),
+                    name(&proc.path),
+                    if main { 15. } else { 13.5 },
+                    c.fg,
+                    true,
+                );
+                line(
+                    p,
+                    area.translate(vec2(0., 11.)),
+                    &proc.path,
+                    12.,
+                    c.dim,
+                    false,
+                );
+                text(
+                    p,
+                    end - vec2(283. + extra, 11.),
+                    format!("PID  {}", proc.pid),
+                    13.,
+                    c.fg,
+                );
+                let detail = if main {
+                    format!("共 {} 个进程", group.others.len() + 1)
+                } else {
+                    format!("父进程  {}", proc.parent)
+                };
+                text(p, end - vec2(283. + extra, -11.), detail, 12., c.dim);
+                let (label, color) = if !proc.protected {
+                    ("范围外", c.amber)
+                } else if self
+                    .report
+                    .policy
+                    .as_ref()
+                    .is_some_and(|s| s.waiting_for(&proc.path))
+                {
+                    ("待退出", c.amber)
+                } else {
+                    match self.report.status() {
+                        Status::Active => ("已授权", c.green),
+                        Status::Blocked => ("已阻断", c.amber),
+                        _ => ("未保护", c.dim),
+                    }
+                };
+                p_marker(
+                    p,
+                    end - vec2(175. + extra, if bulk { 11. } else { 0. }),
+                    label.into(),
+                    color,
+                );
+                if bulk {
+                    text(
+                        p,
+                        end - vec2(175. + extra, -11.),
+                        format!("{} 项范围外", paths.len()),
+                        12.,
+                        c.amber,
+                    );
+                    if button(ui, center(end - vec2(161., 0.), 102., 33.),
+                        "一键加入保护", "", Kind::Soft, !self.busy)
+                        .on_hover_text(format!(
+                            "加入以下子程序的所有实例，包括其他应用调用的实例。请勿加入系统服务或隧道客户端。\n\n{}",
+                            paths.join("\n")
+                        ))
+                        .clicked()
+                    {
+                        let selected = paths.join("|");
+                        self.add_children(&key, &selected);
+                        return;
+                    }
+                }
+                let b = center(end - vec2(60., 0.), 84., 33.);
+                if proc.protected {
+                    if button(ui, b, "结束", "", Kind::Ghost, !self.busy)
+                        .on_hover_text(format!("仅结束 PID {}", proc.pid))
+                        .clicked()
+                    {
+                        self.dialog = Some(Dialog::Confirm(
+                            format!("结束 {}？", name(&proc.path)),
+                            format!(
+                                "将强制结束 PID {}，未保存的数据可能丢失。其他实例和保护规则会保留。\n\n{}",
+                                proc.pid, proc.path
+                            ),
+                            Action::End(proc.clone()),
+                        ));
+                    }
+                } else if button(ui, b, "加入保护", "", Kind::Soft, !self.busy)
+                    .on_hover_text("加入主程序组，对此 EXE 路径的所有实例生效")
+                    .clicked()
+                {
+                    let path = proc.path.clone();
+                    self.add_children(&key, &path);
+                    return;
+                }
+            }
+        }
+    }
+    fn events(&mut self, ui: &mut Ui, c: Colors) {
+        let r = rect(ui, 43.);
+        text(
+            ui.painter(),
+            r.left_center(),
+            "本次运行的网络变化和操作记录",
+            14.,
+            c.dim,
+        );
+        if button(
+            ui,
+            center(r.right_center() - vec2(53., 0.), 106., 34.),
+            "服务日志",
+            "\u{E8A5}",
+            Kind::Soft,
+            self.report.installed,
+        )
+        .clicked()
+        {
+            self.dialog = Some(Dialog::Details(
+                match policy::directory()
+                    .and_then(|d| Ok(std::fs::read_to_string(d.join("log").join("events.log"))?))
+                {
+                    Ok(content) => content
+                        .lines()
+                        .rev()
+                        .take(80)
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                    Err(e) => format!("未读取到服务日志  {e}"),
+                },
+            ));
+        }
+        for (time, msg, warn) in &self.logs {
+            let r = rect(ui, 56.);
+            let p = ui.painter();
+            panel(p, r, c);
+            text(p, r.left_center() + vec2(18., 0.), time, 13., c.dim);
+            p.circle_filled(
+                r.left_center() + vec2(97., 0.),
+                3.5,
+                if *warn { c.amber } else { c.blue },
+            );
+            line(p, slot(r, 115., 20.), msg, 14., c.fg, false);
+            if hit(ui, r, true).on_hover_text(msg).clicked() {
+                self.dialog = Some(Dialog::Details(msg.clone()));
+            }
+        }
+    }
+    fn switch_theme(&mut self) {
+        self.dark = !self.dark;
+        if let Err(e) = desktop::save("Dark", self.dark) {
+            self.message(e.to_string(), true);
+        }
+    }
+    fn settings(&mut self, ui: &mut Ui, c: Colors) {
+        for (i, title, desc, on) in [
+            (0, "深色模式", "切换界面配色", Some(self.dark)),
+            (
+                1,
+                "关闭窗口时收起到托盘",
+                "最小化保留在任务栏。单击托盘图标恢复，右键可退出界面",
+                Some(self.close_to_tray),
+            ),
+            (
+                2,
+                "开机自启动",
+                "安装账户登录后以管理员权限启动到托盘。后台服务随系统启动",
+                self.startup,
+            ),
+        ] {
+            let r = rect(ui, 83.);
+            let p = ui.painter();
+            panel(p, r, c);
+            bold(p, r.left_center() + vec2(21., -12.), title, 15., c.fg);
+            line(
+                p,
+                slot(r.translate(vec2(0., 14.)), 21., 90.),
+                desc,
+                13.,
+                c.dim,
+                false,
+            );
+            let toggle = r.right_center() - vec2(47., 0.);
+            if let Some(enabled) = on {
+                p.rect_filled(
+                    center(toggle, 45., 25.),
+                    13,
+                    if enabled { c.primary } else { c.dim },
+                );
+                p.circle_filled(
+                    toggle + vec2(if enabled { 10. } else { -10. }, 0.),
+                    9.,
+                    WHITE,
+                );
+                if hit(ui, r, true).clicked() {
+                    match i {
+                        0 => self.switch_theme(),
+                        1 => {
+                            self.close_to_tray = !self.close_to_tray;
+                            if let Err(e) = desktop::save("CloseToTray", self.close_to_tray) {
+                                self.message(e.to_string(), true);
+                            }
+                        }
+                        _ => match desktop::startup(Some(!enabled)) {
+                            Ok(v) => self.startup = Some(v),
+                            Err(e) => self.message(format!("无法修改自启动设置  {e}"), true),
+                        },
+                    }
+                }
+            } else {
+                text(p, toggle - vec2(23., 0.), "不可用", 13., c.dim);
+            }
+        }
+        ui.add_space(14.);
+        ui.label(RichText::new("关于 TunnelLatch").size(16.).color(c.fg));
+        let note = concat!(
+            "仅支持独立 TUN 和全隧道 TAP。保护开启时只授权 IPv4，阻断 IPv6。",
+            "纯系统代理不受支持。请勿将隧道客户端、远程桌面、系统服务或共享宿主加入列表。",
+            "请在授权后启动应用，已有连接可能无法立即中断。"
+        );
+        ui.label(RichText::new(note).size(14.).color(c.dim));
+    }
+
+    pub(super) fn select(&mut self, a: &Adapter, ip: Option<Ipv4Addr>) {
+        let mode = ip.map(|s| s.to_string()).unwrap_or_else(|| "auto".into());
+        let action = Action::Edit(format!("select {} {mode}", a.identity.guid));
+        if let Some(s) = self.report.policy.as_ref() {
+            if s.interface.as_ref() == Some(&a.identity) && s.source == ip {
+                return;
+            }
+            if s.enabled {
+                self.dialog = Some(Dialog::Confirm(
+                    "切换全部应用的网络设置？".into(),
+                    format!(
+                        "将改用 {}，{}。切换时会重新授权，现有连接可能中断。",
+                        a.alias,
+                        ip.map(|v| format!("固定为 {v}"))
+                            .unwrap_or_else(|| "自动跟随地址".into())
+                    ),
+                    action,
+                ));
+            } else {
+                self.next = Some(action);
+            }
+        }
+    }
+}
+
+fn p_marker(p: &Painter, pos: Pos2, label: String, color: Color32) {
+    p.circle_filled(pos, 3.5, color);
+    text(p, pos + vec2(10., 0.), label, 13., color);
+}

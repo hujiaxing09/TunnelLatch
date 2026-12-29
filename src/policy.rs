@@ -1,0 +1,835 @@
+use crate::{
+    network::{self, Identity},
+    pipe,
+    process::Families,
+    wfp,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    net::Ipv4Addr,
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+use windows::{Win32::Storage::FileSystem::*, core::HSTRING};
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct App {
+    pub path: String,
+    // Retain the exact BFE identity even if an update temporarily removes the executable.
+    id: Vec<u8>,
+    // FILETIME sampled after the first deny commit, never before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_at: Option<u64>,
+}
+fn local(path: &str) -> Result<()> {
+    let s = path.as_bytes();
+    ensure!(
+        s.len() > 3
+            && s[0].is_ascii_alphabetic()
+            && &s[1..3] == b":\\"
+            && !path[3..].contains([':', '/', '\0', '\r', '\n'])
+            && path.to_ascii_lowercase().ends_with(".exe"),
+        "需要本机固定磁盘上的 EXE 绝对路径"
+    );
+    ensure!(
+        unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) } == 3,
+        "仅支持本机固定磁盘"
+    );
+    Ok(())
+}
+
+impl App {
+    pub fn id(&self) -> &[u8] {
+        &self.id
+    }
+
+    pub fn resolve(path: &str) -> Result<Self> {
+        local(path)?;
+        let full = fs::canonicalize(path).with_context(|| format!("无法读取 {path}"))?;
+        ensure!(full.is_file(), "需要文件路径");
+        let resolved = full.to_str().context("文件名不是有效的 Unicode")?;
+        let path = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
+        local(path)?;
+        let id = wfp::app_id(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            id,
+            blocked_at: None,
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub enabled: bool,
+    pub source: Option<Ipv4Addr>,
+    pub interface: Option<Identity>,
+    pub apps: Vec<App>,
+    #[serde(default, skip_serializing_if = "Families::is_empty")]
+    pub families: Families,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Snapshot {
+    #[serde(default)]
+    pub standard: bool,
+    #[serde(default)]
+    pub batch_add: bool,
+    pub families: Option<Families>,
+    pub enabled: bool,
+    pub granted: bool,
+    pub reason: String,
+    pub source: Option<Ipv4Addr>,
+    pub paths: Vec<String>,
+    /// Indices into paths. These EXEs have denies but no permit.
+    #[serde(default)]
+    pub waiting: Vec<usize>,
+    pub interface: Option<Identity>,
+}
+
+pub const MAX_APPS: usize = 128;
+
+/// Shared by the service and GUI. Win32 paths cannot contain '|'.
+pub struct AddRequest<'a> {
+    pub parent: Option<&'a str>,
+    pub paths: Vec<&'a str>,
+}
+
+impl<'a> AddRequest<'a> {
+    pub fn parse(command: &'a str) -> Result<Self> {
+        ensure!(
+            command.len() <= pipe::MAX_BATCH,
+            "选择的路径过长，请分批添加"
+        );
+        let (op, args) = command.split_once(' ').context("缺少程序路径")?;
+        let mut entries = args.split('|');
+        let parent = (op == "add-children").then(|| entries.next().unwrap_or_default());
+        let paths: Vec<_> = entries.collect();
+        ensure!(
+            match op {
+                "add" => paths.len() == 1,
+                "add-many" => paths.len() >= 2,
+                "add-children" => !paths.is_empty(),
+                _ => false,
+            },
+            "应用数量无效"
+        );
+        for path in parent.into_iter().chain(paths.iter().copied()) {
+            ensure!(
+                !path.is_empty() && !path.contains(['\0', '\n', '\r']),
+                "程序路径无效"
+            );
+            // Each added path must still be removable with one ordinary command.
+            ensure!(
+                path.len() + "remove-path ".len() <= pipe::MAX_COMMAND,
+                "程序路径过长  {path}"
+            );
+        }
+        Ok(Self { parent, paths })
+    }
+}
+
+impl Snapshot {
+    pub fn members(&self, root: &str) -> Option<&Vec<String>> {
+        self.families.as_ref()?.get(root)
+    }
+    pub fn roots(&self) -> impl Iterator<Item = &String> {
+        self.paths.iter().filter(|p| {
+            !self
+                .families
+                .iter()
+                .flat_map(|f| f.values())
+                .any(|v| v.contains(p))
+        })
+    }
+    pub fn contains(&self, path: &str) -> bool {
+        let key = path.to_lowercase();
+        self.paths.iter().any(|p| p.to_lowercase() == key)
+    }
+    pub fn waiting_for(&self, path: &str) -> bool {
+        if self.waiting.is_empty() {
+            return false;
+        }
+        let key = path.to_lowercase();
+        self.waiting
+            .iter()
+            .any(|&i| self.paths.get(i).is_some_and(|p| p.to_lowercase() == key))
+    }
+    pub fn group_waiting(&self, path: &str) -> bool {
+        self.waiting_for(path)
+            || self
+                .members(path)
+                .is_some_and(|v| v.iter().any(|p| self.waiting_for(p)))
+    }
+    pub fn check_add(&self, request: &mut AddRequest<'_>) -> Result<()> {
+        if let Some(parent) = request.parent {
+            ensure!(
+                self.roots().any(|root| root == parent),
+                "主程序已移除或分组已变更，请刷新后重试"
+            );
+        }
+        let mut seen: std::collections::HashSet<_> =
+            self.paths.iter().map(|p| p.to_lowercase()).collect();
+        request
+            .paths
+            .retain(|path| seen.insert(path.to_lowercase()));
+        if request.paths.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.paths.len() + request.paths.len() <= MAX_APPS,
+            "保护列表最多容纳 {MAX_APPS} 个程序，当前已有 {} 个",
+            self.paths.len()
+        );
+        // Keep the complete list readable over the pipe, including after
+        // multiple batches. Reserve space for status and interface metadata.
+        let size = self.paths.iter().map(|p| p.len()).sum::<usize>()
+            + request.paths.iter().map(|p| p.len()).sum::<usize>();
+        ensure!(
+            size <= pipe::MAX_BATCH,
+            "保护列表中的路径总长度超过 48 KiB，请减少选择"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Base {
+    pub ids: Vec<Vec<u8>>,
+    pub issue: Option<String>,
+}
+
+impl Config {
+    pub fn snapshot(&self, granted: bool, reason: &str) -> Snapshot {
+        Snapshot {
+            standard: true,
+            batch_add: true,
+            families: Some(self.families.clone()),
+            enabled: self.enabled,
+            granted,
+            reason: reason.into(),
+            source: self.source,
+            paths: self.apps.iter().map(|a| a.path.clone()).collect(),
+            waiting: Vec::new(),
+            interface: self.interface.clone(),
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.source.is_none() || self.interface.is_some(),
+            "固定地址需要选择网卡"
+        );
+        ensure!(
+            self.version == 1 && self.apps.len() <= MAX_APPS,
+            "配置版本或应用数量无效"
+        );
+        if self.enabled {
+            ensure!(
+                !self.apps.is_empty() && self.interface.is_some(),
+                "请先添加应用并选择网络接口"
+            );
+        }
+        for (i, app) in self.apps.iter().enumerate() {
+            ensure!(
+                app.id.len() >= 4
+                    && app.id.len() <= 65536
+                    && app.id.ends_with(&[0, 0])
+                    && app.id.len() % 2 == 0
+                    && !self.apps[..i].iter().any(|other| other.id == app.id),
+                "无效或重复的 App ID"
+            );
+        }
+        let mut assigned = std::collections::HashSet::new();
+        for (root, members) in &self.families {
+            for path in std::iter::once(root).chain(members) {
+                ensure!(
+                    assigned.insert(path) && self.apps.iter().any(|a| a.path == *path),
+                    "应用分组无效"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_size(&self) -> Result<()> {
+        ensure!(
+            toml::to_string(&self.snapshot(false, ""))?.len() <= pipe::MAX_BATCH + 4096,
+            "保护列表过长，请减少选择"
+        );
+        Ok(())
+    }
+    pub(crate) fn ids(&self) -> Vec<Vec<u8>> {
+        self.apps.iter().map(|app| app.id.clone()).collect()
+    }
+    pub fn base(&self) -> Base {
+        let mut base = Base::default();
+        if !self.enabled {
+            return base;
+        }
+        base.ids = self.ids();
+        for app in &self.apps {
+            // Cover both device paths after a volume remap, but never follow a
+            // redirected path into another program or grant an unconfirmed ID.
+            let problem = match App::resolve(&app.path) {
+                Ok(now) if now.path == app.path && now.id == app.id => continue,
+                Ok(now) if now.path == app.path => {
+                    if !base.ids.contains(&now.id) {
+                        base.ids.push(now.id);
+                    }
+                    format!(
+                        "{} 的 App ID 已变，已请求拒绝新旧身份，请重新添加",
+                        app.path
+                    )
+                }
+                Ok(_) => format!("{} 路径已重定向，新目标不在保护范围", app.path),
+                Err(e) => format!("程序身份未确认，仅保留已知身份的拒绝。{e:#}"),
+            };
+            base.issue.get_or_insert(problem);
+        }
+        base
+    }
+    pub fn edit(&self, command: &str) -> Result<Self> {
+        let mut new = self.clone();
+        let (op, arg) = command.split_once(' ').unwrap_or((command, ""));
+        match (op, arg) {
+            ("enable", "") => new.enabled = true,
+            ("disable", "") => new.enabled = false,
+            ("add" | "add-many" | "add-children", _) => {
+                let mut request = AddRequest::parse(command)?;
+                self.snapshot(false, "").check_add(&mut request)?;
+                for path in request.paths {
+                    let app = App::resolve(path).with_context(|| format!("无法添加 {path}"))?;
+                    if new.apps.iter().any(|a| a.id == app.id) {
+                        continue;
+                    }
+                    if let Some(parent) = request.parent {
+                        ensure!(
+                            app.path.to_lowercase() == path.to_lowercase(),
+                            "子程序路径已重定向，请核对后重试  {path}"
+                        );
+                        new.families
+                            .entry(parent.to_owned())
+                            .or_default()
+                            .push(app.path.clone());
+                    }
+                    new.apps.push(app);
+                }
+                new.check_size()?;
+            }
+            ("remove" | "remove-path" | "remove-family", arg) => {
+                // A confirmation dialog may have stayed open while another
+                // client changed the group. Only remove the exact set shown.
+                let arg = if op == "remove-family" {
+                    let mut paths = arg.split('|');
+                    let root = paths.next().unwrap_or_default();
+                    ensure!(
+                        self.families
+                            .get(root)
+                            .is_some_and(|members| members.iter().map(String::as_str).eq(paths)),
+                        "应用分组已变更，请刷新后重新确认"
+                    );
+                    root
+                } else {
+                    arg
+                };
+                let index = if op != "remove" {
+                    new.apps
+                        .iter()
+                        .position(|a| a.path == arg)
+                        .context("列表已更新，请刷新后重试")?
+                        + 1
+                } else {
+                    arg.parse::<usize>()?
+                };
+                ensure!((1..=new.apps.len()).contains(&index), "应用编号越界");
+                let removed = new.apps.remove(index - 1);
+                if let Some(members) = new.families.remove(&removed.path) {
+                    if op == "remove-family" {
+                        new.apps.retain(|app| !members.contains(&app.path));
+                    }
+                } else {
+                    new.families.retain(|_, members| {
+                        members.retain(|path| path != &removed.path);
+                        !members.is_empty()
+                    });
+                }
+                if new.apps.is_empty() {
+                    new.enabled = false;
+                }
+            }
+            ("select", arg) => {
+                let (guid, mode) = arg.split_once(' ').unwrap_or((arg, "auto"));
+                let a = network::adapters()?
+                    .into_iter()
+                    .find(|a| a.identity.matches_guid(guid))
+                    .context("未找到匹配的独立 TUN 或 TAP 接口")?;
+                new.source = if mode == "auto" {
+                    None
+                } else {
+                    let ip = mode.parse().context("请选择本机 IPv4 地址")?;
+                    ensure!(
+                        a.addresses.contains(&ip),
+                        "此地址已不在所选网卡上，请刷新后重试"
+                    );
+                    Some(ip)
+                };
+                new.interface = Some(a.identity);
+            }
+            _ => bail!("无效命令"),
+        }
+        if !new.enabled {
+            for app in &mut new.apps {
+                app.blocked_at = None;
+            }
+        }
+        new.validate()?;
+        Ok(new)
+    }
+    pub fn summary(&self) -> String {
+        let mut s = format!("enabled = {}\n", self.enabled);
+        if let Some(i) = &self.interface {
+            s.push_str(&format!("interface = {} ({})\n", i.guid, i.description));
+            if let Some(ip) = self.source {
+                s.push_str(&format!("source = {ip}\n"));
+            }
+        }
+        for (idx, a) in self.apps.iter().enumerate() {
+            s.push_str(&format!("{}  {}\n", idx + 1, a.path));
+        }
+        s
+    }
+}
+
+pub fn directory() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .parent()
+        .context("no executable directory")?
+        .to_owned())
+}
+pub fn lock(dir: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join("worker.lock"))
+        .context("无法独占安装目录，请检查权限和服务状态")
+}
+pub fn load(dir: &Path) -> Result<Config> {
+    let file = dir.join("policy.toml");
+    ensure!(file.metadata()?.len() <= 8 * 1024 * 1024, "配置文件过大");
+    let c: Config = toml::from_str(&fs::read_to_string(file)?)?;
+    c.validate()?;
+    Ok(c)
+}
+fn save(dir: &Path, config: &Config) -> Result<()> {
+    let stage = dir.join("policy.tmp");
+    let dest = dir.join("policy.toml");
+    let data = toml::to_string(config)?;
+    ensure!(data.len() <= 8 * 1024 * 1024, "配置文件过大");
+    let mut f = File::create(&stage)?;
+    f.write_all(data.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(stage.as_path()),
+            &HSTRING::from(dest.as_path()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )?;
+    }
+    Ok(())
+}
+
+// The caller has already revoked all permits. A failure here is fatal to this
+// worker. A new worker reconciles the last atomically published configuration.
+fn transition(
+    before: &[Vec<u8>],
+    after: &[Vec<u8>],
+    mut set: impl FnMut(&[Vec<u8>]) -> Result<()>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut union = before.to_vec();
+    for id in after {
+        if !union.contains(id) {
+            union.push(id.clone());
+        }
+    }
+    if union != before {
+        set(&union)?;
+    }
+    publish()?;
+    if union != after {
+        set(after)?;
+    }
+    Ok(())
+}
+pub(crate) fn commit(dir: &Path, before: &[Vec<u8>], new: &mut Config, base: &Base) -> Result<()> {
+    transition(before, &base.ids, wfp::replace_base, || {
+        if new.enabled {
+            let now = crate::process::now();
+            for app in &mut new.apps {
+                app.blocked_at.get_or_insert(now);
+            }
+        }
+        save(dir, new)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    fn fixture(n: u8) -> Config {
+        Config {
+            families: Families::new(),
+            version: 1,
+            enabled: true,
+            source: None,
+            interface: Some(Identity {
+                guid: "g".into(),
+                description: "t".into(),
+                kind: 53,
+            }),
+            apps: vec![App {
+                path: format!(r"C:\{n}.exe"),
+                id: vec![n, 0, 0, 0],
+                blocked_at: None,
+            }],
+        }
+    }
+    #[test]
+    fn standard_snapshot_only_lists_selected_paths() {
+        let state = fixture(1).snapshot(true, "test");
+        let decoded: Snapshot = toml::from_str(&toml::to_string(&state).unwrap()).unwrap();
+        assert!(decoded.standard && decoded.families.unwrap().is_empty());
+        assert!(state.contains(r"C:\1.exe") && !state.contains(r"C:\helper.exe"));
+    }
+    #[test]
+    fn service_rejects_legacy_discovery_commands() {
+        let mut config = fixture(1);
+        config.apps[0].path = r"C:\Apps\Editor\editor.exe".into();
+        for op in ["follow", "add-auto"] {
+            let command = format!("{op} {}", config.apps[0].path);
+            assert_eq!(config.edit(&command).unwrap_err().to_string(), "无效命令");
+        }
+    }
+    #[test]
+    fn crash_at_each_commit_boundary() {
+        for fail in 0..=3 {
+            let (old, new) = (vec![vec![1]], vec![vec![2]]);
+            let active = RefCell::new(old.clone());
+            let desired = RefCell::new(old.clone());
+            let mut stage = 0;
+            let res = transition(
+                &old,
+                &new,
+                |ids| {
+                    stage += 1;
+                    ensure!(
+                        !((stage == 1 && fail == 0) || (stage == 2 && fail == 2)),
+                        "injected transaction failure"
+                    );
+                    assert!(desired.borrow().iter().all(|id| ids.contains(id)));
+                    active.replace(ids.to_vec());
+                    Ok(())
+                },
+                || {
+                    ensure!(fail != 1, "injected write failure");
+                    assert!(new.iter().all(|id| active.borrow().contains(id)));
+                    desired.replace(new.clone());
+                    Ok(())
+                },
+            );
+            assert_eq!(res.is_ok(), fail == 3);
+            assert!(
+                desired
+                    .borrow()
+                    .iter()
+                    .all(|id| active.borrow().contains(id))
+            );
+            if fail == 3 {
+                assert_eq!(*active.borrow(), new);
+            }
+        }
+    }
+    #[test]
+    fn missing_config_does_not_disable() {
+        let dir = std::env::temp_dir().join(format!("tl-config-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        assert!(load(&dir).is_err());
+        let handle = lock(&dir).unwrap();
+        assert!(lock(&dir).is_err());
+        drop(handle);
+        let c = fixture(5);
+        save(&dir, &c).unwrap();
+        assert_eq!(load(&dir).unwrap(), c);
+        let disabled = c.edit("disable").unwrap();
+        save(&dir, &disabled).unwrap();
+        assert!(load(&dir).unwrap().base().ids.is_empty());
+        fs::write(dir.join("policy.toml"), "enabled = false").unwrap();
+        assert!(load(&dir).is_err());
+        fs::remove_file(dir.join("policy.toml")).unwrap();
+        fs::remove_file(dir.join("worker.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn reject_malformed_or_ambiguous_commands() {
+        let c = fixture(2);
+        for request in [
+            "remove 0",
+            "remove 2",
+            "disable now",
+            "enable extra",
+            "add ../x.exe",
+            r"add \\host\share\x.exe",
+            r"add C:\x.exe:h.exe",
+            "add C:\\a.exe\n",
+        ] {
+            assert!(c.edit(request).is_err());
+        }
+        let mut bad = c.clone();
+        bad.apps.push(c.apps[0].clone());
+        assert!(bad.validate().is_err());
+        let empty = c.edit("remove 1").unwrap();
+        assert!(!empty.enabled);
+        assert!(empty.edit("enable").is_err());
+    }
+    #[test]
+    fn batch_limits_and_invalid_separators() {
+        let paths = (0..100)
+            .map(|i| format!(r"C:\Apps\工具\{}\{i}.exe", "字".repeat(30)))
+            .collect::<Vec<_>>();
+        let cmd = format!("add-many {}", paths.join("|"));
+        assert!(cmd.len() > pipe::MAX_COMMAND);
+        let req = AddRequest::parse(&cmd).unwrap();
+        assert_eq!(req.paths.len(), 100);
+        assert!(AddRequest::parse(&cmd.repeat(6)).is_err());
+        for cmd in [
+            "add-many a|",
+            "add-children |b",
+            "add-children a|b||c",
+            "add-children a",
+        ] {
+            assert!(AddRequest::parse(cmd).is_err());
+        }
+    }
+
+    #[test]
+    fn batch_validates_the_entire_selection_before_returning_a_config() {
+        let config = fixture(1);
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.to_str().unwrap().trim_start_matches(r"\\?\");
+        let other = format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap());
+        let added = config.edit(&format!("add-many {path}|{other}")).unwrap();
+        assert_eq!(added.apps.len(), 3);
+        let grouped = config
+            .edit(&format!(r"add-children C:\1.exe|{path}|{other}"))
+            .unwrap();
+        assert_eq!(grouped.apps, added.apps);
+        assert_eq!(grouped.families[r"C:\1.exe"].len(), 2);
+        assert!(
+            config
+                .edit(&format!(r"add-children C:\1.exe|{path}|missing"))
+                .is_err()
+        );
+        assert!(config.edit(&format!("add-many {path}|missing")).is_err());
+        assert_eq!(
+            config.edit(&format!("add-many {path}|{path}")).unwrap(),
+            config.edit(&format!("add {path}")).unwrap()
+        );
+        assert_eq!(added.edit(&format!("add {path}")).unwrap(), added);
+        assert!(config.edit(&format!("add {path}|{other}")).is_err());
+        assert!(
+            config
+                .edit(&format!(r"add-children C:\removed.exe|{path}"))
+                .is_err()
+        );
+        assert_eq!(config, fixture(1));
+    }
+
+    #[test]
+    fn shared_children_are_deduplicated_before_capacity_and_persist_with_the_first_owner() {
+        let mut config = fixture(1);
+        config
+            .apps
+            .extend((2..=126).map(|n| fixture(n).apps.remove(0)));
+        let dir = std::env::var("SystemRoot").unwrap();
+        let a = format!(r"{dir}\explorer.exe");
+        let b = format!(r"{dir}\System32\cmd.exe");
+        let first = config.edit(&format!(r"add-children C:\1.exe|{a}")).unwrap();
+        let both = first
+            .edit(&format!(
+                r"add-children C:\2.exe|{}|{b}|{b}",
+                a.to_uppercase()
+            ))
+            .unwrap();
+        let restored: Config = toml::from_str(&toml::to_string(&both).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.apps.len(), MAX_APPS);
+        assert_eq!(restored.families[r"C:\1.exe"], first.families[r"C:\1.exe"]);
+        assert_eq!(restored.families[r"C:\2.exe"].len(), 1);
+        assert_eq!(
+            restored
+                .edit(&format!(r"add-children C:\2.exe|{a}|{b}"))
+                .unwrap(),
+            restored
+        );
+    }
+
+    #[test]
+    fn manual_external_child_persists_and_has_its_own_wfp_identity() {
+        let exe = std::env::current_exe().unwrap();
+        let root = App::resolve(exe.to_str().unwrap().trim_start_matches(r"\\?\")).unwrap();
+        let helper = App::resolve(&format!(
+            r"{}\explorer.exe",
+            std::env::var("SystemRoot").unwrap()
+        ))
+        .unwrap();
+        let mut config = fixture(1);
+        config.apps = vec![root.clone()];
+        let cmd = format!("add-children {}|{}", root.path, helper.path);
+        let grouped = config.edit(&cmd).unwrap();
+        let restored: Config = toml::from_str(&toml::to_string(&grouped).unwrap()).unwrap();
+        restored.validate().unwrap();
+        let state = restored.snapshot(true, "");
+        assert_eq!(state.roots().collect::<Vec<_>>(), [&root.path]);
+        assert_eq!(
+            state.members(&root.path).unwrap(),
+            std::slice::from_ref(&helper.path)
+        );
+        assert!(state.contains(&helper.path));
+        let base = restored.base();
+        assert!(base.issue.is_none());
+        assert_eq!(base.ids, [root.id, helper.id]);
+        assert_eq!(restored.edit(&cmd).unwrap(), restored);
+        assert!(
+            restored
+                .edit(&format!("add-children {}|missing", helper.path))
+                .unwrap_err()
+                .to_string()
+                .contains("主程序")
+        );
+        assert_eq!(
+            restored
+                .edit(&format!("remove-path {}", helper.path))
+                .unwrap(),
+            config
+        );
+        let single = restored.edit("remove 1").unwrap();
+        assert!(single.enabled && single.families.is_empty() && single.apps[0].path == helper.path);
+        assert!(
+            restored
+                .edit(&format!("remove-family {}|wrong", root.path))
+                .is_err()
+        );
+        let empty = restored
+            .edit(&format!("remove-family {}|{}", root.path, helper.path))
+            .unwrap();
+        assert!(!empty.enabled && empty.apps.is_empty() && empty.families.is_empty());
+    }
+
+    #[test]
+    fn activation_waits_for_preexisting_images_across_service_restarts() -> Result<()> {
+        let current = std::env::current_exe()?;
+        let path = current.to_str().unwrap().trim_start_matches(r"\\?\");
+        let mut config = fixture(1);
+        let mut running = App::resolve(path)?;
+        running.blocked_at = Some(crate::process::now());
+        config.apps.push(running);
+        config.families.insert(
+            config.apps[0].path.clone(),
+            vec![config.apps[1].path.clone()],
+        );
+        let loaded: Config = toml::from_str(&toml::to_string(&config)?)?;
+        let mut state = loaded.snapshot(true, "");
+        state.waiting = crate::process::waiting(&loaded.apps)?;
+        assert_eq!(state.waiting, [1]);
+        assert!(state.group_waiting(&loaded.apps[0].path));
+        assert!(!state.waiting_for(&loaded.apps[0].path));
+        assert!(state.waiting_for(path));
+        assert_eq!(loaded.edit(&format!("add {path}"))?, loaded);
+        assert!(
+            loaded
+                .edit("disable")?
+                .apps
+                .iter()
+                .all(|a| a.blocked_at.is_none())
+        );
+        config.apps[1].blocked_at = Some(1);
+        assert!(crate::process::waiting(&config.apps)?.is_empty());
+        assert_eq!(config.base().ids, config.ids());
+        Ok(())
+    }
+    #[test]
+    fn mixed_batch_counts_only_new_paths_at_capacity() {
+        let mut c = fixture(1);
+        c.apps.extend((2..=127).map(|n| fixture(n).apps.remove(0)));
+        let path = std::env::current_exe().unwrap();
+        let app = path.to_str().unwrap().trim_start_matches(r"\\?\");
+        let cmd = format!(r"add-many c:\1.EXE|{app}|{}", app.to_uppercase());
+        let full = c.edit(&cmd).unwrap();
+        assert_eq!(full.apps.len(), MAX_APPS);
+        assert_eq!(full.edit(&cmd).unwrap(), full);
+    }
+    #[test]
+    fn real_exe_config_round_trip() {
+        let path = std::env::current_exe().unwrap();
+        let app = App::resolve(path.to_str().unwrap().trim_start_matches(r"\\?\")).unwrap();
+        let mut config = fixture(1);
+        config.apps = vec![app];
+        config.validate().unwrap();
+        let copy: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(config, copy);
+        assert!(config.base().issue.is_none());
+    }
+
+    #[test]
+    fn stale_app_id_blocks_both_identities_without_granting() {
+        let exe = std::env::current_exe().unwrap();
+        let app = App::resolve(exe.to_str().unwrap().trim_start_matches(r"\\?\")).unwrap();
+        let mut config = fixture(1);
+        let saved = config.apps[0].id.clone();
+        config.apps[0].path = app.path;
+        let base = config.base();
+        assert_eq!(base.ids, [saved, app.id]);
+        assert!(base.issue.is_some());
+        let off = config.edit("disable").unwrap().base();
+        assert!(off.ids.is_empty() && off.issue.is_none());
+    }
+
+    #[test]
+    fn fixed_source_round_trip_and_safe_path_removal() {
+        let mut c = fixture(2);
+        let old = toml::to_string(&c).unwrap();
+        assert_eq!(toml::from_str::<Config>(&old).unwrap().source, None);
+        c.source = Some(Ipv4Addr::new(10, 0, 0, 8));
+        assert_eq!(
+            toml::from_str::<Config>(&toml::to_string(&c).unwrap()).unwrap(),
+            c
+        );
+        let s = c.snapshot(true, "测试");
+        assert_eq!(
+            toml::from_str::<Snapshot>(&toml::to_string(&s).unwrap()).unwrap(),
+            s
+        );
+        assert!(c.edit(r"remove-path C:\1.exe").is_err());
+        let removed = c.edit(r"remove-path C:\2.exe").unwrap();
+        assert!(!removed.enabled && removed.apps.is_empty());
+    }
+    #[test]
+    fn removing_one_missing_app_keeps_the_other_blocked() {
+        let mut c = fixture(1);
+        c.apps.extend(fixture(2).apps);
+        c.apps[1].path = r"C:\missing-tl-test-dir-531ec9\absent.exe".into();
+        let base = c.edit("remove 1").unwrap().base();
+        assert_eq!(base.ids, [c.apps[1].id.clone()]);
+        assert!(base.issue.is_some());
+    }
+}

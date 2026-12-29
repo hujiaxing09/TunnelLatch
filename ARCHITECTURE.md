@@ -1,0 +1,97 @@
+# TunnelLatch 架构
+
+目标平台为 Windows 10/11 x64。本文先定义约束和可证伪的假设。维护计划与验证清单分别见 [PLAN.md](PLAN.md) 和 [TEST_REPORT.md](TEST_REPORT.md)。
+
+## 安全边界
+
+- Windows 服务在 LocalSystem 下持有策略。客户端只提交操作，服务从系统读取接口身份并生成规则。只信任本机管理员、SYSTEM、BFE、内核、隧道驱动与安装目录。普通用户不得写配置或修改授权。
+- 保护单位是 WFP 的 ALE App ID。对本地固定磁盘上的 EXE 解析规范路径，按路径覆盖所有实例。不同路径的副本、子程序、系统 DNS Client、代理服务代发流量及共享宿主都需单独评估。V1 不支持纯系统代理、应用容器或依赖入站监听的服务。拒绝应用回环可减少本地代理转发，需评估兼容性。
+- 独立 TUN 或 TAP 从虚拟接口候选中由管理员明确选定。持久身份包含接口 GUID、描述和类型，别名只用于显示。每次重新获取 LUID。重建后 GUID 变化必须重新选择。此身份无法证明隧道对端、加密状态或特定地区。不请求公网地址。仅当 IPv4 有可用单播地址、路由和强主机发送约束时才尝试授权。
+- 后台服务不改路由、不全局封网、不控制目标进程。只有用户在界面里选择并确认才会结束指定实例。其它应用没有匹配的 App ID。管理员应避免将隧道承载进程加入列表。
+
+## TAP-Windows 识别
+
+部分客户端在全局模式下提供独立 TAP 网络接口。不能凭协议名推断其他版本或客户端的网络拓扑。纯 WinINET、WinHTTP 或 SOCKS 代理没有可供本策略验证的独立下一跳。放行本机代理端口会把后续连接交给另一个进程，因此不添加这种许可。
+
+保留 ifType 53 的虚拟接口筛选。ifType 6 通常为以太网，只对非硬件、非过滤接口增加严格限定。使用 [CM_Get_Device_ID_ListW](https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_id_listw) 按 tap0901 驱动服务枚举在场设备，禁止创建新设备节点。通过[设备软件键](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/opening-software-keys-for-all-devices-in-a-setup-class)只读核对 ComponentId 为 tap0901 或 root\\tap0901，NetCfgInstanceId 必须与 IP Helper 接口 GUID 唯一匹配。身份不符、缺失或重复时不接受该 TAP。此检查信任管理员和系统驱动，不能证明具体哪个进程持有 TAP。
+
+TAP 要求同一 LUID 存在有效的 IPv4 默认路由或两条互补 /1。只有连接子网、单条 /1、另一个地址族或另一接口上的路由均不能满足。路由条目仅作为授权前提，更具体的直连路由仍由 WFP 的本地接口与下一跳条件限制。该模式暂不接纳分流 TAP。
+
+两类接口均排除回环、已失效和 [MIB_IPPROTO_LOCAL 本地路由](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipforward_row2)。仅剩系统自动生成的本地子网时不签发许可。TUN 仍支持显式分流路由，单独一条有效的非本地路由也可能满足条件。不能据此推断所有目标都走隧道或远端仍在响应。路由诊断还要求首选源地址在对应接口的可用地址集合内。
+
+## 策略与生命周期
+
+| 对象 | 生存期 | 策略 |
+| --- | --- | --- |
+| 私有 provider、sublayer | 持久，不绑定可停用的服务名 | 固定 GUID，验证所有权，清理不匹配时中止 |
+| ALE_AUTH_CONNECT_V4/V6 | 开机和持久各一套 | 每应用低权重 BLOCK，无协议限制 |
+| ALE_AUTH_RECV_ACCEPT_V4/V6 | 开机和持久各一套 | 拒绝新入站流，防止经入站创建的双向流绕行 |
+| ALE_AUTH_CONNECT_V4 | 动态会话 | 同子层高权重软 PERMIT，须同时匹配 App ID、IP_LOCAL_INTERFACE、IP_NEXTHOP_INTERFACE，后两者为已验证 LUID |
+
+V1 只为 IPv4 出站连接授权，覆盖 TCP、UDP、QUIC 等。IPv6 保留拒绝，构造过滤器时拒绝任何非 IPv4 出站层的许可。服务仅订阅 IPv4 接口、路由和单播地址事件。通过 BFE 层元数据检查字段，缺少能力、验证失败或事务出错时保持关闭。软许可允许其他子层继续阻断。
+
+`tlctl route` 用 [GetBestRoute2](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getbestroute2) 查询系统首选路由，不先指定接口，再核对返回的 LUID。它只提供查询时的快照，不参与授权。在线探针用 [IP_UNICAST_IF](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options) 约束自己的出站接口并绑定源地址。实测拦截必须另用未绑定的独立 EXE，避免将探针自身限制算成 WFP 的功劳。
+
+按 [FWPM_FILTER0 的标志定义](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_filter0)，BOOTTIME 和 PERSISTENT 互斥。每个 App ID 分别写入四条开机拒绝、四条持久拒绝，只有运行期可以有动态许可。提交、恢复和卸载都[同时枚举开机及禁用对象](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_filter_enum_template0)。只忽略系统附加的 INDEXED 位。出现禁用位、外来对象或异常动作时中止事务。
+
+按 App ID、层、生命周期计算差集，保留已经正确的规则，只新增缺项和删除多余项。发放许可前在同一写事务内逐项核对完整集合。缺项或重复都拒绝授权。离线 audit 分别显示两类数量，单凭计数不能断言策略完整。
+
+动态会话保存本次 [FwpmFilterAdd0](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmfilteradd0) 返回的许可 ID。每 45 秒复核和 `prepare` 启动检查时，在同一 [只读事务](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmtransactionbegin0) 内核对 provider、子层、全部开机及持久拒绝，以及当前会话的许可 ID、层、动作和标记。复核失败即释放动态会话，只尝试修复拒绝。修复成功后等待下一次验证，修复失败则服务报错退出。未授权且已启用时也会在复查时协调拒绝。普通状态查询不会触发写策略。
+
+这项检查缩短了发现过期授权的时间，无法阻止管理员移除规则或 BFE 故障到下一次检查之间的流量。即使回读一致，也需要外部证据验证真实连接。动态许可的条件由构造器与集成测试验证，运行中按本次会话签发的 ID 识别。
+
+1. 启动先读受限目录的配置、核对或补齐两类拒绝，注册 IP 接口、单播地址和路由事件，之后才允许授权。无配置或损坏时不得把它解释为空列表从而删除历史规则。
+2. 变更时先撤销旧动态授权，再更新拒绝，再授权。持久和动态对象要求不同会话，不能跨会话假装一次原子提交。每个规则批次使用独立 WFP 事务，中间状态向拒绝方向收紧。配置切换先覆盖新增保护，再原子发布文件，再清除过时保护。崩溃可造成额外拒绝，重启按已提交配置协调。
+3. 网络事件使旧检查版本失效。先关闭授权，延后 150 毫秒复验网络，期间仍可处理启用请求。提交前后检查代次。休眠撤权，唤醒重验。不缓存公网 IP。服务退出由 BFE 回收动态会话，拒绝规则保留。停止界面不得清理规则。
+4. 只有显式停用、删除应用或管理员独立清理能解除相应保护。离线工具须在服务停止时运行，恢复只建拒绝。删除按 provider、子层和标识限制，异常对象导致整笔回滚。
+
+### 启用边界
+
+从关闭切到开启时，先为已保存的 App ID 提交拒绝，再读文件核对身份。首次启用或新增路径在拒绝提交后记录 Windows FILETIME 到该项的 `blocked_at`，同策略一起落盘。修改网卡或重复添加不重置时间，停用时清除。进程创建时间不晚于该时间的同路径实例仍在运行时，保留该 EXE 的全部拒绝，跳过它的许可。同名候选进程无法核对时保留阻断。其他路径仍可按接口授权。仅有待退出路径时每 4 秒复核进程，旧实例退出后重新验证授权。服务重启时按保存的时间重建等待集合。
+
+快照的 `waiting` 是 `paths` 的零基索引。`granted` 表示存在有效授权，`waiting` 中的 EXE 没有许可。界面和 `prepare` 都会检查目标及其保存的子程序组。运行中加入之前的连接无法追溯保护。[ALE 重授权](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization)不保证收回已经离开协议栈的数据。点击、服务收到命令、WFP 提交是三个不同的时刻。首次连接需要保护时，必须等规则就绪后再启动。时间比较依赖系统时钟，进程快照不能证明曾经退出的进程没有发过包。
+
+### 程序身份变化
+
+在启动、配置变更、网络事件及低频复核时，按规范路径[重新取得 WFP App ID](https://learn.microsoft.com/en-us/windows/win32/api/fwpmu/nf-fwpmu-fwpmgetappidfromfilename0)。若规范路径相同而 ID 已变，在配置记录的拒绝集合中加入本次解析出的新 ID。任一身份未确认时整组不授权，状态显示首个问题。已保存的 ID 不因文件暂时不存在而丢失。无法解析或路径重定向时只保证请求拒绝配置中记录的身份，不自动将另一路径的 EXE 纳入策略。额外发现的 ID 不写入配置，下一次检查按当时解析结果协调。
+
+这项检查无法覆盖路径变动到重新解析之间的时间，也无法追踪管理员移动、复制程序或替换卷的所有情况。需在程序未运行时确认新路径，检查新策略后再启动。多进程程序应包含实际持有套接字的每个 EXE。
+
+## 必须用实测回答的问题
+
+[ALE 对流授权](https://learn.microsoft.com/en-us/windows/win32/fwp/application-layer-enforcement--ale-)，不提供逐包的应用身份与出口联合检查。策略改变会在受影响的流下一个包触发重授权，返回方向可能没有下一跳字段，严格拒绝可能打断正常连接。路由切换与事件到达有时间差，不能假设所有已建立流会同步重新分类。特别检查绑定源地址、弱主机、接口复用、UDP 迁移和 QUIC。实测泄漏即停止发布，重新评估能力边界。
+
+[WFP 启动流程](https://learn.microsoft.com/en-us/windows/win32/fwp/basic-operation)描述了自 TCP/IP 驱动启动起的开机策略以及 BFE 初始化时与持久策略的原子交接。已验证规则出现在开机策略导出中。仍需验证目标 App ID 在真实冷启动中可匹配、BFE 恢复后规则有效，以及独立网关没有收到直连包。BFE 运行中发生故障是单独场景。
+
+重启行为仍有文档差异。[WFP 对象管理](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)将未绑定服务名列为加载持久对象的条件之一，[FWPM_PROVIDER0](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_provider0) 对禁用标志的描述则包含未绑定服务名的情形。不能从用户态服务重启测试推断 BFE 重启结果。实测需在 TunnelLatch 服务重新写入规则前检查 provider 和 filter 禁用位，并结合独立网关抓包。
+
+## 控制面
+
+本地 Named Pipe 禁止远程客户端，首实例保护和显式 DACL 仅放行管理员与 SYSTEM。命令限长、串行修改，无通用执行或任意文件写入。服务线程拥有 WFP 句柄，管道阻塞不能妨碍撤权。配置 TOML 与日志置于管理员可写目录。中文 egui/tray-icon 客户端与服务分进程。状态分清已配置、拒绝生效、授权已提交和通信失败，严禁把策略状态当成抓包结果。
+
+`status` 和 `snapshot` 使用独立的只读管道，旧服务缺少此端点时才回退到管理管道。`prepare` 会重新验证授权，仍走管理管道。两个端点各有一个监听线程，均由同一策略线程按顺序处理。客户端发起请求、服务端接受连接后各自计时，管道读写和服务端等待回复共用各自的 5 秒期限。超时取消未完成的 I/O，丢弃过期排队命令。已开始的策略提交会继续完成，调用方需刷新核对结果，不能自动重放。安装目录的 log 子目录存放安装、服务和界面日志。服务和界面日志各自按 4 MiB 轮转，各保留一份历史文件。
+
+### 桌面客户端
+
+- 管理员界面通过 `snapshot` 读取结构化 TOML 状态，断连显示未知。网络通知在 150 毫秒内合并，最多排队一次。进程归属和应用配置未变时复用进程列表，每 4 秒完整核对。用户操作按顺序立即处理并触发完整刷新。界面刷新周期不参与内核过滤。移除按路径执行，可避免列表编号变化导致误删。
+- 进程选择器只在打开或手动刷新时枚举当前 Windows 会话中可查询路径的 EXE。按完整路径合并同一 EXE 的全部实例，只保留有可见应用窗口的组，过滤 Windows 目录和常见系统组件。无窗口程序可手动选择 EXE。后台线程按需提取本机固定磁盘上 EXE 的图标，按路径缓存，失败时显示占位图。搜索和筛选在本地完成，服务只收到用户选定的路径。服务仍然规范化路径并取得 WFP App ID。PID 不参与授权，界面显示的名称仅作提示。
+- 标准版服务只依赖 BFE，快照标记为 `standard = true`。授权、复核和撤销均通过 WFP 动态会话完成。服务不自动学习子程序路径，也不接受旧版自动识别命令。
+- 进程监控通过 `add-children 主程序|子程序[|子程序…]` 提交单项或整组路径，允许跨目录和跨本地固定磁盘。服务核对主程序仍在列表且是分组根，按不区分大小写的完整路径跳过已有项和批内重复项，再检查容量、解析新路径、检查重定向和重复身份。共享路径只归首次加入的主程序所有。每个子程序都以独立 App ID 写入 `apps`，`families` 保存分组。两者随同一次配置提交生效。界面回读快照核对路径和归属，旧服务缺少分组能力时提示更新。
+- `remove-path` 可单独移除子程序。`remove-family` 传入主程序和确认过的全部子程序路径，成员发生变化时拒绝操作。按编号或路径只移除主程序时，保留其余路径为独立项。批量命令用 Win32 文件名不允许的 `|` 分隔路径，上限 48 KiB，普通命令上限 8192 字节。配置最多 128 个 EXE，添加时同时校验序列化后的快照长度。
+- 启动前通过 `prepare` 复查应用和当前授权，交给[资源管理器](https://devblogs.microsoft.com/oldnewthing/20131118-00/?p=2643/)启动，服务没有执行程序的接口。复查与创建进程不是原子操作。监控根据路径及父子 PID 与创建时间查找可见的子进程。监控按已配置的完整路径折叠，优先显示同路径中没有同路径父进程、且创建最早的实例。未纳入的子进程归最近的已配置祖先进程，共享子程序的实例按运行中的主程序分组，独立启动或主程序退出后回到保存的分组，独立登记的其他 EXE 单独成组。分组不改变保护范围。已退出父进程、瞬时进程、访问受限进程可能缺失。用户确认结束时重新核对路径、创建时间、会话与关键进程标志，使用同一进程句柄执行 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)。
+- 后台服务随系统启动。安装器与发布版界面声明 `requireAdministrator`。安装向导和界面共用安装账户的 `TunnelLatch UI` 登录任务，默认禁用，开启后以最高权限执行 `TunnelLatch.exe --tray`。界面主题和关闭偏好存放在当前账户的 `HKCU\Software\TunnelLatch`。
+- 策略中的可选 `source` 只接受所选网卡拥有的本机 IPv4。固定时检查地址仍然可用，并在 CONNECT_V4 许可上增加 [FWPM_CONDITION_IP_LOCAL_ADDRESS](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-) 的 UINT32 等值约束。跟随时保留两个接口条件，不固定源地址。两种模式均不会为程序改写路由或主动绑定套接字。网卡有多个 IPv4 时，跟随模式的界面显示首个候选地址，实际源地址由 Windows 选择。
+
+## 参考实现与许可
+
+仅参考设计，独立实现。以下为阅读时的源码版本，未拷贝第三方实现。
+
+- Lee-xeo 的 gate.go（MIT，提交 0d9c296b08f0f4eed58ac7aa454a6b8ef7b18fe3）以及同目录 gate_proxy.go、gate_watch_test.go、egress_close_test.go。借鉴关闭起步、代次、配置变化撤权和过期检查。原项目持有代理连接，能主动关闭并取消未完成连接。此处授权受 BFE 会话约束，撤销依赖 ALE 重授权，不能等同于直接关闭套接字。
+- Windows 隧道防火墙的 tunnel/firewall（MIT，提交 6ece77bc487c8aa697e3c092197621c4f3e5ccb8）对象与事务、LUID 匹配。这里限制到应用且只把许可放入动态会话。
+- [simplewall](https://github.com/henrypp/simplewall/blob/6847c5ce15d7f53d5c17414edcb145a345f32325/src/wfp.c)（GPLv3 系列）持久策略与双栈层选择。[wfp-lock](https://github.com/fmuecke/wfp-lock/blob/d4af20d86896f270684e33d1a81fc17c2283dce6/src/wfp_lock.cpp)（GPL-3.0-or-later）对象归属检查和独立流量测试。
+- bazhin 的 src/block.rs（Apache-2.0，提交 1e9eb457557206e0717134fc18a45ecc8324565a）App ID 与集合协调。这里使用持续拒绝和系统事件。
+- [windows-rs](https://github.com/microsoft/windows-rs/blob/11519b97d9a1700ce93f93ac538d5f2e70fa4a57/crates/libs/windows/src/Windows/Win32/NetworkManagement/WindowsFilteringPlatform/mod.rs)（MIT 或 Apache-2.0）生成绑定及指针生命周期。实际依赖以 Cargo.lock 为准。
+
+## Microsoft 依据
+
+[分层可用条件](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)与[接口条件语义](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/filtering-condition-identifiers)用于选择出口字段。[ALE 重授权](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization)界定存量连接风险。[对象生命周期](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)与[过滤仲裁](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration)决定策略拆分。[路由通知](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/notifyroutechange2)与[管道安全](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)用于服务设计。

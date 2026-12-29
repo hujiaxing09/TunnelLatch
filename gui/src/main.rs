@@ -1,0 +1,308 @@
+#![windows_subsystem = "windows"]
+mod app_icon;
+mod batch;
+mod control;
+mod desktop;
+mod dialogs;
+mod picker;
+mod process;
+mod style;
+mod view;
+
+use control::{Action, Report, Status, Update};
+use desktop::TrayAction;
+use eframe::egui::*;
+use std::{
+    collections::VecDeque,
+    io::Write,
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
+};
+use tunnellatch::{event_log::EventLog, network::Adapter, pipe, policy};
+use windows::Win32::{System::Com::*, UI::Shell::IsUserAnAdmin};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Page {
+    #[default]
+    Home,
+    Processes,
+    Events,
+    Settings,
+}
+enum Dialog {
+    Adapter,
+    Source(Adapter),
+    Confirm(String, String, Action),
+    Details(String),
+}
+#[derive(Default)]
+struct Panel {
+    brand: Option<TextureHandle>,
+    icons: app_icon::Icons,
+    expanded: std::collections::HashSet<String>,
+    picker: Option<picker::Picker>,
+    page: Page,
+    report: Report,
+    busy: bool,
+    dark: bool,
+    close_to_tray: bool,
+    startup: Option<bool>,
+    dialog: Option<Dialog>,
+    next: Option<Action>,
+    event_log: Option<EventLog>,
+    logs: VecDeque<(String, String, bool)>,
+    notice: Option<(Instant, String)>,
+}
+
+impl Panel {
+    fn prune_icons(&mut self) {
+        let mut paths = std::collections::HashSet::new();
+        if let Some(policy) = &self.report.policy {
+            paths.extend(policy.paths.iter().map(|p| p.to_lowercase()));
+        }
+        for group in &self.report.groups {
+            paths.extend(group.others.iter().map(|p| p.path.to_lowercase()));
+        }
+        self.icons.retain(&paths);
+    }
+
+    fn log(&mut self, message: String, warning: bool) {
+        let time = desktop::clock();
+        if let Some(file) = &mut self.event_log {
+            let level = if warning { "WARN" } else { "INFO" };
+            let _ = file.write_all(format!("{time} {level} {message}\n").as_bytes());
+        }
+        self.logs.push_front((time, message, warning));
+        self.logs.truncate(200);
+    }
+    fn message(&mut self, message: String, warning: bool) {
+        self.log(message.clone(), warning);
+        if warning {
+            self.dialog = Some(Dialog::Details(message));
+        } else {
+            self.notice = Some((Instant::now(), message));
+        }
+    }
+    fn receive(&mut self, update: Update, tray: Option<&tray_icon::TrayIcon>) {
+        let r = update.report;
+        let previous = self.report.status();
+        let changed = previous != r.status()
+            || self.report.error != r.error
+            || self.report.policy.as_ref().map(|v| &v.reason)
+                != r.policy.as_ref().map(|v| &v.reason)
+            || self.report.policy.as_ref().map(|v| &v.waiting)
+                != r.policy.as_ref().map(|v| &v.waiting);
+        if changed {
+            let mut info = r.label().to_owned();
+            if r.status() == Status::Blocked {
+                info.push_str(&format!("  ·  {}", r.policy.as_ref().unwrap().reason));
+            }
+            if !r.error.is_empty() {
+                info.push_str(&format!("  ·  {}", r.error));
+            }
+            let warning =
+                matches!(r.status(), Status::Blocked | Status::Offline) || !r.error.is_empty();
+            if let Some(t) = tray {
+                let _ = t.set_tooltip(Some(format!("TunnelLatch · {}", r.label())));
+                if warning && (previous != Status::Offline || r.status() == Status::Blocked) {
+                    desktop::notify(t, &info);
+                }
+            }
+            self.log(info, warning);
+        }
+        if self.report.adapters != r.adapters {
+            for a in &r.adapters {
+                if !self.report.adapters.contains(a) {
+                    self.log(
+                        format!(
+                            "{}  ·  {}  {}",
+                            a.alias,
+                            if a.ipv4 {
+                                "网卡就绪"
+                            } else {
+                                "等待连接"
+                            },
+                            a.addresses
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        ),
+                        false,
+                    );
+                }
+            }
+            let removed: Vec<_> = self
+                .report
+                .adapters
+                .iter()
+                .filter(|a| !r.adapters.iter().any(|b| b.identity == a.identity))
+                .map(|a| a.alias.clone())
+                .collect();
+            for a in removed {
+                self.log(format!("{a}  ·  网卡已移除"), true);
+            }
+        }
+        let processes_changed = self.report.groups != r.groups
+            || self.report.policy.as_ref().map(|p| &p.paths) != r.policy.as_ref().map(|p| &p.paths);
+        if processes_changed {
+            self.expanded
+                .retain(|key| r.groups.iter().any(|g| g.root == *key));
+        }
+        self.report = r;
+        if processes_changed && self.picker.is_none() {
+            self.prune_icons();
+        }
+        if let Some(reply) = update.reply {
+            self.busy = false;
+            match reply {
+                Ok(s) if !s.is_empty() => self.message(s, false),
+                Err(e) => self.message(format!("{e:#}"), true),
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Window {
+    panel: Panel,
+    jobs: Sender<Action>,
+    updates: Receiver<Update>,
+    tray: Option<tray_icon::TrayIcon>,
+    tray_events: Receiver<TrayAction>,
+    start_hidden: bool,
+    quitting: bool,
+}
+
+impl Window {
+    fn new(ctx: &Context) -> anyhow::Result<Self> {
+        style::fonts(ctx)?;
+        let (jobs, updates) = control::start(ctx.clone());
+        let (tx, tray_events) = mpsc::channel();
+        let tray = desktop::tray(ctx, tx);
+        let mut panel = Panel {
+            event_log: policy::directory()
+                .ok()
+                .and_then(|dir| EventLog::desktop(&dir)),
+            dark: desktop::preference("Dark", false),
+            close_to_tray: desktop::preference("CloseToTray", true),
+            startup: desktop::startup(None).ok(),
+            ..Default::default()
+        };
+        if let Err(e) = &tray {
+            panel.log(format!("无法创建托盘图标  {e}"), true);
+        }
+        Ok(Self {
+            panel,
+            jobs,
+            updates,
+            tray: tray.ok(),
+            tray_events,
+            quitting: false,
+            start_hidden: std::env::args().any(|a| a == "--tray"),
+        })
+    }
+}
+
+// Leave minimize/restore to Windows. A real quit or a failed tray must
+// never cancel the close request or leave an unreachable hidden window.
+fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
+    if close_to_tray && ctx.input(|i| i.viewport().close_requested()) {
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    } else if start_hidden {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+}
+
+impl eframe::App for Window {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        while let Ok(action) = self.tray_events.try_recv() {
+            match action {
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                TrayAction::Show => self.start_hidden = false,
+            }
+        }
+        if self.tray.is_some() && !self.quitting {
+            tray_visibility(
+                ctx,
+                std::mem::take(&mut self.start_hidden),
+                self.panel.close_to_tray,
+            );
+        }
+        while let Ok(u) = self.updates.try_recv() {
+            self.panel.receive(u, self.tray.as_ref());
+        }
+        self.panel.draw(ctx);
+        if let Some(job) = self.panel.next.take() {
+            self.panel.busy = self.jobs.send(job).is_ok();
+            if !self.panel.busy {
+                self.panel
+                    .message("后台通信已停止，请重新打开界面".into(), true);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn options() -> eframe::NativeOptions {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    let graphics = WgpuSetupCreateNew {
+        power_preference: wgpu::PowerPreference::LowPower,
+        device_descriptor: std::sync::Arc::new(|_| wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    eframe::NativeOptions {
+        wgpu_options: WgpuConfiguration {
+            wgpu_setup: WgpuSetup::CreateNew(graphics),
+            desired_maximum_frame_latency: Some(1),
+            ..Default::default()
+        },
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1080., 720.])
+            .with_min_inner_size([830., 540.])
+            .with_title("TunnelLatch · 应用网络保护")
+            .with_icon(desktop::logo()),
+        centered: true,
+        ..Default::default()
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    if desktop::reveal() {
+        return Ok(());
+    }
+    if pipe::service_status()?.is_some() && !unsafe { IsUserAnAdmin() }.as_bool() {
+        return desktop::elevate(&std::env::current_exe()?);
+    }
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = eframe::run_native(
+        "TunnelLatch",
+        options(),
+        Box::new(|c| Ok(Box::new(Window::new(&c.egui_ctx)?))),
+    );
+    if com.is_ok() {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn main() {
+    if let Err(e) = run() {
+        rfd::MessageDialog::new()
+            .set_title("TunnelLatch")
+            .set_description(format!("{e:#}"))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+}
+#[cfg(test)]
+mod gallery;

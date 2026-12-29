@@ -1,0 +1,17 @@
+/target/
+/dist/
+/evidence/
+*.pcap*
+*.etl
+*.log
+__pycache__/
+*.pyc
+*.key
+*.pfx
+*.pem
+*.crt
+*.jsonl
+.env
+.venv/
+.ruff_cache/
+.pytest_cache/

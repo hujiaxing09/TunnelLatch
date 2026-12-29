@@ -1,0 +1,452 @@
+//! Opt-in visual regression fixtures. Never opens the pipe or touches policy.
+use super::*;
+use process::Process;
+use tunnellatch::{network::Identity, policy::Snapshot};
+use winit::platform::windows::EventLoopBuilderExtWindows;
+
+fn fixture() -> Panel {
+    let adapter = Adapter {
+        identity: Identity {
+            guid: "12345678-0000-0000-0000-000012345678".into(),
+            description: "Virtual Adapter".into(),
+            kind: 53,
+        },
+        alias: "Virtual Adapter".into(),
+        luid: 1234,
+        up: true,
+        ipv4: true,
+        addresses: vec!["10.8.0.2".parse().unwrap()],
+    };
+    let paths: Vec<String> = vec![
+        r"C:\Program Files\TunnelLatch\tlprobe.exe".into(),
+        r"D:\工作目录\测试程序 A\Example.exe".into(),
+        r"C:\Apps\Browser\Browser.exe".into(),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+    ];
+    let mut p = Panel {
+        startup: Some(false),
+        close_to_tray: true,
+        ..Default::default()
+    };
+    p.receive(
+        Update {
+            reply: None,
+            report: Report {
+                installed: true,
+                groups: process::monitor(
+                    [
+                        (3024, paths[0].clone(), true),
+                        (6088, paths[0].clone(), true),
+                        (8012, paths[2].clone(), true),
+                        (8120, paths[3].clone(), true),
+                        (8121, paths[3].clone(), true),
+                        (8122, paths[3].clone(), true),
+                        (9042, r"D:\Shared Tools\Renderer.exe".into(), false),
+                    ]
+                    .into_iter()
+                    .map(|(pid, path, protected)| Process {
+                        pid,
+                        parent: match pid {
+                            8121 | 8122 => 8120,
+                            9042 => 8012,
+                            _ => 1220,
+                        },
+                        created: 0,
+                        path,
+                        protected,
+                    })
+                    .collect(),
+                    &process::Families::new(),
+                ),
+                policy: Some(Snapshot {
+                    families: Some(Default::default()),
+                    batch_add: true,
+                    standard: true,
+                    enabled: true,
+                    granted: true,
+                    interface: Some(adapter.identity.clone()),
+                    paths,
+                    ..Default::default()
+                }),
+                adapters: vec![adapter],
+                error: String::new(),
+            },
+        },
+        None,
+    );
+    p
+}
+
+#[test]
+fn closing_hides_but_minimizing_stays_on_the_taskbar() {
+    let commands = |close, minimized, enabled, startup| {
+        let mut input = RawInput::default();
+        let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        viewport.minimized = Some(minimized);
+        if close {
+            viewport.events.push(ViewportEvent::Close);
+        }
+        let output = Context::default().run(input, |ctx| tray_visibility(ctx, startup, enabled));
+        output.viewport_output[&ViewportId::ROOT].commands.clone()
+    };
+    let hide = ViewportCommand::Visible(false);
+    let cancel = ViewportCommand::CancelClose;
+    let close = commands(true, false, true, false);
+    assert!(close.contains(&hide) && close.contains(&cancel));
+    assert!(!commands(false, true, true, false).contains(&hide));
+    assert!(!commands(true, false, false, false).contains(&cancel));
+    assert!(commands(false, false, false, true).contains(&hide));
+}
+
+#[test]
+fn changing_a_live_source_requires_confirmation() {
+    let mut p = fixture();
+    let a = p.report.adapters[0].clone();
+    p.select(&a, None);
+    assert!(p.next.is_none() && p.dialog.is_none());
+    p.select(&a, Some(a.addresses[0]));
+    assert!(p.next.is_none());
+    assert!(
+        matches!(p.dialog,Some(Dialog::Confirm(_,_,Action::Edit(ref cmd))) if cmd.ends_with(" 10.8.0.2"))
+    );
+}
+
+#[test]
+fn click_a_filtered_process_adds_its_path() {
+    let mut panel = fixture();
+    panel.report.policy = Some(Snapshot::default());
+    let chrome = r"C:\TunnelLatchTestFixture\chrome.exe";
+    panel.picker = Some(picker::Picker {
+        apps: [r"D:\Other.exe", chrome]
+            .into_iter()
+            .map(|path| process::RunningApp {
+                path: path.into(),
+                pids: vec![42],
+            })
+            .collect(),
+        focus: true,
+        ..Default::default()
+    });
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    for _ in 0..16 {
+        frame(&ctx, &mut panel, vec![]);
+    }
+    frame(&ctx, &mut panel, vec![Event::Text("谷歌".into())]);
+    assert_eq!(panel.picker.as_ref().unwrap().query, "谷歌");
+    click(&ctx, &mut panel, pos2(700., 252.));
+    assert!(matches!(panel.next,Some(Action::Edit(ref cmd)) if cmd==&format!("add {chrome}")));
+}
+
+fn frame(ctx: &Context, panel: &mut Panel, events: Vec<Event>) {
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+            events,
+            ..Default::default()
+        },
+        |ctx| panel.draw(ctx),
+    );
+}
+
+fn click(ctx: &Context, panel: &mut Panel, pos: Pos2) {
+    frame(ctx, panel, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(
+            ctx,
+            panel,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn short_dialog_can_grow_and_fit_after_resize() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    let mut measure = |dialog: Dialog, id: Id, size: Vec2| {
+        panel.dialog = Some(dialog);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        for _ in 0..12 {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| panel.draw(ctx),
+            );
+        }
+        let r = ctx.memory(|m| m.area_rect(id).unwrap());
+        assert!(screen.contains_rect(r), "{r:?} outside {screen:?}");
+        r.height()
+    };
+    let mut a = fixture().report.adapters.remove(0);
+    let id = Id::new(("addresses", &a.identity.guid));
+    let size = vec2(830., 540.);
+    let short = measure(Dialog::Source(a.clone()), id, size);
+    a.alias = "VeryLongAdapterName".repeat(6);
+    a.addresses = (1..=24)
+        .map(|n| std::net::Ipv4Addr::new(192, 168, 100, n))
+        .collect();
+    let tall = measure(Dialog::Source(a.clone()), id, size);
+    assert!(tall > short + 100., "{short} -> {tall}");
+    assert!(measure(Dialog::Source(a), id, vec2(1080., 720.)) > tall);
+    measure(Dialog::Adapter, Id::new("adapters"), size);
+}
+
+#[test]
+fn one_click_adds_only_distinct_unlisted_images_in_this_group() {
+    let mut panel = fixture();
+    let policy = panel.report.policy.as_mut().unwrap();
+    policy.enabled = false;
+    let root = r"C:\Apps\Editor\editor.exe";
+    panel.plan_app(root);
+    assert!(matches!(panel.next.take(), Some(Action::Edit(cmd)) if cmd == format!("add {root}")));
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    panel.page = Page::Processes;
+    frame(&ctx, &mut panel, vec![]);
+    let group = &mut panel.report.groups[0];
+    let mut helper = group.others[0].clone();
+    helper.pid += 1;
+    helper.path = helper.path.to_lowercase();
+    group.others.push(helper.clone());
+    helper.pid += 1;
+    helper.path = r"C:\Other\Renderer.exe".into();
+    group.others.push(helper);
+    click(&ctx, &mut panel, pos2(879., 170.));
+    assert!(panel.dialog.is_none());
+    assert!(matches!(panel.next.take(), Some(Action::Batch(cmd))
+        if cmd == r"add-children C:\Apps\Browser\Browser.exe|D:\Shared Tools\Renderer.exe|C:\Other\Renderer.exe"));
+}
+
+fn grouped_fixture() -> Panel {
+    let mut panel = fixture();
+    let group = &mut panel.report.groups[0];
+    group.others[0].protected = true;
+    let child = group.others[0].path.clone();
+    let policy = panel.report.policy.as_mut().unwrap();
+    policy.paths.swap(0, 2);
+    policy.paths.push(child.clone());
+    policy
+        .families
+        .as_mut()
+        .unwrap()
+        .insert(group.main.path.clone(), vec![child]);
+    panel
+}
+
+#[test]
+fn protection_center_confirms_one_child_or_the_exact_group() {
+    let root = r"C:\Apps\Browser\Browser.exe";
+    let child = r"D:\Shared Tools\Renderer.exe";
+    for (pos, command) in [
+        (pos2(1000., 524.), format!("remove-path {child}")),
+        (pos2(1010., 453.), format!("remove-family {root}|{child}")),
+    ] {
+        let ctx = Context::default();
+        style::fonts(&ctx).unwrap();
+        let mut panel = grouped_fixture();
+        frame(&ctx, &mut panel, vec![]);
+        click(&ctx, &mut panel, pos);
+        assert!(
+            matches!(panel.dialog, Some(Dialog::Confirm(_,detail,Action::Edit(cmd))) if cmd == command && detail.contains(child)),
+            "{pos:?}"
+        );
+    }
+}
+
+#[test]
+fn adding_while_enabled_confirms_only_the_chosen_image() {
+    let mut panel = fixture();
+    let root = r"C:\Apps\Editor\editor.exe";
+    panel.plan_app(root);
+    assert!(
+        matches!(panel.dialog, Some(Dialog::Confirm(_, _, Action::Edit(cmd))) if cmd == format!("add {root}"))
+    );
+}
+
+#[test]
+fn process_groups_expand_independently_and_actions_target_one_row() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    panel.page = Page::Processes;
+    frame(&ctx, &mut panel, vec![]);
+    assert!(panel.expanded.is_empty());
+    let row = pos2(380., 170.);
+    click(&ctx, &mut panel, row);
+    assert_eq!(panel.expanded.len(), 1);
+    assert!(panel.expanded.contains(r"c:\apps\browser\browser.exe"));
+    panel.receive(
+        Update {
+            report: panel.report.clone(),
+            reply: None,
+        },
+        None,
+    );
+    assert_eq!(panel.expanded.len(), 1);
+    click(&ctx, &mut panel, pos2(980., 244.));
+    assert!(matches!(
+        panel.next.take(),
+        Some(Action::Batch(cmd)) if cmd == r"add-children C:\Apps\Browser\Browser.exe|D:\Shared Tools\Renderer.exe"
+    ));
+    frame(&ctx, &mut panel, vec![]);
+    click(&ctx, &mut panel, row);
+    assert!(panel.expanded.is_empty());
+    click(&ctx, &mut panel, pos2(980., 170.));
+    assert!(matches!(panel.dialog, Some(Dialog::Confirm(_,_,Action::End(p))) if p.pid == 8012));
+    assert!(panel.next.is_none());
+}
+
+#[test]
+#[ignore = "interactive Windows desktop required, emits test screenshots"]
+fn render_gallery() {
+    let mut opts = options();
+    opts.event_loop_builder = Some(Box::new(|b| {
+        b.with_any_thread(true);
+    }));
+    eframe::run_native(
+        "TunnelLatch Test",
+        opts,
+        Box::new(|cc| {
+            style::fonts(&cc.egui_ctx)?;
+            Ok(Box::new(Gallery(fixture(), 0, 0)))
+        }),
+    )
+    .unwrap();
+}
+struct Gallery(Panel, usize, usize);
+impl eframe::App for Gallery {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let names = [
+            "overview",
+            "dark",
+            "processes",
+            "source",
+            "settings",
+            "add",
+            "adapter",
+            "offline",
+            "picker",
+            "children",
+            "adapter-many",
+            "source-many",
+        ];
+        if self.1 >= names.len() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if self.2 == 0 {
+            self.0 = fixture();
+            match self.1 {
+                0 => self.0 = grouped_fixture(),
+                1 => self.0.dark = true,
+                2 => {
+                    self.0.page = Page::Processes;
+                    self.0
+                        .expanded
+                        .insert(r"c:\apps\browser\browser.exe".into());
+                }
+                3 => self.0.dialog = Some(Dialog::Source(self.0.report.adapters[0].clone())),
+                4 => self.0.page = Page::Settings,
+                5 => {
+                    self.0.report.policy = Some(Snapshot {
+                        standard: true,
+                        ..Default::default()
+                    })
+                }
+                6 => self.0.dialog = Some(Dialog::Adapter),
+                7 => {
+                    self.0.report = Report {
+                        error: "请运行 TunnelLatch 安装程序以安装后台服务".into(),
+                        ..Default::default()
+                    }
+                }
+                8 => {
+                    let paths = [
+                        (r"C:\Program Files\Google\Chrome\Application\chrome.exe", 12),
+                        (r"D:\工作目录\测试程序 A\Example.exe", 1),
+                        (r"C:\Program Files\Mozilla Firefox\firefox.exe", 4),
+                        (
+                            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                            6,
+                        ),
+                        (r"D:\Tools\Editor.exe", 1),
+                    ];
+                    self.0.picker = Some(picker::Picker {
+                        apps: paths
+                            .into_iter()
+                            .map(|(path, n)| process::RunningApp {
+                                path: path.into(),
+                                pids: (1..=n).collect(),
+                            })
+                            .collect(),
+                        ..Default::default()
+                    });
+                }
+                9 => {
+                    self.0 = grouped_fixture();
+                    self.0.page = Page::Processes;
+                    self.0.expanded.insert(self.0.report.groups[0].root.clone());
+                }
+                10 | 11 => {
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(830., 540.)));
+                    let list = &mut self.0.report.adapters;
+                    let mut a = list[0].clone();
+                    a.alias = "办公网络  ·  Virtual Adapter  /  Long virtual adapter name for layout testing  ·  多地址网卡".into();
+                    a.addresses = (1..=16)
+                        .map(|n| std::net::Ipv4Addr::new(192, 168, 118, 100 + n))
+                        .collect();
+                    list[0] = a.clone();
+                    for i in 1..6 {
+                        let mut next = a.clone();
+                        next.alias = format!("Virtual Adapter {i}");
+                        next.identity.guid = format!("12345678-0000-0000-0000-00001234567{i}");
+                        next.addresses.truncate(1);
+                        list.push(next);
+                    }
+                    self.0.dialog = Some(if self.1 == 10 {
+                        Dialog::Adapter
+                    } else {
+                        Dialog::Source(a)
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.0.draw(ctx);
+        self.2 += 1;
+        if self.2 == 12 {
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+        }
+        ctx.input(|i| {
+            for event in &i.events {
+                if let Event::Screenshot { image, .. } = event {
+                    let file = format!("../target/ui-{}.png", names[self.1]);
+                    image::save_buffer(
+                        file,
+                        image.as_raw(),
+                        image.width() as u32,
+                        image.height() as u32,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                    self.1 += 1;
+                    self.2 = 0;
+                }
+            }
+        });
+        assert!(self.2 < 300, "No screenshot callback");
+        ctx.request_repaint();
+    }
+}
