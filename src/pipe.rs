@@ -27,8 +27,10 @@ use windows_service::{
 };
 
 pub const SERVICE: &str = "TunnelLatch";
-const NAME: &str = r"\\.\pipe\TunnelLatch.config.v1";
-const QUERY: &str = r"\\.\pipe\TunnelLatch.status.v1";
+// Only administrators can create pipes below this prefix. Elsewhere a standard
+// process could take the name first and keep the service from starting.
+const NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\TunnelLatch.config.v1";
+const QUERY: &str = r"\\.\pipe\ProtectedPrefix\Administrators\TunnelLatch.status.v1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX: usize = 65536;
 pub const MAX_COMMAND: usize = 8192;

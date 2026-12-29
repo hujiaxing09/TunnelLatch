@@ -94,6 +94,11 @@ pub struct Snapshot {
     /// Indices into paths. These EXEs have denies but no permit.
     #[serde(default)]
     pub waiting: Vec<usize>,
+    /// Indices into paths. Withheld until the image is found or re-added.
+    #[serde(default)]
+    pub unconfirmed: Vec<usize>,
+    #[serde(default)]
+    pub identity_issue: String,
     /// One mode per entry in paths. None comes from a service without support.
     pub loopback: Option<Vec<Loopback>>,
     /// Loopback permits are committed. Unrelated to the selected interface.
@@ -172,6 +177,11 @@ impl Snapshot {
             .iter()
             .any(|&i| self.paths.get(i).is_some_and(|p| p.to_lowercase() == key))
     }
+    pub fn is_unconfirmed(&self, path: &str) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|&i| self.paths.get(i).is_some_and(|p| p == path))
+    }
     pub fn loopback_of(&self, path: &str) -> Option<&Loopback> {
         let i = self.paths.iter().position(|p| p == path)?;
         self.loopback.as_ref()?.get(i)
@@ -216,8 +226,12 @@ impl Snapshot {
 
 #[derive(Default)]
 pub struct Base {
+    /// Saved identities in app order, then any newly resolved ones.
     pub ids: Vec<Vec<u8>>,
     pub issue: Option<String>,
+    /// Apps without a permit: an unconfirmed image and its whole group.
+    /// Unrelated applications keep their authorization.
+    pub unconfirmed: Vec<usize>,
 }
 
 impl Config {
@@ -232,6 +246,8 @@ impl Config {
             source: self.source,
             paths: self.apps.iter().map(|a| a.path.clone()).collect(),
             waiting: Vec::new(),
+            unconfirmed: Vec::new(),
+            identity_issue: String::new(),
             loopback: Some(self.apps.iter().map(|a| a.loopback.clone()).collect()),
             loopback_granted: false,
             loopback_issue: String::new(),
@@ -299,7 +315,7 @@ impl Config {
             return base;
         }
         base.ids = self.ids();
-        for app in &self.apps {
+        for (index, app) in self.apps.iter().enumerate() {
             // Cover both device paths after a volume remap, but never follow a
             // redirected path into another program or grant an unconfirmed ID.
             let problem = match App::resolve(&app.path) {
@@ -317,7 +333,21 @@ impl Config {
                 Err(e) => format!("程序身份未确认，仅保留已知身份的拒绝。{e:#}"),
             };
             base.issue.get_or_insert(problem);
+            base.unconfirmed.push(index);
         }
+        // An updated helper often moves to a new, unprotected path. Block its
+        // application until the user has reviewed the group.
+        for (root, members) in &self.families {
+            let group = |i: &usize| {
+                let path = &self.apps[*i].path;
+                path == root || members.contains(path)
+            };
+            if base.unconfirmed.iter().any(group) {
+                base.unconfirmed.extend((0..self.apps.len()).filter(group));
+            }
+        }
+        base.unconfirmed.sort_unstable();
+        base.unconfirmed.dedup();
         base
     }
     pub fn edit(&self, command: &str) -> Result<Self> {
@@ -470,6 +500,22 @@ pub fn load(dir: &Path) -> Result<Config> {
     let c: Config = toml::from_str(&fs::read_to_string(file)?)?;
     c.validate()?;
     Ok(c)
+}
+/// Creation times and `blocked_at` cannot be compared across a restart if the
+/// clock was wrong on either side. After a restart no process can predate the
+/// persistent denies, so there is nothing left to wait for.
+pub(crate) fn settle_after_boot(dir: &Path, config: &mut Config) -> Result<()> {
+    let mut changed = false;
+    for app in &mut config.apps {
+        if app.blocked_at.is_some_and(|t| t != 0) {
+            app.blocked_at = Some(0);
+            changed = true;
+        }
+    }
+    if changed {
+        save(dir, config)?;
+    }
+    Ok(())
 }
 fn save(dir: &Path, config: &Config) -> Result<()> {
     let stage = dir.join("policy.tmp");
@@ -932,6 +978,41 @@ mod tests {
         assert!(c.edit(r"remove-path C:\1.exe").is_err());
         let removed = c.edit(r"remove-path C:\2.exe").unwrap();
         assert!(!removed.enabled && removed.apps.is_empty());
+    }
+    #[test]
+    fn a_missing_image_only_withholds_its_own_group() {
+        let exe = std::env::current_exe().unwrap();
+        let app = App::resolve(exe.to_str().unwrap().trim_start_matches(r"\\?\")).unwrap();
+        let mut c = fixture(1);
+        c.apps.insert(0, app); // 0 exists, 1 is missing
+        assert_eq!(c.base().unconfirmed, [1]);
+        assert_eq!(c.base().ids, c.ids(), "every deny must stay");
+        c.apps.push(fixture(2).apps.remove(0));
+        c.families
+            .insert(c.apps[1].path.clone(), vec![c.apps[2].path.clone()]);
+        assert_eq!(c.base().unconfirmed, [1, 2]);
+        // A missing helper also withholds its existing main program.
+        c.families = [(c.apps[0].path.clone(), vec![c.apps[2].path.clone()])].into();
+        assert_eq!(c.base().unconfirmed, [0, 1, 2]);
+    }
+    #[test]
+    fn a_wrong_clock_before_a_restart_does_not_block_new_instances() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-clock-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let exe = std::env::current_exe()?;
+        let mut c = fixture(1);
+        c.apps = vec![App::resolve(
+            exe.to_str().unwrap().trim_start_matches(r"\\?\"),
+        )?];
+        c.apps[0].blocked_at = Some(crate::process::now() * 2);
+        assert_eq!(crate::process::waiting(&c.apps)?, [0]);
+        settle_after_boot(&dir, &mut c)?;
+        assert!(crate::process::waiting(&c.apps)?.is_empty());
+        // Also after a later service restart, and after the next edit.
+        assert_eq!(load(&dir)?, c);
+        c.apps[0].blocked_at.get_or_insert(crate::process::now());
+        assert_eq!(c.apps[0].blocked_at, Some(0));
+        Ok(fs::remove_dir_all(dir)?)
     }
     #[test]
     fn removing_one_missing_app_keeps_the_other_blocked() {

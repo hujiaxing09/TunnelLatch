@@ -59,6 +59,14 @@ impl Report {
             Status::Offline => "保护状态未知",
             Status::Off => "保护未开启",
             _ if self.policy.as_ref().is_some_and(|s| !s.waiting.is_empty()) => "等待旧实例退出",
+            Status::Active
+                if self
+                    .policy
+                    .as_ref()
+                    .is_some_and(|s| !s.unconfirmed.is_empty()) =>
+            {
+                "部分程序需要处理"
+            }
             Status::Blocked => "仅保留阻断",
             Status::Active => "保护已开启",
         }
@@ -314,5 +322,9 @@ mod tests {
         assert_eq!(r.status(), Status::Blocked);
         r.policy.as_mut().unwrap().granted = true;
         assert_eq!(r.status(), Status::Active);
+        assert_eq!(r.label(), "保护已开启");
+        // One unconfirmed image keeps the others online, but never looks fine.
+        r.policy.as_mut().unwrap().unconfirmed = vec![0];
+        assert_eq!(r.label(), "部分程序需要处理");
     }
 }

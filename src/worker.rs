@@ -161,14 +161,16 @@ impl<T> Local<T> {
 // Same exclusions as the tunnel permit: no unconfirmed identity, no instance
 // that was already running before its image was blocked.
 fn loopback_scopes(config: &Config, base: &Base, waiting: &[usize]) -> Scopes {
-    if !config.enabled || base.issue.is_some() {
+    if !config.enabled {
         return Vec::new();
     }
     config
         .apps
         .iter()
         .enumerate()
-        .filter(|(i, app)| !app.loopback.is_strict() && !waiting.contains(i))
+        .filter(|(i, app)| {
+            !app.loopback.is_strict() && !waiting.contains(i) && !base.unconfirmed.contains(i)
+        })
         .map(|(i, app)| (i, app.loopback.clone()))
         .collect()
 }
@@ -263,7 +265,7 @@ impl Worker {
     }
     fn refresh(&mut self, gate: &mut Gate<wfp::Lease>, config: &Config) -> Result<()> {
         let base = config.base();
-        if base.ids != self.installed.ids {
+        if self.identities_changed(&base) {
             gate.revoke("应用身份变更");
         } else if gate.lease.is_some() && !gate.granted(&self.signals.revision) {
             gate.revoke("网络或电源事件");
@@ -310,6 +312,20 @@ impl Worker {
             wfp::authorize_loopback(ids, scopes, &tunnel)
         });
     }
+    fn identities_changed(&self, base: &Base) -> bool {
+        base.ids != self.installed.ids || base.unconfirmed != self.installed.unconfirmed
+    }
+    /// Indices into the installed IDs that must not receive a permit. IDs
+    /// beyond the app list were resolved just now and are never permitted.
+    fn withheld(&self, config: &Config) -> Vec<usize> {
+        (0..self.installed.ids.len())
+            .filter(|i| {
+                *i >= config.apps.len()
+                    || self.waiting.contains(i)
+                    || self.installed.unconfirmed.contains(i)
+            })
+            .collect()
+    }
     fn check_network(&self, gate: &mut Gate<wfp::Lease>, config: &Config) {
         if !config.enabled {
             gate.revoke("已停用");
@@ -317,16 +333,16 @@ impl Worker {
         }
         let rev = &self.signals.revision;
         let previous = gate.reason.clone();
+        let withheld = self.withheld(config);
         let result = gate.refresh(
             rev,
             || {
-                if let Some(issue) = &self.installed.issue {
-                    bail!("{issue}");
+                if withheld.len() >= self.installed.ids.len() {
+                    if let Some(issue) = &self.installed.issue {
+                        bail!("{issue}");
+                    }
+                    bail!("已下发阻断，请完全退出启用前运行的程序，等待自动授权");
                 }
-                ensure!(
-                    self.waiting.len() < config.apps.len(),
-                    "已下发阻断，请完全退出启用前运行的程序，等待自动授权"
-                );
                 network::verify(
                     config.interface.as_ref().context("未选接口")?,
                     &network::adapters()?,
@@ -336,7 +352,7 @@ impl Worker {
             |grant, n| {
                 wfp::authorize(
                     &self.installed.ids,
-                    &self.waiting,
+                    &withheld,
                     grant,
                     &self.loopback_permits(),
                     || rev.valid(n),
@@ -367,7 +383,7 @@ impl Worker {
             wfp::replace_base(&self.installed.ids)?;
         }
         let base = new.base();
-        if base.ids != self.installed.ids {
+        if self.identities_changed(&base) {
             gate.revoke("应用身份变更");
         }
         policy::commit(dir, &self.installed.ids, &mut new, &base)?;
@@ -389,6 +405,13 @@ impl Worker {
         let mut config = policy::load(&dir)?;
         self.installed = config.base();
         wfp::replace_base(&self.installed.ids)?;
+        let boot = crate::process::BootSession::service();
+        if boot.is_new() {
+            policy::settle_after_boot(&dir, &mut config)?;
+            // Without the mark the next service start repeats this step, which
+            // would forget an instance that predates a later edit.
+            boot.mark()?;
+        }
         let signal = self.signals.clone();
         let _watch = network::Watch::start(move || signal.changed())?;
         for server in pipe::Server::bind()? {
@@ -487,6 +510,10 @@ impl Worker {
                             };
                             let mut snapshot = config.snapshot(granted, reason);
                             snapshot.waiting.clone_from(&self.waiting);
+                            snapshot.unconfirmed.clone_from(&self.installed.unconfirmed);
+                            if let Some(issue) = &self.installed.issue {
+                                snapshot.identity_issue.clone_from(issue);
+                            }
                             snapshot.loopback_granted = self.local.get().is_some();
                             snapshot.loopback_issue.clone_from(&self.local.issue);
                             if let Some(path) = path {
@@ -495,6 +522,11 @@ impl Worker {
                                     "程序不在保护列表"
                                 );
                                 ensure!(!snapshot.group_waiting(path), "请先完全退出本组的旧实例");
+                                ensure!(
+                                    !snapshot.is_unconfirmed(path),
+                                    "{}",
+                                    snapshot.identity_issue
+                                );
                                 ensure!(granted, "未获得该程序的联网授权，请检查保护状态");
                             }
                             Ok(toml::to_string(&snapshot)?)
@@ -511,6 +543,10 @@ impl Worker {
                             }
                         };
                         if new != config {
+                            // Who may edit is limited to administrators. Record
+                            // what was changed, bounded for large batches.
+                            let command: String = cmd.chars().take(1024).collect();
+                            tracing::info!(%command, "收到配置修改");
                             if let Err(e) = self.publish(&dir, &mut gate, &mut config, new) {
                                 let _ = reply.send(Err(anyhow::anyhow!(
                                     "策略提交失败，需核对配置与规则。{e:#}"
@@ -530,6 +566,9 @@ impl Worker {
                             ("策略状态", gate.reason.as_str())
                         };
                     let mut summary = config.summary();
+                    for i in &self.installed.unconfirmed {
+                        summary.push_str(&format!("{}  仅阻断，程序身份未确认\n", i + 1));
+                    }
                     for i in &self.waiting {
                         summary.push_str(&format!("{}  仅阻断，等待旧实例退出\n", i + 1));
                     }
@@ -627,10 +666,10 @@ mod tests {
         assert_eq!(picked(&config, &base, &[]), [1, 2]);
         assert_eq!(picked(&config, &base, &[1]), [2]);
         let unconfirmed = Base {
-            issue: Some("changed".into()),
+            unconfirmed: vec![2],
             ..Base::default()
         };
-        assert!(picked(&config, &unconfirmed, &[]).is_empty());
+        assert_eq!(picked(&config, &unconfirmed, &[]), [1]);
         let off = Config {
             enabled: false,
             ..config
@@ -693,6 +732,28 @@ mod tests {
         assert!(worker.local.get().is_none());
         drop(guard);
         wfp::require_clean()
+    }
+    #[test]
+    fn permits_skip_unconfirmed_waiting_and_extra_identities() {
+        let (mut worker, _signals) = Worker::channel();
+        let config: Config = toml::from_str(
+            "version = 1\nenabled = false\n\
+             [[apps]]\npath = 'C:\\1.exe'\nid = [1, 0, 0, 0]\n\
+             [[apps]]\npath = 'C:\\2.exe'\nid = [2, 0, 0, 0]\n\
+             [[apps]]\npath = 'C:\\3.exe'\nid = [3, 0, 0, 0]\n",
+        )
+        .unwrap();
+        worker.installed.ids = vec![vec![1], vec![2], vec![3], vec![9]];
+        assert_eq!(worker.withheld(&config), [3]);
+        worker.waiting = vec![0];
+        worker.installed.unconfirmed = vec![1];
+        assert_eq!(worker.withheld(&config), [0, 1, 3]);
+        // A vanished file leaves the IDs alone but must still end the lease.
+        let base = Base {
+            ids: worker.installed.ids.clone(),
+            ..Base::default()
+        };
+        assert!(worker.identities_changed(&base));
     }
     #[test]
     fn revoke_on_probe_failure_and_recover() {

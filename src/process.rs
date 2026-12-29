@@ -7,7 +7,8 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{
-            Diagnostics::ToolHelp::*, SystemInformation::GetSystemTimeAsFileTime, Threading::*,
+            Diagnostics::ToolHelp::*, Registry::*, SystemInformation::GetSystemTimeAsFileTime,
+            Threading::*,
         },
     },
     core::PWSTR,
@@ -41,6 +42,48 @@ fn ticks(time: FILETIME) -> u64 {
 
 pub(crate) fn now() -> u64 {
     ticks(unsafe { GetSystemTimeAsFileTime() })
+}
+
+/// True once per Windows session. A volatile key disappears on restart and is
+/// removed together with the service. Mark the session only after the caller
+/// has saved its state.
+pub(crate) struct BootSession(windows::core::HSTRING);
+impl BootSession {
+    pub fn service() -> Self {
+        Self::at(r"SYSTEM\CurrentControlSet\Services\TunnelLatch\BootSession")
+    }
+    fn at(path: &str) -> Self {
+        Self(path.into())
+    }
+    pub fn is_new(&self) -> bool {
+        let mut key = HKEY::default();
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &self.0, None, KEY_QUERY_VALUE, &mut key) };
+        if rc.is_ok() {
+            let _ = unsafe { RegCloseKey(key) };
+        }
+        // Any other error keeps the stored times and stays blocked.
+        rc == ERROR_FILE_NOT_FOUND
+    }
+    pub fn mark(&self) -> Result<()> {
+        let mut key = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                &self.0,
+                None,
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_QUERY_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()?;
+            RegCloseKey(key).ok()?;
+        }
+        Ok(())
+    }
 }
 
 pub fn identity(handle: HANDLE) -> Result<(String, u64)> {
@@ -337,3 +380,18 @@ pub fn monitor(processes: Vec<Process>, families: &Families) -> Vec<ProcessGroup
 }
 
 pub type Families = BTreeMap<String, Vec<String>>;
+
+#[test]
+fn boot_session_is_new_until_marked() {
+    let path = format!(r"SOFTWARE\TunnelLatchTest{}", std::process::id());
+    let session = BootSession::at(&path);
+    assert!(session.is_new());
+    // Writing below HKLM needs elevation, which a development run may lack.
+    if session.mark().is_ok() {
+        assert!(!session.is_new());
+        unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, &windows::core::HSTRING::from(path)) }
+            .ok()
+            .unwrap();
+        assert!(session.is_new());
+    }
+}

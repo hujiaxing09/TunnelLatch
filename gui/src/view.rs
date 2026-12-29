@@ -25,7 +25,7 @@ fn loopback_button(ui: &mut Ui, r: Rect, s: &policy::Snapshot, path: &str, on: b
         format!("{note}\n保护开启后生效")
     } else if !s.loopback_issue.is_empty() {
         format!("{note}\n未生效，保持阻断  {}", s.loopback_issue)
-    } else if s.waiting_for(path) || !s.loopback_granted {
+    } else if s.waiting_for(path) || s.is_unconfirmed(path) || !s.loopback_granted {
         format!("{note}\n尚未生效，保持阻断")
     } else {
         format!("{note}\n已授权，与所选网卡是否在线无关")
@@ -49,6 +49,11 @@ fn subtitle(r: &Report) -> String {
         );
     }
     match r.status() {
+        Status::Active if !s.unconfirmed.is_empty() => format!(
+            "{} 个 EXE 仅阻断，其他应用不受影响。{}",
+            s.unconfirmed.len(),
+            s.identity_issue
+        ),
         Status::Active => {
             let local = s
                 .loopback
@@ -284,7 +289,7 @@ impl Panel {
         let s = self.report.policy.as_ref().unwrap_or(&empty);
         let r = rect(ui, 168.);
         let p = ui.painter();
-        let pending = !s.waiting.is_empty();
+        let pending = !s.waiting.is_empty() || !s.unconfirmed.is_empty();
         hero(p, r, active && !pending, blocked || pending);
         let a = r.min + vec2(26., 37.);
         let dot = if active && !pending {
@@ -346,7 +351,7 @@ impl Panel {
                 self.next = Some(Action::Edit("enable".into()));
             }
         }
-        if blocked
+        if (blocked || active && !s.unconfirmed.is_empty())
             && button(
                 ui,
                 center(a + vec2(192., 88.), 106., 37.),
@@ -551,7 +556,9 @@ impl Panel {
                     }
                 }
             }
+            let unconfirmed = s.is_unconfirmed(path);
             let (label, color) = match running {
+                _ if unconfirmed => ("需重新核对".into(), c.amber),
                 _ if waiting => ("待退出".into(), c.amber),
                 Running::Unknown => ("状态未知".into(), c.amber),
                 Running::Count(n) => (format!("{n} 个进程"), c.green),
@@ -594,9 +601,11 @@ impl Panel {
                 "启动",
                 "\u{E768}",
                 Kind::Soft,
-                active && live && !waiting,
+                active && live && !waiting && !unconfirmed,
             )
-            .on_hover_text(if waiting {
+            .on_hover_text(if unconfirmed {
+                &s.identity_issue
+            } else if waiting {
                 "请先退出本组的旧实例，等待授权"
             } else if active {
                 "启动一个新实例"
@@ -656,7 +665,9 @@ impl Panel {
                     area.translate(vec2(0., -10.)),
                     &format!(
                         "{}  ·  {}",
-                        if s.waiting_for(child) {
+                        if s.is_unconfirmed(child) {
+                            "子程序需重新核对"
+                        } else if s.waiting_for(child) {
                             "子程序待重启"
                         } else {
                             "子程序"
@@ -891,6 +902,14 @@ impl Panel {
                     .is_some_and(|s| s.waiting_for(&proc.path))
                 {
                     ("待退出", c.amber)
+                } else if self.report.policy.as_ref().is_some_and(|s| {
+                    s.unconfirmed.iter().any(|&i| {
+                        s.paths
+                            .get(i)
+                            .is_some_and(|p| p.to_lowercase() == proc.path.to_lowercase())
+                    })
+                }) {
+                    ("已阻断", c.amber)
                 } else {
                     match self.report.status() {
                         Status::Active => ("已授权", c.green),

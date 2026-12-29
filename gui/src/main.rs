@@ -75,7 +75,8 @@ impl Panel {
         let time = desktop::clock();
         if let Some(file) = &mut self.event_log {
             let level = if warning { "WARN" } else { "INFO" };
-            let _ = file.write_all(format!("{time} {level} {message}\n").as_bytes());
+            let stamp = desktop::timestamp();
+            let _ = file.write_all(format!("{stamp} {level} {message}\n").as_bytes());
         }
         self.logs.push_front((time, message, warning));
         self.logs.truncate(200);
@@ -97,6 +98,8 @@ impl Panel {
                 != r.policy.as_ref().map(|v| &v.reason)
             || self.report.policy.as_ref().map(|v| &v.waiting)
                 != r.policy.as_ref().map(|v| &v.waiting)
+            || self.report.policy.as_ref().map(|v| &v.identity_issue)
+                != r.policy.as_ref().map(|v| &v.identity_issue)
             || self.report.policy.as_ref().map(|v| &v.loopback_issue)
                 != r.policy.as_ref().map(|v| &v.loopback_issue);
         if changed {
@@ -115,7 +118,16 @@ impl Panel {
             if !loopback.is_empty() {
                 info.push_str(&format!("  ·  本机回环保持阻断  {loopback}"));
             }
+            let identity = r
+                .policy
+                .as_ref()
+                .map(|s| s.identity_issue.as_str())
+                .unwrap_or_default();
+            if r.status() == Status::Active && !identity.is_empty() {
+                info.push_str(&format!("  ·  {identity}"));
+            }
             let warning = matches!(r.status(), Status::Blocked | Status::Offline)
+                || !identity.is_empty()
                 || !r.error.is_empty()
                 || !loopback.is_empty();
             if let Some(t) = tray {

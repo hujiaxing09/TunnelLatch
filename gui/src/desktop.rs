@@ -8,7 +8,10 @@ use tray_icon::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, SystemInformation::GetLocalTime, TaskScheduler::*, Variant::VARIANT},
+        System::{
+            Com::*, SystemInformation::GetLocalTime, TaskScheduler::*, Threading::*,
+            Variant::VARIANT,
+        },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{GUID, HSTRING, PCWSTR, w},
@@ -21,6 +24,12 @@ const PREFS: &str = r"Software\TunnelLatch";
 pub fn clock() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// The log file spans days, unlike the list in the window.
+pub fn timestamp() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:04}-{:02}-{:02} {}", t.wYear, t.wMonth, t.wDay, clock())
 }
 
 pub fn preference(key: &str, default: bool) -> bool {
@@ -69,15 +78,49 @@ pub fn elevate(exe: &Path) -> Result<()> {
 }
 
 pub fn reveal() -> bool {
+    let Ok(me) = std::env::current_exe() else {
+        return false;
+    };
+    let mut previous = None;
     unsafe {
-        let Ok(window) = FindWindowW(PCWSTR::null(), w!("TunnelLatch · 应用网络保护"))
-        else {
-            return false;
-        };
-        let _ = ShowWindowAsync(window, SW_RESTORE);
-        let _ = SetForegroundWindow(window);
+        while let Ok(window) = FindWindowExW(
+            None,
+            previous,
+            PCWSTR::null(),
+            w!("TunnelLatch · 应用网络保护"),
+        ) {
+            // Any program can use this title. It must not keep us from opening.
+            if owner(window).is_some_and(|path| same_file(&path, &me)) {
+                let _ = ShowWindowAsync(window, SW_RESTORE);
+                let _ = SetForegroundWindow(window);
+                return true;
+            }
+            previous = Some(window);
+        }
     }
-    true
+    false
+}
+
+fn owner(window: HWND) -> Option<String> {
+    use tunnellatch::process::{Handle, identity};
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        identity(Handle(process).0).ok().map(|(path, _)| path)
+    }
+}
+
+fn same_file(path: &str, exe: &Path) -> bool {
+    exe.to_str()
+        .is_some_and(|exe| path.to_lowercase() == exe.trim_start_matches(r"\\?\").to_lowercase())
+}
+
+#[test]
+fn a_window_title_alone_does_not_identify_the_running_interface() {
+    let me = std::env::current_exe().unwrap();
+    assert!(same_file(&me.to_str().unwrap().to_uppercase(), &me));
+    assert!(!same_file(r"C:\Other\TunnelLatch.exe", &me));
 }
 
 pub fn logo() -> IconData {
