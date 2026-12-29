@@ -31,6 +31,11 @@ def protection(ctl, probe):
         config = tomllib.loads(reply.stdout.decode("utf-8"))
         if not config["enabled"] or probe not in map(Path, config["paths"]):
             return "not_selected"
+        modes = config.get("loopback")
+        index = list(map(Path, config["paths"])).index(probe)
+        if modes and modes[index] != "strict":
+            # Services before 0.2.2 have no modes and are always strict.
+            return f"loopback_{modes[index]}"
         return "selected"
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
@@ -116,7 +121,7 @@ def run(folder, ctl, base):
     if before == after == "selected":
         require(not observed and not accepted, "traffic reached loopback for selected tlprobe")
     else:
-        print("No confirmed coverage of tlprobe. Do not infer policy behavior.")
+        print("No confirmed strict coverage of tlprobe. Do not infer policy behavior.")
 
 
 if __name__ == "__main__":

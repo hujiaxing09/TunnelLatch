@@ -49,11 +49,23 @@ fn subtitle(r: &Report) -> String {
         );
     }
     match r.status() {
-        Status::Active => format!(
-            "{} 个应用已配置，共 {} 个 EXE 仅允许通过指定网卡联网",
-            s.roots().count(),
-            s.paths.len()
-        ),
+        Status::Active => {
+            let local = s
+                .loopback
+                .iter()
+                .flatten()
+                .filter(|mode| !mode.is_strict())
+                .count();
+            let mut text = format!(
+                "{} 个应用已配置，共 {} 个 EXE 仅允许通过指定网卡联网",
+                s.roots().count(),
+                s.paths.len()
+            );
+            if local > 0 {
+                text.push_str(&format!("，其中 {local} 个可访问本机回环"));
+            }
+            text
+        }
         Status::Blocked => s.reason.clone(),
         _ if s.paths.is_empty() => "添加需要保护的程序，然后选择网卡".into(),
         _ if s.interface.is_none() => "选择允许联网的网卡和本机地址".into(),
