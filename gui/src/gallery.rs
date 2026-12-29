@@ -699,6 +699,59 @@ fn a_click_beside_a_dialog_keeps_choices_made_in_it() {
 }
 
 #[test]
+fn a_notice_is_as_wide_as_its_own_text() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let show = |text: &str, width: f32| {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 540.));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut r = Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| r = view::notice(ctx, text));
+        assert!(screen.contains_rect(r));
+        r.size()
+    };
+    let long = "已请求启动 RemoteMaintenanceWorkstation.exe";
+    let first = show(long, 1080.);
+    // A short message before the long one must not leave its width behind.
+    let short = show("已移除 a.exe", 1080.);
+    assert!(short.x + 100. < first.x);
+    assert_eq!(show(long, 1080.), first);
+    assert_eq!(short.y, first.y, "one line each");
+    let wrapped = show(&long.repeat(6), 830.);
+    assert!(wrapped.y > first.y && wrapped.x > 600.);
+}
+
+#[test]
+fn a_posted_wakeup_reaches_the_handler_without_a_window_frame() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let inbox = desktop::Inbox::new().unwrap();
+    let log = seen.clone();
+    inbox.handle(move |quit| log.borrow_mut().push(quit));
+    let wake = inbox.waker();
+    std::thread::spawn(wake.clone()).join().unwrap();
+    let pump = || unsafe {
+        let mut message = MSG::default();
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&message);
+        }
+    };
+    pump();
+    assert_eq!(*seen.borrow(), [false]);
+    desktop::quit_others();
+    pump();
+    assert_eq!(*seen.borrow(), [false, true]);
+    // The worker may still be running when the window is gone.
+    drop(inbox);
+    wake();
+    pump();
+    assert_eq!(seen.borrow().len(), 2);
+}
+
+#[test]
 fn adding_while_enabled_confirms_only_the_chosen_image() {
     let mut panel = fixture();
     let root = r"C:\Apps\Editor\editor.exe";

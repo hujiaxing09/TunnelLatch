@@ -4,6 +4,7 @@ use crate::{
     process::name,
     style::*,
 };
+use eframe::egui::emath::GuiRounding;
 use std::net::Ipv4Addr;
 
 const NAV: [(Page, &str, &str); 4] = [
@@ -321,19 +322,7 @@ impl Panel {
         if let Some((time, s)) = &self.notice {
             let duration = Duration::from_secs(6);
             if time.elapsed() < duration {
-                Area::new("notice".into())
-                    .order(Order::Tooltip)
-                    .anchor(Align2::CENTER_BOTTOM, [0., -24.])
-                    .interactable(false)
-                    .show(ctx, |ui| {
-                        Frame::NONE
-                            .fill(rgb(0x1f294c))
-                            .stroke((1., rgb(0x46558f)))
-                            .corner_radius(11)
-                            .shadow(ui.visuals().popup_shadow)
-                            .inner_margin(Margin::symmetric(18, 11))
-                            .show(ui, |ui| ui.label(RichText::new(s).color(WHITE).size(14.)));
-                    });
+                notice(ctx, s);
                 ctx.request_repaint_after(duration.saturating_sub(time.elapsed()));
             } else {
                 self.notice = None;
@@ -1248,6 +1237,32 @@ impl Panel {
             }
         }
     }
+}
+
+/// Measured from its own text every time. An egui area would keep the width of
+/// the previous message and squeeze a longer one into it.
+pub(super) fn notice(ctx: &Context, message: &str) -> Rect {
+    let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("notice")));
+    let screen = ctx.content_rect();
+    let pad = vec2(20., 13.);
+    let limit = (screen.width() - 48.).min(720.) - 2. * pad.x;
+    let g = p.layout(message.into(), FontId::proportional(14.), WHITE, limit);
+    let size = g.size() + 2. * pad;
+    let corner = pos2(
+        screen.center().x - size.x / 2.,
+        screen.bottom() - 24. - size.y,
+    );
+    let r = Rect::from_min_size(corner, size).round_to_pixels(ctx.pixels_per_point());
+    p.add(ctx.style().visuals.popup_shadow.as_shape(r, 12));
+    p.rect(
+        r,
+        12,
+        rgb(0x1f294c),
+        (1., rgb(0x46558f)),
+        StrokeKind::Inside,
+    );
+    p.galley(r.min + pad, g, WHITE);
+    r
 }
 
 fn p_marker(p: &Painter, pos: Pos2, label: String, color: Color32) {

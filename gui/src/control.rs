@@ -278,7 +278,9 @@ fn network_changed(pending: &AtomicBool, wake: &Sender<Action>) {
     }
 }
 
-pub fn start(ctx: Gui) -> (Sender<Action>, Receiver<Update>) {
+/// `notify` runs after every update. The window may be hidden, and then
+/// requesting a repaint does nothing.
+pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Update>) {
     let (commands, jobs) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let wake = commands.clone();
@@ -314,6 +316,7 @@ pub fn start(ctx: Gui) -> (Sender<Action>, Receiver<Update>) {
                 if tx.send(Update { report, reply }).is_err() {
                     break;
                 }
+                notify();
                 ctx.request_repaint();
             }
         }

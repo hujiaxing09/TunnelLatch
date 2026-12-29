@@ -9,7 +9,8 @@ foreach ($name in 'Install.ps1','Uninstall.ps1') {
     if ($name -eq 'Install.ps1') {
         foreach ($node in $ast.EndBlock.Statements) {
             if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Test-ProtectedAcl',
+                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Get-WeakParent','Get-UpdateFolder',
+                    'Test-ProtectedAcl','Move-InstallFile',
                     'New-InstallJunction','Remove-InstallJunction','Invoke-Rollback','Remove-InstallFile') {
                 . ([scriptblock]::Create($node.Extent.Text))
             }
@@ -65,6 +66,20 @@ foreach ($bad in 'C:\','relative','\\host\share','C:\test\..','C:\test\.. \x',$P
     try { $null = Get-InstallFolder $bad } catch { $rejected = $true }
     if (!$rejected) { throw "Unsafe or occupied folder accepted: $bad" }
 }
+# An update in place is refused before any change unless everything matches.
+$image = '"' + (Join-Path $folder 'tlservice.exe') + '"'
+foreach ($case in @(
+    @('0.2.3', $image, 'configuration file is missing'),
+    @('0.2.10', $image, 'newer version'),
+    @('unknown', $image, 'not registered correctly'),
+    @('0.2.3', '"C:\Other\tlservice.exe"', 'does not belong'),
+    @('0.2.3', '', 'does not belong')
+)) {
+    $entry = @{ DisplayVersion = $case[0]; RuntimeDirectory = $folder; InstallLocation = 'D:\Alias' }
+    $message = ''
+    try { $null = Get-UpdateFolder $entry $case[1] '0.2.4' } catch { $message = "$_" }
+    if ($message -notmatch $case[2]) { throw "Unexpected update decision for $($case[0]): $message" }
+}
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('TunnelLatch-' + [guid]::NewGuid())
 $target = Join-Path $scratch 'Target'
 $aliasPath = Join-Path $scratch 'Custom Path'
@@ -84,6 +99,12 @@ try {
     $rejected = $false
     try { New-InstallJunction $target $target } catch { $rejected = $true }
     if (!$rejected -or ![IO.File]::Exists($file)) { throw 'Occupied directory replaced.' }
+    $moved = Join-Path $scratch 'Moved'
+    Move-InstallFile $target $moved
+    Move-InstallFile (Join-Path $moved 'marker') (Join-Path $scratch 'marker')
+    Move-InstallFile (Join-Path $scratch 'marker') (Join-Path $moved 'marker')
+    Move-InstallFile $moved $target
+    if ([IO.File]::ReadAllText($file) -ne 'ok') { throw 'Move failed.' }
 } finally {
     Remove-InstallJunction $aliasPath $target
     [IO.File]::Delete((Join-Path $target 'marker'))
@@ -110,4 +131,4 @@ foreach ($field in $service.Keys) {
 if (Test-OrphanedPoc $service $task 'other.exe' $folder) { throw 'Foreign shortcut accepted.' }
 $task.Actions.Execute = 'other.exe'
 if (Test-OrphanedPoc $service $task $ui $folder) { throw 'Foreign task accepted.' }
-Write-Output 'Installer path, permission, rollback and orphan detection tests passed.'
+Write-Output 'Installer path, update, permission, rollback and orphan detection tests passed.'

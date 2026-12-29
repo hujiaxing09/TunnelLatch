@@ -6,6 +6,7 @@ SetCompressor /SOLID lzma
 !include "nsDialogs.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "WordFunc.nsh"
 
 !define MUI_ICON "..\gui\assets\TunnelLatch.ico"
 !define MUI_UNICON "..\gui\assets\TunnelLatch.ico"
@@ -29,8 +30,11 @@ ShowInstDetails show
 ShowUninstDetails show
 Var StartupBox
 Var StartupArg
+; Version of the installation that is updated in place, or empty.
+Var Installed
 
 !define MUI_DIRECTORYPAGE_TEXT_TOP "请选择本机固定磁盘上的专用空目录。配置和日志会保存在该目录中。若普通权限的程序可以修改上级目录，请选择系统盘上的新路径。安装器会在此创建指向 Program Files 下受保护目录的联接。"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom Options OptionsLeave
 !insertmacro MUI_PAGE_INSTFILES
@@ -51,12 +55,31 @@ Function .onInit
     SetRegView 64
     ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch" "InstallLocation"
     ${If} $0 != ""
-        MessageBox MB_ICONSTOP "检测到已有安装，请先备份配置并卸载旧版本。" /SD IDOK
+        StrCpy $INSTDIR $0
+        ReadRegStr $Installed HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch" "DisplayVersion"
+        ${If} $Installed == ""
+            MessageBox MB_ICONSTOP "已有安装的登记信息不完整，请先备份配置并卸载旧版本。" /SD IDOK
+            Abort
+        ${EndIf}
+        ${VersionCompare} "$Installed" "${VERSION}" $1
+        ${If} $1 == 1
+            MessageBox MB_ICONSTOP "已安装更新的版本 $Installed。如需改用 ${VERSION}，请先备份配置并卸载。" /SD IDOK
+            Abort
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
+Function SkipWhenUpdating
+    ${If} $Installed != ""
         Abort
     ${EndIf}
 FunctionEnd
 
 Function Options
+    ${If} $Installed != ""
+        Call UpdateSummary
+        Return
+    ${EndIf}
     !insertmacro MUI_HEADER_TEXT "安装 TunnelLatch" "版本 ${VERSION}   ·   Windows x64"
     nsDialogs::Create 1018
     Pop $0
@@ -71,8 +94,36 @@ Function Options
     nsDialogs::Show
 FunctionEnd
 
+Function UpdateSummary
+    !insertmacro MUI_HEADER_TEXT "更新 TunnelLatch" "版本 ${VERSION}   ·   Windows x64"
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $Installed == "${VERSION}"
+        StrCpy $1 "将重新安装 ${VERSION}，用于修复或替换同一版本的文件。"
+    ${Else}
+        StrCpy $1 "将从 $Installed 更新到 ${VERSION}，无需先卸载。"
+    ${EndIf}
+    ${NSD_CreateLabel} 0 4u 100% 14u "$1"
+    Pop $0
+    ${NSD_CreateLabel} 0 22u 100% 14u "安装位置　$INSTDIR"
+    Pop $0
+    ${NSD_CreateLabel} 0 40u 100% 24u "应用列表、网卡设置、日志和自启动设置都会保留。如果更新失败，会自动恢复当前版本。"
+    Pop $0
+    ${NSD_CreateLabel} 0 70u 100% 46u "更新时会自动关闭 TunnelLatch 界面和测试程序。受保护的应用会短暂断网，期间保持阻断，不会改走其他网络。正在进行的远程连接会中断，请选择合适的时间。"
+    Pop $0
+    GetDlgItem $0 $HWNDPARENT 1
+    SendMessage $0 ${WM_SETTEXT} 0 "STR:更新(&U)"
+    ; The page before this one is skipped, so there is nothing to go back to.
+    GetDlgItem $0 $HWNDPARENT 3
+    EnableWindow $0 0
+    nsDialogs::Show
+FunctionEnd
+
 Function OptionsLeave
     StrCpy $StartupArg ""
+    ${If} $Installed != ""
+        Return
+    ${EndIf}
     ${NSD_GetState} $StartupBox $0
     ${If} $0 == ${BST_CHECKED}
         StrCpy $StartupArg "-AutoStart"
@@ -96,6 +147,10 @@ Section
     nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Install.ps1" -InstallDir "$INSTDIR" -SetupVersion "${VERSION}" $StartupArg'
     Pop $0
     ${If} $0 != 0
+    ${AndIf} $Installed != ""
+        MessageBox MB_ICONSTOP "更新失败，请查看安装详情。详情中写有 restored 时已恢复原版本，否则请重新运行本安装程序。受保护的应用在此期间保持阻断。" /SD IDOK
+        Abort
+    ${ElseIf} $0 != 0
         MessageBox MB_ICONSTOP "安装失败，请查看安装详情。若提示回滚未完成，请先在 Windows 设置中卸载，再重新安装。" /SD IDOK
         Abort
     ${EndIf}

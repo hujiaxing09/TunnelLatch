@@ -75,6 +75,12 @@ if ($dir -and (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttrib
     throw 'Unexpected installation path.'
 }
 $ui = Join-Path $folder 'TunnelLatch.exe'
+if ((Test-Path -LiteralPath $ui -PathType Leaf) -and
+    (Get-Process -Name TunnelLatch -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ui })) {
+    # Ask an open interface to quit, then give it a moment.
+    try { Start-Process -FilePath $ui -ArgumentList '--quit' -Wait } catch { Write-Warning "$_" }
+    Start-Sleep -Seconds 1
+}
 if (Get-Process -Name TunnelLatch,tlprobe -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $ui,(Join-Path $folder 'tlprobe.exe') }) {
     throw 'Close the TunnelLatch window (or exit from the tray) and tlprobe before uninstalling.'
 }
@@ -90,7 +96,9 @@ if ($service) {
 # Written once the rules and the service are gone. Only then may a retry
 # continue without the recovery tools. A release package can replace them.
 $state = Join-Path $folder 'uninstall.state'
-$tools = @($folder, $PSScriptRoot) | Where-Object {
+# An interrupted update can leave them in one of its own folders.
+$staged = 'setup-old','setup-new','setup-done' | ForEach-Object { Join-Path $folder $_ }
+$tools = @($folder, $PSScriptRoot) + $staged | Where-Object {
     (Test-Path -LiteralPath (Join-Path $_ 'tlrecover.exe') -PathType Leaf) -and
     (Test-Path -LiteralPath (Join-Path $_ 'tlctl.exe') -PathType Leaf)
 } | Select-Object -First 1
@@ -147,7 +155,7 @@ Invoke-Step 'Start menu shortcut' {
 Invoke-Step 'Preferences' {
     $prefs = 'HKCU:\Software\TunnelLatch'
     if (Test-Path -LiteralPath $prefs) {
-        Remove-ItemProperty -LiteralPath $prefs -Name Dark,Tray,CloseToTray -ErrorAction SilentlyContinue
+        Remove-ItemProperty -LiteralPath $prefs -Name Dark,Motion,Tray,CloseToTray -ErrorAction SilentlyContinue
         $key = Get-Item -LiteralPath $prefs
         if (!$key.ValueCount -and !$key.SubKeyCount) { Remove-Item -LiteralPath $prefs }
     }
@@ -161,6 +169,7 @@ if ($failures.Count) {
 
 # Last stage. Settings and Uninstall.ps1 outlive Uninstall.exe, so any failure
 # above this point still leaves a working way to retry.
+foreach ($path in $staged) { if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) } }
 foreach ($name in 'tlctl.exe','tlrecover.exe','Uninstall.exe') { Remove-InstallFile (Join-Path $folder $name) }
 if (Test-Path -LiteralPath $arp) { Remove-Item -LiteralPath $arp }
 try {

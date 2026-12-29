@@ -1,7 +1,7 @@
 use crate::control::Tone;
 use anyhow::{Result, ensure};
 use eframe::egui::{self, IconData, ViewportCommand};
-use std::{path::Path, sync::mpsc::Sender};
+use std::{cell::RefCell, path::Path, sync::mpsc::Sender};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
@@ -10,8 +10,8 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{
-            Com::*, SystemInformation::GetLocalTime, TaskScheduler::*, Threading::*,
-            Variant::VARIANT,
+            Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime,
+            TaskScheduler::*, Threading::*, Variant::VARIANT,
         },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -186,11 +186,129 @@ fn every_status_has_its_own_tray_icon() {
     assert!(g > 150 && r < 90 && b < g);
 }
 
+const WAKE: u32 = WM_APP + 1;
+const QUIT: u32 = WM_APP + 2;
+const INBOX: PCWSTR = w!("TunnelLatch.Inbox");
+type Handler = Box<dyn Fn(bool)>;
+thread_local! {
+    static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+}
+
+/// Message-only window on the interface thread. Windows never repaints a
+/// hidden window, so nothing that has to work in the tray may depend on a
+/// frame. Posted messages still arrive, even while a menu is open.
+pub struct Inbox(HWND);
+
+impl Inbox {
+    pub fn new() -> Result<Self> {
+        unsafe extern "system" fn receive(
+            window: HWND,
+            message: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            if message != WAKE && message != QUIT {
+                return unsafe { DefWindowProcW(window, message, w, l) };
+            }
+            HANDLER.with(|handler| {
+                if let Ok(handler) = handler.try_borrow()
+                    && let Some(handler) = handler.as_ref()
+                {
+                    handler(message == QUIT);
+                }
+            });
+            LRESULT(0)
+        }
+        unsafe {
+            let instance = GetModuleHandleW(None)?.into();
+            // Registering the same class again fails without any harm.
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(receive),
+                hInstance: instance,
+                lpszClassName: INBOX,
+                ..Default::default()
+            });
+            Ok(Self(CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                INBOX,
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(instance),
+                None,
+            )?))
+        }
+    }
+
+    /// The argument is true when another copy asks this one to quit.
+    pub fn handle(&self, handler: impl Fn(bool) + 'static) {
+        HANDLER.with(|slot| *slot.borrow_mut() = Some(Box::new(handler)));
+    }
+
+    /// Wake the handler from any thread.
+    pub fn waker(&self) -> impl Fn() + Clone + Send + Sync + 'static {
+        let window = self.0.0 as isize;
+        move || unsafe {
+            let _ = PostMessageW(Some(HWND(window as _)), WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        let _ = HANDLER.try_with(|slot| slot.try_borrow_mut().map(|mut slot| slot.take()));
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+/// Ask every running interface of this desktop to quit. The setup program uses
+/// this before it replaces the files.
+pub fn quit_others() {
+    let mut previous = None;
+    unsafe {
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), previous, INBOX, PCWSTR::null()) {
+            let _ = PostMessageW(Some(window), QUIT, WPARAM(0), LPARAM(0));
+            previous = Some(window);
+        }
+    }
+}
+
+/// Remove the icon by its fixed identity. This also clears one that was left
+/// behind by a copy that was ended from outside.
+fn forget_icon() {
+    let d = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as _,
+        guidItem: GUID::from_u128(GUID_TRAY),
+        uFlags: NIF_GUID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+    }
+}
+
+pub fn remove_tray(tray: TrayIcon) {
+    drop(tray);
+    forget_icon();
+}
+
 pub enum TrayAction {
     Show,
     Quit,
 }
-pub fn tray(ctx: &egui::Context, tx: Sender<TrayAction>) -> Result<TrayIcon> {
+pub fn tray(
+    ctx: &egui::Context,
+    tx: Sender<TrayAction>,
+    wake: impl Fn() + Clone + Send + Sync + 'static,
+) -> Result<TrayIcon> {
+    forget_icon();
     let menu = Menu::new();
     let open = MenuItem::new("显示主窗口", true, None);
     let quit = MenuItem::new("退出界面（保留保护）", true, None);
@@ -204,7 +322,12 @@ pub fn tray(ctx: &egui::Context, tx: Sender<TrayAction>) -> Result<TrayIcon> {
         .build()?;
     let ctx = ctx.clone();
     let send = move |action| {
+        let quit = matches!(action, TrayAction::Quit);
         let _ = tx.send(action);
+        wake();
+        if quit {
+            return;
+        }
         reveal();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));

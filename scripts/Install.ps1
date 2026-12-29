@@ -51,6 +51,22 @@ function New-ProtectedFolder([string] $Path) {
     }
 }
 
+# The topmost parent that a standard process can replace, if there is one.
+function Get-WeakParent([string] $Path) {
+    $weak = $null
+    for ($dir = [IO.DirectoryInfo]::new($Path); $dir; $dir = $dir.Parent) {
+        if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Choose a location without junctions or symbolic links: $dir"
+        }
+        if ($dir.Exists -and $dir.FullName -ne $Path) {
+            # A service executable must not be replaceable by renaming its parent.
+            if (!(Test-ProtectedAcl (Get-Acl -LiteralPath $dir.FullName))) { $weak = $dir.FullName }
+            if ($dir.FullName -eq [Environment]::GetFolderPath('ProgramFiles')) { break }
+        }
+    }
+    return $weak
+}
+
 function Get-InstallFolder([string] $Path) {
     if ($Path -notmatch '^[a-z]:\\[^\\]' -or $Path.Substring(2) -match '[:*?"<>|/]' -or
         $Path -match '[. ](\\|$)' -or $Path.Length -gt 215) {
@@ -61,19 +77,7 @@ function Get-InstallFolder([string] $Path) {
     if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -notin 'NTFS','ReFS') {
         throw 'The service needs a fixed local NTFS or ReFS volume.'
     }
-    $dir = [IO.DirectoryInfo]::new($full)
-    $weak = $null
-    while ($dir) {
-        if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Choose a location without junctions or symbolic links: $dir"
-        }
-        if ($dir.Exists -and $dir.FullName -ne $full) {
-            # A service executable must not be replaceable by renaming its parent.
-            if (!(Test-ProtectedAcl (Get-Acl -LiteralPath $dir.FullName))) { $weak = $dir.FullName }
-            if ($dir.FullName -eq [Environment]::GetFolderPath('ProgramFiles')) { break }
-        }
-        $dir = $dir.Parent
-    }
+    $weak = Get-WeakParent $full
     if ((Test-Path -LiteralPath $full) -and
         (!(Test-Path -LiteralPath $full -PathType Container) -or (Get-ChildItem -LiteralPath $full -Force))) {
         throw "The destination is not empty. Choose a new folder: $full"
@@ -180,6 +184,91 @@ function Invoke-Rollback($Steps) {
     }
 }
 
+function Move-InstallFile([string] $Path, [string] $Destination) {
+    # A move on the same volume keeps the file and its permissions intact.
+    for ($i = 1; ; $i++) {
+        try {
+            if ([IO.Directory]::Exists($Path)) { [IO.Directory]::Move($Path, $Destination) }
+            else { [IO.File]::Move($Path, $Destination) }
+            return
+        }
+        catch {
+            if ($i -ge 10) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
+# Decide whether an installation can be updated in place. Anything unexpected
+# is refused before the first change.
+function Get-UpdateFolder($Entry, [string] $ImagePath, [string] $Version) {
+    $path = if ($Entry.RuntimeDirectory) { $Entry.RuntimeDirectory } else { $Entry.InstallLocation }
+    $installed = $null
+    if ($path -notmatch '^[a-z]:\\[^\\]' -or ![version]::TryParse($Entry.DisplayVersion, [ref]$installed)) {
+        throw 'The existing installation is not registered correctly. Uninstall it first.'
+    }
+    if ($installed -gt [version]$Version) {
+        throw "A newer version is installed: $installed. Uninstall it before installing $Version."
+    }
+    $path = [IO.Path]::GetFullPath($path).TrimEnd('\')
+    if ($ImagePath -ne ('"' + (Join-Path $path 'tlservice.exe') + '"')) {
+        throw 'The registered service does not belong to this installation. Uninstall it first.'
+    }
+    foreach ($name in 'uninstall.state','driver-build.json') {
+        if (Test-Path -LiteralPath (Join-Path $path $name)) {
+            throw "The existing installation cannot be updated ($name). Finish uninstalling it first."
+        }
+    }
+    if (!(Test-Path -LiteralPath (Join-Path $path 'policy.toml') -PathType Leaf)) {
+        throw 'The configuration file is missing. Uninstall the existing version first.'
+    }
+    $weak = Get-WeakParent $path
+    if ($weak) { throw "Standard processes can replace $weak. Uninstall the existing version first." }
+    # Do not carry over a configuration that another process could have changed.
+    foreach ($item in $path,(Join-Path $path 'policy.toml')) {
+        if (!(Test-ProtectedAcl (Get-Acl -LiteralPath $item) -Contents)) {
+            throw "Standard processes can modify $item. Back up the configuration and uninstall the existing version first."
+        }
+    }
+    return $path
+}
+
+function Stop-Interface([string] $Path, [string] $Quit) {
+    $images = 'TunnelLatch.exe','tlprobe.exe','tlctl.exe','tlrecover.exe' | ForEach-Object { Join-Path $Path $_ }
+    $running = { @(Get-Process -Name TunnelLatch,tlprobe,tlctl,tlrecover -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -in $images }) }
+    if (!(& $running)) { return }
+    # Versions from 0.2.4 quit on request and remove their tray icon.
+    try { Start-Process -FilePath $Quit -ArgumentList '--quit' -Wait } catch { Write-Warning "$_" }
+    for ($i = 0; $i -lt 10 -and (& $running); $i++) { Start-Sleep -Milliseconds 300 }
+    & $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20 -and (& $running); $i++) { Start-Sleep -Milliseconds 250 }
+    if (& $running) { throw 'Close TunnelLatch and tlprobe, then run setup again.' }
+}
+
+function Set-DesktopAccess([string] $Path, [string[]] $Names) {
+    foreach ($name in $Names) {
+        & "$env:SystemRoot\System32\icacls.exe" (Join-Path $Path $name) /grant:r '*S-1-5-32-545:RX' | Out-Host
+        if ($LASTEXITCODE) { throw "Cannot set read/execute permission on $name" }
+    }
+}
+
+function Register-LoginTask([string] $Path, [bool] $Enabled, [bool] $Replace) {
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute (Join-Path $Path 'TunnelLatch.exe') -Argument '--tray' -WorkingDirectory $Path
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -Disable:(!$Enabled) -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -Force:$Replace -TaskName 'TunnelLatch UI' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+}
+
+function Save-Shortcut([string] $Path) {
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $shortcut.TargetPath = Join-Path $Path 'TunnelLatch.exe'
+    $shortcut.WorkingDirectory = $Path
+    $shortcut.Save()
+}
+
 function Set-TunnelLatchImage([string] $ImagePath, [string] $DisplayName) {
     $change = Invoke-CimMethod -InputObject $oldService -MethodName Change -Arguments @{
         PathName = $ImagePath
@@ -190,14 +279,24 @@ function Set-TunnelLatchImage([string] $ImagePath, [string] $DisplayName) {
 
 $defaultDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TunnelLatch'
 if (!$InstallDir) { $InstallDir = $defaultDir }
-$folder = Get-InstallFolder $InstallDir
-$location = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch'
+$serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch'
+# The setup program updates an installation of its own in place. The folder
+# that was chosen for the first installation stays in use.
+$entry = if ($SetupVersion) { Get-ItemProperty -LiteralPath $arp -ErrorAction SilentlyContinue }
+if ($entry) {
+    $service = Get-ItemProperty -LiteralPath $serviceKey -ErrorAction SilentlyContinue
+    $folder = Get-UpdateFolder $entry $service.ImagePath $SetupVersion
+    $location = $entry.InstallLocation
+} else {
+    $folder = Get-InstallFolder $InstallDir
+    $location = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+}
 if ($folder -ne $location -and !$SetupVersion -and !$CheckOnly) {
     throw 'Use the setup EXE for a shared parent directory, or choose a protected location.'
 }
 $logDir = Join-Path $folder 'log'
 $link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'TunnelLatch.lnk'
-$arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch'
 $oldService = Get-CimInstance -ClassName Win32_Service -Filter "Name='TunnelLatch'"
 $oldTask = Get-ScheduledTask -TaskName 'TunnelLatch UI' -TaskPath '\' -ErrorAction SilentlyContinue
 $oldLink = $null
@@ -210,7 +309,7 @@ if (Test-Path -LiteralPath $link) {
     $oldLink = [IO.File]::ReadAllBytes($link)
 }
 $repair = Test-OrphanedPoc $oldService $oldTask $oldTarget $defaultDir
-if ((Test-Path -LiteralPath $arp) -or (!$repair -and ($oldService -or $oldTask -or $oldLink))) {
+if (!$entry -and ((Test-Path -LiteralPath $arp) -or (!$repair -and ($oldService -or $oldTask -or $oldLink)))) {
     throw 'Existing TunnelLatch service, startup task or shortcut detected. Uninstall the previous version first.'
 }
 $sys = Join-Path $env:SystemRoot 'System32\drivers\TunnelLatchTree.sys'
@@ -231,8 +330,15 @@ if ($elevated) {
 } else {
     Write-Warning 'Read-only check: BFE layer access requires elevation. Setup will verify it before making changes.'
 }
-& $ctl check-clean
-if ($LASTEXITCODE -ne 0) { throw 'Existing WFP policy or missing permission. No changes made.' }
+if ($entry) {
+    if ($CheckOnly) {
+        Write-Output "Package, path and permission checks passed. Update $($entry.DisplayVersion) to $SetupVersion in $folder. No changes made."
+        return
+    }
+} else {
+    & $ctl check-clean
+    if ($LASTEXITCODE -ne 0) { throw 'Existing WFP policy or missing permission. No changes made.' }
+}
 if ($CheckOnly) {
     Write-Output "Package, path and policy checks passed. Location: $location. Runtime: $folder. Repair orphaned PoC: $repair. No changes made."
     return
@@ -243,6 +349,111 @@ $undo = [Collections.Generic.Stack[object]]::new()
 function Add-Undo([string] $Name, [scriptblock] $Action, [switch] $Required) {
     $undo.Push([pscustomobject]@{ Name = $Name; Action = $Action; Required = [bool]$Required })
 }
+
+if ($entry) {
+    $from = $entry.DisplayVersion
+    $new = Join-Path $folder 'setup-new'
+    $old = Join-Path $folder 'setup-old'
+    $done = Join-Path $folder 'setup-done'
+    $package = $files + @('Uninstall.ps1','Uninstall.exe','THIRD_PARTY.txt')
+    $installLog = Join-Path $logDir 'install.log'
+    # An earlier update that lost power leaves the previous files in setup-old.
+    # They are put back first, so there is always one complete version to return to.
+    # The configuration belongs to the current run only and is never older.
+    function Restore-PreviousFiles([switch] $Configuration) {
+        if (![IO.Directory]::Exists($old)) { return }
+        foreach ($name in $package + $(if ($Configuration) { 'policy.toml' })) {
+            if (!$name) { continue }
+            $saved = Join-Path $old $name
+            if (Test-Path -LiteralPath $saved -PathType Leaf) {
+                Remove-InstallFile (Join-Path $folder $name)
+                Move-InstallFile $saved (Join-Path $folder $name)
+            }
+        }
+        [IO.Directory]::Delete($old, $true)
+    }
+    try {
+        if (!(Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir | Out-Null }
+        Add-Content -LiteralPath $installLog -Encoding UTF8 -Value "$(Get-Date -Format o) Update $from to $SetupVersion in $folder."
+        # Prepare and verify everything while the installed version still runs.
+        foreach ($path in $new,$done) { if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) } }
+        Add-Undo 'Prepared files' { if ([IO.Directory]::Exists($new)) { [IO.Directory]::Delete($new, $true) } }
+        New-ProtectedFolder $new
+        foreach ($name in $package) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $new
+            if ($name -in $files -and
+                (Get-FileHash -LiteralPath (Join-Path $new $name) -Algorithm SHA256).Hash -ne $manifest.$name) {
+                throw "Prepared file mismatch for $name"
+            }
+        }
+        Set-DesktopAccess $new 'TunnelLatch.exe','tlprobe.exe','Uninstall.exe','THIRD_PARTY.txt'
+        foreach ($item in @(Get-Item -LiteralPath $new -Force) + @(Get-ChildItem -LiteralPath $new -File -Force)) {
+            if (!(Test-ProtectedAcl (Get-Acl -LiteralPath $item.FullName) -Contents)) {
+                throw "Standard processes can modify $($item.FullName)"
+            }
+        }
+        Stop-Interface $folder (Join-Path $new 'TunnelLatch.exe')
+        # The persistent deny rules stay in place while the service is stopped.
+        # Listed programs are offline for that time, never unprotected.
+        Add-Undo 'Previous version' -Required {
+            try {
+                Stop-TunnelService
+                Restore-PreviousFiles -Configuration
+            } finally {
+                Set-Service -Name TunnelLatch -StartupType Automatic
+            }
+            Start-Service -Name TunnelLatch
+        }
+        Stop-TunnelService
+        # After a power failure the service must start with whatever is there.
+        Set-Service -Name TunnelLatch -StartupType Automatic
+        Restore-PreviousFiles
+        New-ProtectedFolder $old
+        Copy-Item -LiteralPath (Join-Path $folder 'policy.toml') -Destination $old
+        foreach ($name in $package) {
+            $target = Join-Path $folder $name
+            if (Test-Path -LiteralPath $target -PathType Leaf) { Move-InstallFile $target (Join-Path $old $name) }
+            Move-InstallFile (Join-Path $new $name) $target
+        }
+        # Versions before 0.2.2 do not mark the Windows session. Without the
+        # mark the service would forget instances that still have to exit.
+        $session = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey(
+            'SYSTEM\CurrentControlSet\Services\TunnelLatch\BootSession',
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::Default,
+            [Microsoft.Win32.RegistryOptions]::Volatile)
+        if ($session) { $session.Dispose() }
+        Start-Service -Name TunnelLatch
+        & (Join-Path $folder 'tlctl.exe') status
+        if ($LASTEXITCODE -ne 0) { throw 'Service status check failed.' }
+        Set-ServiceRecovery
+        Add-Undo 'Registered version' { Set-ItemProperty -LiteralPath $arp -Name DisplayVersion -Value $from }
+        Set-ItemProperty -LiteralPath $arp -Name DisplayVersion -Value $SetupVersion
+        # One rename commits the update. Leftovers can no longer be restored.
+        Move-InstallFile $old $done
+    } catch {
+        $failure = $_
+        $problems = @(Invoke-Rollback $undo)
+        Add-Content -LiteralPath $installLog -Encoding UTF8 -ErrorAction SilentlyContinue -Value "$(Get-Date -Format o) Update failed: $failure $($problems -join '; ')"
+        if ($problems) {
+            throw "Update failed: $failure Version $from was not restored completely: $($problems -join '; ') Run this setup again."
+        }
+        throw "Update failed: $failure Version $from was restored and the configuration is unchanged."
+    }
+    # The new version runs. Nothing below may undo it.
+    try {
+        foreach ($path in $new,$done) { if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) } }
+        if (!$oldLink) { Save-Shortcut $folder }
+        if (!$oldTask) { Register-LoginTask $folder ([bool]$AutoStart) $false }
+    } catch { Write-Warning "The update is complete, but one item needs attention. $_" }
+    Add-Content -LiteralPath $installLog -Encoding UTF8 -ErrorAction SilentlyContinue -Value "$(Get-Date -Format o) Update complete."
+    Write-Output "Updated $from to $SetupVersion in $folder. Configuration, logs and startup setting kept."
+    if ($Launch) {
+        try { Start-Process -FilePath (Join-Path $folder 'TunnelLatch.exe') -WorkingDirectory $folder }
+        catch { Write-Warning "Open TunnelLatch from the Start menu. $_" }
+    }
+    return
+}
+
 try {
     if (Test-Path -LiteralPath $folder) {
         # Recreate a selected empty folder. A handle opened by another process
@@ -295,10 +506,7 @@ try {
             $desktopFiles += $name
         }
     }
-    foreach ($name in $desktopFiles) {
-        & "$env:SystemRoot\System32\icacls.exe" (Join-Path $folder $name) /grant:r '*S-1-5-32-545:RX' | Out-Host
-        if ($LASTEXITCODE) { throw "Cannot set read/execute permission on $name" }
-    }
+    Set-DesktopAccess $folder $desktopFiles
     Set-Content -LiteralPath (Join-Path $folder 'policy.toml') -Encoding ASCII -Value @(
         'version = 1', 'enabled = false', 'apps = []'
     )
@@ -355,25 +563,17 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Service status check failed.' }
     # Only after a good start, so a broken install is not restarted by SCM.
     Set-ServiceRecovery
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-    $shortcut.TargetPath = $ui
-    $shortcut.WorkingDirectory = $folder
     Add-Undo 'Start menu shortcut' {
         if ($oldLink) { [IO.File]::WriteAllBytes($link, $oldLink) }
         elseif (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
     }
-    $shortcut.Save()
+    Save-Shortcut $folder
     if ($SetupVersion -and $location -ne $folder) {
         New-InstallJunction $location $folder
         Add-Undo 'Folder junction' { Remove-InstallJunction $location $folder }
     }
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $action = New-ScheduledTaskAction -Execute $ui -Argument '--tray' -WorkingDirectory $folder
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -Disable:(!$AutoStart) -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Add-Content -LiteralPath $installLog -Encoding UTF8 -Value "$(Get-Date -Format o) Service started. Registering login task."
-    Register-ScheduledTask -Force:([bool]$oldTask) -TaskName 'TunnelLatch UI' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+    Register-LoginTask $folder ([bool]$AutoStart) ([bool]$oldTask)
 } catch {
     $failure = $_
     $problems = @(Invoke-Rollback $undo)

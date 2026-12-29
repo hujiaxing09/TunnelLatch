@@ -16,8 +16,10 @@ use control::{Action, Report, Status, Tone, Update};
 use desktop::TrayAction;
 use eframe::egui::*;
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io::Write,
+    rc::Rc,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -55,6 +57,8 @@ struct Panel {
     busy: bool,
     dark: bool,
     motion: bool,
+    /// Frames are drawn by the processor, so there should be fewer of them.
+    software: bool,
     close_to_tray: bool,
     startup: Option<bool>,
     dialog: Option<Dialog>,
@@ -82,9 +86,18 @@ impl Panel {
         if !self.motion {
             return 2.;
         }
-        let (time, focused) = ctx.input(|i| (i.time, i.focused));
+        let (time, focused, last) = ctx.input(|i| (i.time, i.focused, i.unstable_dt));
         if visible && focused {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            // Follow the display. A fixed interval drifts against its refresh
+            // and shows some frames longer than others.
+            ctx.request_repaint_after(if self.software {
+                Duration::from_millis(50)
+            } else if last < 0.004 {
+                // Nothing waits for a display that is locked or turned off.
+                Duration::from_millis(16)
+            } else {
+                Duration::ZERO
+            });
         }
         time
     }
@@ -227,21 +240,23 @@ struct Window {
     window_tone: Tone,
     tray_events: Receiver<TrayAction>,
     start_hidden: bool,
-    quitting: bool,
+    inbox: Option<desktop::Inbox>,
 }
 
 impl Window {
-    fn new(ctx: &Context) -> anyhow::Result<Self> {
+    fn new(ctx: &Context, software: bool) -> anyhow::Result<Self> {
         style::fonts(ctx)?;
-        let (jobs, updates) = control::start(ctx.clone());
+        let inbox = desktop::Inbox::new()?;
+        let (jobs, updates) = control::start(ctx.clone(), inbox.waker());
         let (tx, tray_events) = mpsc::channel();
-        let tray = desktop::tray(ctx, tx);
+        let tray = desktop::tray(ctx, tx, inbox.waker());
         let mut panel = Panel {
             event_log: policy::directory()
                 .ok()
                 .and_then(|dir| EventLog::desktop(&dir)),
             dark: desktop::preference("Dark", true),
             motion: desktop::preference("Motion", true),
+            software,
             close_to_tray: desktop::preference("CloseToTray", true),
             startup: desktop::startup(None).ok(),
             ..Default::default()
@@ -257,15 +272,24 @@ impl Window {
             tray_tone: Tone::Idle,
             window_tone: Tone::Idle,
             tray_events,
-            quitting: false,
             start_hidden: std::env::args().any(|a| a == "--tray"),
+            inbox: Some(inbox),
         })
     }
 }
 
 impl Window {
-    /// Keep the tray and title bar icons on the color of the current status.
-    fn sync_icons(&mut self, ctx: &Context) {
+    /// Everything that must go on while the window is hidden in the tray.
+    fn pump(&mut self) {
+        while let Ok(action) = self.tray_events.try_recv() {
+            match action {
+                TrayAction::Quit => self.quit(),
+                TrayAction::Show => self.start_hidden = false,
+            }
+        }
+        while let Ok(update) = self.updates.try_recv() {
+            self.panel.receive(update, self.tray.as_ref());
+        }
         let tone = self.panel.report.tone();
         if let Some(tray) = &self.tray
             && self.tray_tone != tone
@@ -273,19 +297,53 @@ impl Window {
             && tray.set_icon(Some(icon)).is_ok()
         {
             // After a failure, for example while Explorer restarts, the next
-            // frame tries again.
+            // update tries again.
             self.tray_tone = tone;
         }
-        if self.window_tone != tone {
-            self.window_tone = tone;
-            let icon = std::sync::Arc::new(desktop::status_logo(tone));
-            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(icon)));
+    }
+
+    /// Settings are saved as they change and the service runs on its own, so
+    /// nothing is left to finish. Closing the window instead would need a
+    /// frame, which a hidden window never gets.
+    fn quit(&mut self) -> ! {
+        if let Some(tray) = self.tray.take() {
+            desktop::remove_tray(tray);
         }
+        std::process::exit(0);
     }
 }
 
-// Leave minimize/restore to Windows. A real quit or a failed tray must
-// never cancel the close request or leave an unreachable hidden window.
+/// The window is shared with the inbox, which works without frames.
+struct Interface(Rc<RefCell<Window>>);
+
+impl Interface {
+    fn new(cc: &eframe::CreationContext) -> anyhow::Result<Self> {
+        let software = cc
+            .wgpu_render_state
+            .as_ref()
+            .is_some_and(|state| state.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
+        let window = Rc::new(RefCell::new(Window::new(&cc.egui_ctx, software)?));
+        let shared = Rc::downgrade(&window);
+        if let Some(inbox) = &window.borrow().inbox {
+            inbox.handle(move |quit| {
+                // While a file dialog is open, the frame that opened it still
+                // holds the window and handles the updates afterwards.
+                if let Some(window) = shared.upgrade()
+                    && let Ok(mut window) = window.try_borrow_mut()
+                {
+                    if quit {
+                        window.quit();
+                    }
+                    window.pump();
+                }
+            });
+        }
+        Ok(Self(window))
+    }
+}
+
+// Leave minimize/restore to Windows. A failed tray must never cancel the close
+// request or leave an unreachable hidden window.
 fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
     if close_to_tray && ctx.input(|i| i.viewport().close_requested()) {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -295,28 +353,37 @@ fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
     }
 }
 
-impl eframe::App for Window {
+impl eframe::App for Interface {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        while let Ok(action) = self.tray_events.try_recv() {
-            match action {
-                TrayAction::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-                TrayAction::Show => self.start_hidden = false,
-            }
+        self.0.borrow_mut().update(ctx);
+    }
+
+    // Runs before the graphics device is torn down, which can take a while.
+    fn on_exit(&mut self) {
+        let mut window = self.0.borrow_mut();
+        window.inbox = None;
+        if let Some(tray) = window.tray.take() {
+            desktop::remove_tray(tray);
         }
-        if self.tray.is_some() && !self.quitting {
+    }
+}
+
+impl Window {
+    fn update(&mut self, ctx: &Context) {
+        self.pump();
+        if self.tray.is_some() {
             tray_visibility(
                 ctx,
                 std::mem::take(&mut self.start_hidden),
                 self.panel.close_to_tray,
             );
         }
-        while let Ok(u) = self.updates.try_recv() {
-            self.panel.receive(u, self.tray.as_ref());
+        let tone = self.panel.report.tone();
+        if self.window_tone != tone {
+            self.window_tone = tone;
+            let icon = std::sync::Arc::new(desktop::status_logo(tone));
+            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(icon)));
         }
-        self.sync_icons(ctx);
         self.panel.draw(ctx);
         if let Some(job) = self.panel.next.take() {
             self.panel.busy = self.jobs.send(job).is_ok();
@@ -342,7 +409,8 @@ fn options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         wgpu_options: WgpuConfiguration {
             wgpu_setup: WgpuSetup::CreateNew(graphics),
-            desired_maximum_frame_latency: Some(1),
+            // One spare frame, so that a late one does not halve the rate.
+            desired_maximum_frame_latency: Some(2),
             ..Default::default()
         },
         viewport: ViewportBuilder::default()
@@ -356,6 +424,10 @@ fn options() -> eframe::NativeOptions {
 }
 
 fn run() -> anyhow::Result<()> {
+    if std::env::args().any(|a| a == "--quit") {
+        desktop::quit_others();
+        return Ok(());
+    }
     if desktop::reveal() {
         return Ok(());
     }
@@ -366,7 +438,7 @@ fn run() -> anyhow::Result<()> {
     let result = eframe::run_native(
         "TunnelLatch",
         options(),
-        Box::new(|c| Ok(Box::new(Window::new(&c.egui_ctx)?))),
+        Box::new(|c| Ok(Box::new(Interface::new(c)?))),
     );
     if com.is_ok() {
         unsafe {
