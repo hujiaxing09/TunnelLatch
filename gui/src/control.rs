@@ -42,7 +42,34 @@ pub enum Status {
     Blocked,
     Active,
 }
+/// How urgent the status is. The window, its icon and the tray share it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Tone {
+    /// Nothing is protected yet, or the first answer is still pending.
+    #[default]
+    Idle,
+    Ok,
+    Warn,
+    Alert,
+}
+impl Tone {
+    pub const ALL: [Self; 4] = [Self::Idle, Self::Ok, Self::Warn, Self::Alert];
+}
+
 impl Report {
+    pub fn tone(&self) -> Tone {
+        match (self.status(), &self.policy) {
+            (Status::Blocked, _) => Tone::Alert,
+            // Green needs every listed program online through the adapter.
+            (Status::Active, Some(s)) if s.waiting.is_empty() && s.unconfirmed.is_empty() => {
+                Tone::Ok
+            }
+            (Status::Active, _) => Tone::Warn,
+            (Status::Offline, _) if !self.error.is_empty() => Tone::Warn,
+            (Status::Offline | Status::Off, _) => Tone::Idle,
+        }
+    }
+
     pub fn status(&self) -> Status {
         match &self.policy {
             None => Status::Offline,
@@ -309,22 +336,28 @@ mod tests {
     #[test]
     fn only_a_confirmed_enabled_policy_can_launch() {
         let mut r = Report::default();
-        assert_eq!(r.status(), Status::Offline);
+        assert_eq!((r.status(), r.tone()), (Status::Offline, Tone::Idle));
+        r.error = "x".into();
+        assert_eq!(r.tone(), Tone::Warn);
         r.policy = Some(Snapshot {
             granted: true,
             ..Default::default()
         });
-        assert_eq!(r.status(), Status::Off);
+        assert_eq!((r.status(), r.tone()), (Status::Off, Tone::Idle));
         r.policy = Some(Snapshot {
             enabled: true,
             ..Default::default()
         });
-        assert_eq!(r.status(), Status::Blocked);
+        assert_eq!((r.status(), r.tone()), (Status::Blocked, Tone::Alert));
         r.policy.as_mut().unwrap().granted = true;
         assert_eq!(r.status(), Status::Active);
-        assert_eq!(r.label(), "保护已开启");
+        assert_eq!((r.label(), r.tone()), ("保护已开启", Tone::Ok));
         // One unconfirmed image keeps the others online, but never looks fine.
         r.policy.as_mut().unwrap().unconfirmed = vec![0];
-        assert_eq!(r.label(), "部分程序需要处理");
+        assert_eq!((r.label(), r.tone()), ("部分程序需要处理", Tone::Warn));
+        r.policy.as_mut().unwrap().waiting = vec![0];
+        assert_eq!(r.tone(), Tone::Warn);
+        r.policy.as_mut().unwrap().granted = false;
+        assert_eq!(r.tone(), Tone::Alert);
     }
 }

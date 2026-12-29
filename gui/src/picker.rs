@@ -189,7 +189,8 @@ impl Panel {
         let mut file = false;
         let mut chosen = None;
         let modal = Modal::new("picker".into())
-            .frame(Frame::NONE.corner_radius(18).fill(c.card).inner_margin(23));
+            .frame(style::dialog(c).inner_margin(23))
+            .backdrop_color(Color32::from_black_alpha(if c.dark { 150 } else { 90 }));
         let modal = modal.show(ctx, |ui| {
             ui.set_width(584.);
             let r = rect(ui, 36.);

@@ -10,25 +10,50 @@ impl Panel {
             Dialog::Source(a) => (Id::new(("addresses", &a.identity.guid)), "选择本机 IPv4"),
             Dialog::Details(_) => (Id::new("details"), "详细信息"),
             Dialog::Confirm(t, ..) => (Id::new(("confirm", t)), t.as_str()),
+            Dialog::End(p) => (Id::new(("end", p.pid)), "结束这个进程？"),
             Dialog::Children(d) => (Id::new(("children", &d.root)), "选择要加入保护的子程序"),
             Dialog::Loopback(d) => (Id::new(("loopback", &d.path)), "本机回环访问"),
         };
         let title = title.to_owned();
         let screen = ctx.content_rect();
-        let width = (screen.width() - 80.).clamp(260., 510.);
+        let width = (screen.width() - 96.).clamp(260., 580.);
+        let danger = match &dialog {
+            Dialog::Confirm(_, _, Action::Edit(s)) => {
+                s == "disable" || s.starts_with("remove-path ") || s.starts_with("remove-family ")
+            }
+            Dialog::End(_) => true,
+            _ => false,
+        };
         let mut close = false;
         let modal = Modal::new(id)
             .area(Modal::default_area(id).default_width(width + 48.))
-            .frame(Frame::NONE.corner_radius(17).fill(c.card).inner_margin(24))
+            .frame(style::dialog(c).inner_margin(24))
+            .backdrop_color(Color32::from_black_alpha(if c.dark { 150 } else { 90 }))
             .show(ctx, |ui| {
                 ui.set_width(width);
-                let r = rect(ui, 32.);
-                line(ui.painter(), slot(r, 0., 42.), &title, 19., c.fg, true);
-                close = button(ui, center(r.right_center() - vec2(16., 0.), 32., 32.),
-                    "", "\u{E711}", Kind::Ghost, true).on_hover_text("关闭").clicked();
+                let r = rect(ui, if danger { 44. } else { 32. });
+                if danger {
+                    let mark = center(r.left_center() + vec2(22., 0.), 44., 44.);
+                    ui.painter()
+                        .rect_filled(mark, 13, c.red.gamma_multiply(0.15));
+                    icon(ui.painter(), mark.center(), "\u{E7BA}", 20., c.red);
+                }
+                let left = if danger { 58. } else { 0. };
+                line(ui.painter(), slot(r, left, 42.), &title, 19., c.fg, true);
+                close = button(
+                    ui,
+                    center(r.right_center() - vec2(16., 0.), 32., 32.),
+                    "",
+                    "\u{E711}",
+                    Kind::Ghost,
+                    true,
+                )
+                .on_hover_text("关闭")
+                .clicked();
+                ui.add_space(6.);
 
                 let footer = !matches!(dialog, Dialog::Adapter | Dialog::Details(_));
-                let height = (screen.height() - if footer { 192. } else { 138. }).clamp(90., 454.);
+                let height = (screen.height() - if footer { 216. } else { 156. }).clamp(90., 454.);
                 ui.spacing_mut().scroll = eframe::egui::style::ScrollStyle::solid();
                 ScrollArea::vertical()
                     .id_salt(id)
@@ -44,23 +69,30 @@ impl Panel {
                             Dialog::Source(a) => close |= self.sources(ui, c, a),
                             Dialog::Children(d) => d.show(ui, c, &mut self.icons),
                             Dialog::Loopback(d) => d.show(ui, c),
+                            Dialog::End(p) => ending(ui, c, p),
                             Dialog::Confirm(_, msg, _) | Dialog::Details(msg) => {
-                                ui.add(Label::new(RichText::new(msg.as_str()).size(14.).color(c.fg))
-                                    .wrap().selectable(true));
+                                ui.add(
+                                    Label::new(RichText::new(msg.as_str()).size(14.).color(c.fg))
+                                        .wrap()
+                                        .selectable(true),
+                                );
                             }
                         }
                     });
                 match &dialog {
                     Dialog::Source(_) => {
                         let back = rect(ui, 36.);
-                        if button(ui, back, "选择其他网卡", "\u{E72B}", Kind::Ghost, true).clicked() {
+                        if button(ui, back, "选择其他网卡", "\u{E72B}", Kind::Ghost, true).clicked()
+                        {
                             self.dialog = Some(Dialog::Adapter);
                         }
                     }
                     Dialog::Confirm(_, _, job) => {
-                        let danger = matches!(job, Action::End(_))
-                            || matches!(job, Action::Edit(s) if s == "disable" || s.starts_with("remove-path ") || s.starts_with("remove-family "));
                         close |= self.confirm(ui, Some(job), "确认", danger);
+                    }
+                    Dialog::End(p) => {
+                        let job = Action::End(p.clone());
+                        close |= self.confirm(ui, Some(&job), "结束进程", true);
                     }
                     Dialog::Children(d) => {
                         let paths = d.selected();
@@ -89,7 +121,7 @@ impl Panel {
     }
 
     fn confirm(&mut self, ui: &mut Ui, job: Option<&Action>, label: &str, danger: bool) -> bool {
-        ui.add_space(6.);
+        ui.add_space(12.);
         let r = rect(ui, 37.);
         if button(
             ui,
@@ -171,7 +203,7 @@ impl Panel {
             let p = ui.painter();
             panel(p, r, c);
             if response.hovered() || response.has_focus() {
-                p.rect_filled(r, 12, c.soft);
+                p.rect_filled(r.shrink(1.), 12, c.soft);
             }
             if selected {
                 p.rect_stroke(r, 13, (1.5, c.blue), StrokeKind::Inside);
@@ -231,4 +263,35 @@ impl Panel {
         }
         false
     }
+}
+
+/// Name the exact instance on separate lines, so that nothing has to be read
+/// out of a sentence before it is ended.
+fn ending(ui: &mut Ui, c: Colors, p: &process::Process) {
+    let label = |text: &str, color| Label::new(RichText::new(text).size(14.).color(color)).wrap();
+    ui.add(label("将强制结束以下进程，未保存的数据可能丢失。", c.fg));
+    ui.add_space(4.);
+    Frame::NONE
+        .fill(c.bg)
+        .stroke((1., c.line))
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(18, 15))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 11.;
+            for (key, value) in [
+                ("程序", process::name(&p.path)),
+                ("PID", &p.pid.to_string()),
+                ("父进程", &p.parent.to_string()),
+                ("路径", &p.path),
+            ] {
+                ui.horizontal_top(|ui| {
+                    let r = ui.allocate_exact_size(vec2(62., 19.), Sense::hover()).0;
+                    text(ui.painter(), r.left_center(), key, 13., c.dim);
+                    ui.add(label(value, c.fg).selectable(true));
+                });
+            }
+        });
+    ui.add_space(4.);
+    ui.add(label("只结束这一个实例，其他实例和保护规则会保留。", c.dim));
 }

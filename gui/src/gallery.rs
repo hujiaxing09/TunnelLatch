@@ -188,6 +188,7 @@ fn short_dialog_can_grow_and_fit_after_resize() {
         }
         let r = ctx.memory(|m| m.area_rect(id).unwrap());
         assert!(screen.contains_rect(r), "{r:?} outside {screen:?}");
+        assert!(r.width() > 580., "{r:?} is too narrow");
         r.height()
     };
     let mut a = fixture().report.adapters.remove(0);
@@ -216,6 +217,12 @@ fn short_dialog_can_grow_and_fit_after_resize() {
     );
     let id = Id::new(("loopback", &edit.path));
     measure(Dialog::Loopback(edit), id, size);
+    // The whole path stays readable without squeezing the dialog.
+    let mut main = fixture().report.groups.unwrap().remove(0).main;
+    let id = Id::new(("end", main.pid));
+    let short = measure(Dialog::End(main.clone()), id, size);
+    main.path = format!(r"C:\{}\tool.exe", "VeryLongFolderName".repeat(10));
+    assert!(measure(Dialog::End(main), id, size) > short + 20.);
 }
 
 #[test]
@@ -276,7 +283,7 @@ fn loopback_dialog_saves_the_chosen_mode_for_one_image() {
     let mut panel = grouped_fixture();
     // A 0.2.1 service reports no modes. Do not offer an edit it would reject.
     frame(&ctx, &mut panel, vec![]);
-    let button = pos2(1048. - 171., 453.);
+    let button = pos2(1048. - 171., 475.);
     click(&ctx, &mut panel, button);
     assert!(matches!(&panel.dialog, Some(Dialog::Details(s)) if s.contains("更新")));
     panel.dialog = None;
@@ -356,8 +363,8 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     let paths = panel.report.policy.as_ref().unwrap().paths.clone();
     panel.expanded.insert(paths[0].to_lowercase());
     frame(&ctx, &mut panel, vec![]);
-    let first = pos2(674., 453.);
-    let second = pos2(674., 536.);
+    let first = pos2(674., 475.);
+    let second = pos2(674., 558.);
     // The second row is another application, even with six saved children above it.
     click(&ctx, &mut panel, second);
     assert!(panel.expanded_families.contains(&paths[1]));
@@ -402,15 +409,15 @@ fn protection_center_confirms_one_child_or_the_exact_group() {
     let root = r"C:\Apps\Browser\Browser.exe";
     let child = r"D:\Shared Tools\Renderer.exe";
     for (pos, command) in [
-        (pos2(1000., 524.), format!("remove-path {child}")),
-        (pos2(1010., 453.), format!("remove-family {root}|{child}")),
+        (pos2(1000., 546.), format!("remove-path {child}")),
+        (pos2(1010., 475.), format!("remove-family {root}|{child}")),
     ] {
         let ctx = Context::default();
         style::fonts(&ctx).unwrap();
         let mut panel = grouped_fixture();
         frame(&ctx, &mut panel, vec![]);
         if command.starts_with("remove-path ") {
-            click(&ctx, &mut panel, pos2(674., 453.));
+            click(&ctx, &mut panel, pos2(674., 475.));
         }
         click(&ctx, &mut panel, pos);
         assert!(
@@ -418,6 +425,36 @@ fn protection_center_confirms_one_child_or_the_exact_group() {
             "{pos:?}"
         );
     }
+}
+
+#[test]
+fn animation_only_runs_in_front_and_when_wanted() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    let idle = |panel: &mut Panel, focused| {
+        let mut delay = Duration::ZERO;
+        for n in 0..12 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+                time: Some(n as f64),
+                focused,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| panel.draw(ctx));
+            delay = output.viewport_output[&ViewportId::ROOT].repaint_delay;
+        }
+        delay > Duration::from_secs(1)
+    };
+    assert!(idle(&mut panel, true));
+    panel.motion = true;
+    assert!(!idle(&mut panel, true));
+    assert!(idle(&mut panel, false));
+    // Other pages stay still, unless the red warning has to be seen.
+    panel.page = Page::Settings;
+    assert!(idle(&mut panel, true));
+    panel.report.policy.as_mut().unwrap().granted = false;
+    assert!(!idle(&mut panel, true));
 }
 
 #[test]
@@ -459,7 +496,7 @@ fn process_groups_expand_independently_and_actions_target_one_row() {
     click(&ctx, &mut panel, row);
     assert!(panel.expanded.is_empty());
     click(&ctx, &mut panel, pos2(980., 170.));
-    assert!(matches!(panel.dialog, Some(Dialog::Confirm(_,_,Action::End(p))) if p.pid == 8012));
+    assert!(matches!(panel.dialog, Some(Dialog::End(ref p)) if p.pid == 8012));
     assert!(panel.next.is_none());
 }
 
@@ -499,6 +536,8 @@ impl eframe::App for Gallery {
             "children-select",
             "loopback",
             "unknown",
+            "blocked",
+            "end",
         ];
         if self.1 >= names.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -615,6 +654,17 @@ impl eframe::App for Gallery {
                     } else {
                         self.0.report.groups = None;
                     }
+                }
+                15 => {
+                    let s = self.0.report.policy.as_mut().unwrap();
+                    s.granted = false;
+                    s.reason = "所选网卡已断开".into();
+                    self.0.report.adapters.clear();
+                }
+                16 => {
+                    self.0.page = Page::Processes;
+                    let main = self.0.report.groups.as_ref().unwrap()[0].main.clone();
+                    self.0.dialog = Some(Dialog::End(main));
                 }
                 _ => {}
             }

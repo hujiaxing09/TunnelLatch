@@ -5,13 +5,14 @@ mod children;
 mod control;
 mod desktop;
 mod dialogs;
+mod hero;
 mod loopback;
 mod picker;
 mod process;
 mod style;
 mod view;
 
-use control::{Action, Report, Status, Update};
+use control::{Action, Report, Status, Tone, Update};
 use desktop::TrayAction;
 use eframe::egui::*;
 use std::{
@@ -35,13 +36,14 @@ enum Dialog {
     Adapter,
     Source(Adapter),
     Confirm(String, String, Action),
+    End(process::Process),
     Children(children::Children),
     Loopback(loopback::Edit),
     Details(String),
 }
 #[derive(Default)]
 struct Panel {
-    brand: Option<TextureHandle>,
+    brand: Option<(Tone, TextureHandle)>,
     icons: app_icon::Icons,
     expanded: std::collections::HashSet<String>,
     expanded_families: std::collections::HashSet<String>,
@@ -50,6 +52,7 @@ struct Panel {
     report: Report,
     busy: bool,
     dark: bool,
+    motion: bool,
     close_to_tray: bool,
     startup: Option<bool>,
     dialog: Option<Dialog>,
@@ -69,6 +72,19 @@ impl Panel {
             paths.extend(group.others.iter().map(|p| p.path.to_lowercase()));
         }
         self.icons.retain(&paths);
+    }
+
+    /// Time for animated parts. Frames are only requested while the window is
+    /// in front, so a hidden or covered window costs nothing.
+    fn clock(&self, ctx: &Context, visible: bool) -> f64 {
+        if !self.motion {
+            return 2.;
+        }
+        let (time, focused) = ctx.input(|i| (i.time, i.focused));
+        if visible && focused {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        time
     }
 
     fn log(&mut self, message: String, warning: bool) {
@@ -207,6 +223,8 @@ struct Window {
     jobs: Sender<Action>,
     updates: Receiver<Update>,
     tray: Option<tray_icon::TrayIcon>,
+    tray_tone: Tone,
+    window_tone: Tone,
     tray_events: Receiver<TrayAction>,
     start_hidden: bool,
     quitting: bool,
@@ -222,7 +240,8 @@ impl Window {
             event_log: policy::directory()
                 .ok()
                 .and_then(|dir| EventLog::desktop(&dir)),
-            dark: desktop::preference("Dark", false),
+            dark: desktop::preference("Dark", true),
+            motion: desktop::preference("Motion", true),
             close_to_tray: desktop::preference("CloseToTray", true),
             startup: desktop::startup(None).ok(),
             ..Default::default()
@@ -235,10 +254,33 @@ impl Window {
             jobs,
             updates,
             tray: tray.ok(),
+            tray_tone: Tone::Idle,
+            window_tone: Tone::Idle,
             tray_events,
             quitting: false,
             start_hidden: std::env::args().any(|a| a == "--tray"),
         })
+    }
+}
+
+impl Window {
+    /// Keep the tray and title bar icons on the color of the current status.
+    fn sync_icons(&mut self, ctx: &Context) {
+        let tone = self.panel.report.tone();
+        if let Some(tray) = &self.tray
+            && self.tray_tone != tone
+            && let Ok(icon) = desktop::status_icon(tone)
+            && tray.set_icon(Some(icon)).is_ok()
+        {
+            // After a failure, for example while Explorer restarts, the next
+            // frame tries again.
+            self.tray_tone = tone;
+        }
+        if self.window_tone != tone {
+            self.window_tone = tone;
+            let icon = std::sync::Arc::new(desktop::status_logo(tone));
+            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(icon)));
+        }
     }
 }
 
@@ -274,6 +316,7 @@ impl eframe::App for Window {
         while let Ok(u) = self.updates.try_recv() {
             self.panel.receive(u, self.tray.as_ref());
         }
+        self.sync_icons(ctx);
         self.panel.draw(ctx);
         if let Some(job) = self.panel.next.take() {
             self.panel.busy = self.jobs.send(job).is_ok();

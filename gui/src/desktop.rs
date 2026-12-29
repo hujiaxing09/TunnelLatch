@@ -1,8 +1,9 @@
+use crate::control::Tone;
 use anyhow::{Result, ensure};
 use eframe::egui::{self, IconData, ViewportCommand};
 use std::{path::Path, sync::mpsc::Sender};
 use tray_icon::{
-    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
 use windows::{
@@ -128,6 +129,63 @@ pub fn logo() -> IconData {
         .expect("embedded application icon")
 }
 
+/// The logo in the color of a status. Problems also replace the keyhole with
+/// an exclamation mark, because red and green alone can look the same.
+pub fn status_logo(tone: Tone) -> IconData {
+    let mut logo = logo();
+    let (top, bottom, mark) = match tone {
+        Tone::Idle => return logo,
+        Tone::Ok => ([24., 196., 132.], [3., 112., 82.], false),
+        Tone::Warn => ([246., 164., 42.], [190., 92., 6.], true),
+        Tone::Alert => ([255., 72., 92.], [176., 12., 44.], true),
+    };
+    let width = logo.width as usize;
+    for (i, pixel) in logo.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % width) as f32, (i / width) as f32);
+        // The arch is white, the keyhole is mint and the background is blue.
+        let arch = ((f32::from(pixel[0]) - 100.) / 155.).clamp(0., 1.);
+        let both = ((f32::from(pixel[1]) - 110.) / 145.).clamp(0., 1.);
+        let sign = if mark {
+            let bar = (x - 31.5).hypot(y - y.clamp(30., 42.));
+            let dot = (x - 31.5).hypot(y - 53.5);
+            (5.5 - bar).max(5.5 - dot).clamp(0., 1.)
+        } else {
+            (both - arch).max(0.)
+        };
+        let light = (arch + sign).min(1.);
+        let shade = (x + y) / (2. * width as f32);
+        for (k, value) in pixel[..3].iter_mut().enumerate() {
+            let back = top[k] + (bottom[k] - top[k]) * shade;
+            *value = (back + (255. - back) * light) as u8;
+        }
+    }
+    logo
+}
+
+pub fn status_icon(tone: Tone) -> Result<Icon> {
+    let logo = status_logo(tone);
+    Ok(Icon::from_rgba(logo.rgba, logo.width, logo.height)?)
+}
+
+#[test]
+fn every_status_has_its_own_tray_icon() {
+    let icons = Tone::ALL.map(|tone| {
+        assert!(status_icon(tone).is_ok());
+        status_logo(tone).rgba
+    });
+    for (i, icon) in icons.iter().enumerate() {
+        assert!(icons[..i].iter().all(|other| other != icon));
+        // The outline must not change, or the tray icon would appear to jump.
+        let alpha = |rgba: &[u8]| rgba.iter().skip(3).step_by(4).copied().collect::<Vec<_>>();
+        assert_eq!(alpha(icon), alpha(&icons[0]));
+    }
+    let edge = |tone: Tone| <[u8; 3]>::try_from(&icons[tone as usize][4 * 325..][..3]).unwrap();
+    let [r, g, b] = edge(Tone::Alert);
+    assert!(r > 180 && g < 90 && b < 110);
+    let [r, g, b] = edge(Tone::Ok);
+    assert!(g > 150 && r < 90 && b < g);
+}
+
 pub enum TrayAction {
     Show,
     Quit,
@@ -137,14 +195,9 @@ pub fn tray(ctx: &egui::Context, tx: Sender<TrayAction>) -> Result<TrayIcon> {
     let open = MenuItem::new("显示主窗口", true, None);
     let quit = MenuItem::new("退出界面（保留保护）", true, None);
     menu.append_items(&[&open, &quit])?;
-    let logo = logo();
     let tray = TrayIconBuilder::new()
         .with_guid(GUID_TRAY)
-        .with_icon(tray_icon::Icon::from_rgba(
-            logo.rgba,
-            logo.width,
-            logo.height,
-        )?)
+        .with_icon(status_icon(Tone::Idle)?)
         .with_tooltip("TunnelLatch")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)

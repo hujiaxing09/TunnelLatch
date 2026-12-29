@@ -107,37 +107,43 @@ pub(super) fn tile(icons: &mut app_icon::Icons, p: &Painter, pos: Pos2, path: &s
 impl Panel {
     pub fn draw(&mut self, ctx: &Context) {
         let c = Colors::new(self.dark);
-        if ctx.style().visuals.dark_mode != self.dark {
-            ctx.set_visuals(if self.dark {
-                Visuals::dark()
-            } else {
-                Visuals::light()
-            });
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        if ctx.theme() != theme {
+            ctx.set_theme(theme);
         }
+        let tone = self.report.tone();
+        let look = hero::Look::now(ctx, tone);
+        let alert = tone == Tone::Alert;
+        let t = self.clock(ctx, alert || self.page == Page::Home);
         let compact = ctx.content_rect().width() < 940.;
         SidePanel::left("navigation")
             .exact_width(if compact { 164. } else { 198. })
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 Frame::NONE
                     .fill(c.card)
                     .inner_margin(Margin::symmetric(15, 24)),
             )
             .show(ctx, |ui| {
+                let side = ui.max_rect() + Margin::symmetric(15, 24);
+                ui.painter()
+                    .vline(side.right() - 0.5, side.y_range(), (1., c.line));
                 let r = rect(ui, 38.);
                 let p = ui.painter();
                 let x = r.left_center() + vec2(5., 0.);
-                let brand = self.brand.get_or_insert_with(|| {
-                    let logo = desktop::logo();
-                    ctx.load_texture(
-                        "TunnelLatch",
-                        ColorImage::from_rgba_unmultiplied(
-                            [logo.width as usize, logo.height as usize],
-                            &logo.rgba,
-                        ),
-                        TextureOptions::LINEAR,
-                    )
-                });
+                if self.brand.as_ref().is_none_or(|(shown, _)| *shown != tone) {
+                    let logo = desktop::status_logo(tone);
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [logo.width as usize, logo.height as usize],
+                        &logo.rgba,
+                    );
+                    let texture = ctx.load_texture("TunnelLatch", image, TextureOptions::LINEAR);
+                    self.brand = Some((tone, texture));
+                }
+                let brand = &self.brand.as_ref().unwrap().1;
+                let light = look.glow.gamma_multiply(if c.dark { 0.42 } else { 0.3 });
+                hero::glow(p, x + vec2(17., 0.), 46., light);
                 p.image(
                     brand.id(),
                     center(x + vec2(17., 0.), 34., 34.),
@@ -161,11 +167,22 @@ impl Panel {
                     let selected = page == self.page;
                     let fg = if selected { c.blue } else { c.dim };
                     let p = ui.painter();
-                    if selected || res.hovered() || res.has_focus() {
-                        p.rect_filled(r, 9, if selected { c.soft } else { c.bg });
-                    }
                     if selected {
-                        p.rect_filled(center(r.left_center() + vec2(2., 0.), 3., 18.), 2, c.blue);
+                        let end = c.soft.gamma_multiply(0.25);
+                        hero::gradient(p, r, 10., (6, 1), |u, _| c.soft.lerp_to_gamma(end, u));
+                        let bar = center(r.left_center() + vec2(2., 0.), 3.5, 20.);
+                        p.add(
+                            Shadow {
+                                offset: [0, 0],
+                                blur: 12,
+                                spread: 1,
+                                color: c.blue.gamma_multiply(0.55),
+                            }
+                            .as_shape(bar, 2),
+                        );
+                        p.rect_filled(bar, 2, c.blue);
+                    } else if res.hovered() || res.has_focus() {
+                        p.rect_filled(r, 10, c.bg);
                     }
                     icon(p, r.left_center() + vec2(24., 0.), glyph, 17., fg);
                     bold(p, r.left_center() + vec2(46., 0.), label, 14., fg);
@@ -173,27 +190,25 @@ impl Panel {
                 let r = ui.max_rect();
                 let a = r.left_bottom() + vec2(10., -49.);
                 ui.painter().hline(r.x_range(), a.y - 26., (1., c.line));
-                let live = self.report.policy.is_some();
-                let color = if live { c.green } else { c.amber };
-                ui.painter().circle_filled(a + vec2(6., 0.), 4., color);
-                text(
-                    ui.painter(),
-                    a + vec2(19., 0.),
-                    if live {
-                        "标准模式"
-                    } else {
-                        "服务未连接"
-                    },
-                    13.,
-                    c.dim,
-                );
-                text(
-                    ui.painter(),
-                    a + vec2(0., 31.),
-                    concat!("v", env!("CARGO_PKG_VERSION")),
-                    12.,
-                    c.dim,
-                );
+                let color = match tone {
+                    Tone::Idle => c.dim,
+                    Tone::Ok => c.green,
+                    Tone::Warn => c.amber,
+                    Tone::Alert => c.red,
+                };
+                let p = ui.painter();
+                let dot = a + vec2(6., 0.);
+                let beat = hero::cycle(t, if alert { 1.5 } else { 3.6 });
+                p.circle_filled(dot, 4. + 7. * beat, color.gamma_multiply(0.4 * (1. - beat)));
+                p.circle_filled(dot, 4., color);
+                let area = Rect::from_min_max(a + vec2(19., -10.), pos2(r.right(), a.y + 10.));
+                line(p, area, self.report.label(), 13., color, true);
+                let mode = if self.report.policy.is_some() {
+                    concat!("标准模式  ·  v", env!("CARGO_PKG_VERSION"))
+                } else {
+                    concat!("服务未连接  ·  v", env!("CARGO_PKG_VERSION"))
+                };
+                text(p, a + vec2(0., 31.), mode, 12., c.dim);
             });
         CentralPanel::default()
             .frame(
@@ -202,6 +217,9 @@ impl Panel {
                     .inner_margin(Margin::symmetric(if compact { 22 } else { 32 }, 24)),
             )
             .show(ctx, |ui| {
+                let corner = ui.max_rect().right_top();
+                let haze = look.glow.gamma_multiply(if c.dark { 0.13 } else { 0.12 });
+                hero::glow(ui.painter(), corner, 520., haze);
                 let r = rect(ui, 38.);
                 let title = NAV.iter().find(|n| n.0 == self.page).unwrap().1;
                 bold(ui.painter(), r.left_center(), title, 25., c.fg);
@@ -247,13 +265,18 @@ impl Panel {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         match self.page {
-                            Page::Home => self.home(ui, c),
+                            Page::Home => self.home(ui, c, look, t),
                             Page::Processes => self.processes(ui, c),
                             Page::Events => self.events(ui, c),
                             Page::Settings => self.settings(ui, c),
                         }
                     });
             });
+        let alarm = ctx.animate_bool_with_time(Id::new("alarm"), alert, 0.4);
+        if alarm > 0. {
+            let pulse = 0.34 + 0.4 * hero::wave(t, 1.5);
+            hero::alarm(ctx, rgb(0xff2f4d), alarm * pulse);
+        }
         if let Some(d) = self.dialog.take() {
             self.modal(ctx, c, d);
         } else if let Some(picker) = self.picker.take() {
@@ -268,8 +291,10 @@ impl Panel {
                     .interactable(false)
                     .show(ctx, |ui| {
                         Frame::NONE
-                            .fill(rgb(0x202946))
-                            .corner_radius(10)
+                            .fill(rgb(0x1f294c))
+                            .stroke((1., rgb(0x46558f)))
+                            .corner_radius(11)
+                            .shadow(ui.visuals().popup_shadow)
                             .inner_margin(Margin::symmetric(18, 11))
                             .show(ui, |ui| ui.label(RichText::new(s).color(WHITE).size(14.)));
                     });
@@ -280,30 +305,23 @@ impl Panel {
         }
     }
 
-    fn home(&mut self, ui: &mut Ui, c: Colors) {
+    fn home(&mut self, ui: &mut Ui, c: Colors, look: hero::Look, t: f64) {
         let status = self.report.status();
         let active = status == Status::Active;
         let blocked = status == Status::Blocked;
         let live = self.report.policy.is_some() && !self.busy;
         let empty = policy::Snapshot::default();
         let s = self.report.policy.as_ref().unwrap_or(&empty);
-        let r = rect(ui, 168.);
+        let r = rect(ui, 190.);
         let p = ui.painter();
-        let pending = !s.waiting.is_empty() || !s.unconfirmed.is_empty();
-        hero(p, r, active && !pending, blocked || pending);
-        let a = r.min + vec2(26., 37.);
-        let dot = if active && !pending {
-            rgb(0x72f3cb)
-        } else if blocked || pending {
-            rgb(0xffcb7e)
-        } else {
-            rgb(0xced6ff)
-        };
-        p.circle_filled(a + vec2(6., 0.), 8., dot.gamma_multiply(0.22));
-        p.circle_filled(a + vec2(6., 0.), 4., dot);
-        bold(p, a + vec2(23., 0.), self.report.label(), 24., WHITE);
+        hero::draw(p, r, look, self.report.tone(), t);
+        let a = r.min + vec2(28., 46.);
+        let dot = a + vec2(6., 0.);
+        hero::glow(p, dot, 17., look.glow.gamma_multiply(0.8));
+        p.circle_filled(dot, 4.5, look.light);
+        bold(p, a + vec2(25., 0.), self.report.label(), 26., WHITE);
         let sub = subtitle(&self.report);
-        let info = slot(r.translate(vec2(0., -13.)), 26., 218.);
+        let info = slot(r.translate(vec2(0., -8.)), 28., 240.);
         line(p, info, &sub, 14., Color32::from_white_alpha(228), false);
         ui.interact(
             center(info.center(), info.width(), 22.),
@@ -311,7 +329,7 @@ impl Panel {
             Sense::hover(),
         )
         .on_hover_text(&sub);
-        let button_rect = center(a + vec2(63., 88.), 126., 37.);
+        let button_rect = center(a + vec2(63., 93.), 126., 38.);
         let (label, ic) = if status == Status::Offline {
             if self.report.installed {
                 ("重新连接", "\u{E72C}")
@@ -327,7 +345,9 @@ impl Panel {
         } else {
             ("开启保护", "\u{E72E}")
         };
-        if button(ui, button_rect, label, ic, Kind::Light, !self.busy).clicked() {
+        // Turning protection off must not be the most inviting action.
+        let kind = if s.enabled { Kind::Glass } else { Kind::Light };
+        if button(ui, button_rect, label, ic, kind, !self.busy).clicked() {
             if status == Status::Offline {
                 if self.report.installed {
                     self.next = Some(Action::Refresh);
@@ -354,7 +374,7 @@ impl Panel {
         if (blocked || active && !s.unconfirmed.is_empty())
             && button(
                 ui,
-                center(a + vec2(192., 88.), 106., 37.),
+                center(a + vec2(192., 93.), 106., 38.),
                 "查看原因",
                 "",
                 Kind::Light,
@@ -401,9 +421,27 @@ impl Panel {
             p.rect_filled(center(pos, 39., 39.), 11, c.soft);
             icon(p, pos, glyph, 19., c.blue);
             text(p, pos + vec2(34., -13.), title, 12., c.dim);
+            // The state of the chosen adapter itself, enabled or not.
+            let ready = selected.is_some_and(|a| a.ipv4);
+            let state = i == 0 && s.interface.is_some();
+            if state {
+                let (label, color) = match selected {
+                    _ if ready => ("已就绪", c.green),
+                    Some(_) => ("未就绪", c.red),
+                    None => ("已断开", c.red),
+                };
+                if !ready {
+                    p.rect_stroke(card, 13, (1.5, c.red), StrokeKind::Inside);
+                }
+                chip(p, card.right_center() - vec2(42., 0.), label, color);
+            }
             line(
                 p,
-                slot(card.translate(vec2(0., 11.)), 71., 42.),
+                slot(
+                    card.translate(vec2(0., 11.)),
+                    71.,
+                    if state { 120. } else { 42. },
+                ),
                 desc,
                 15.,
                 c.fg,
@@ -564,6 +602,14 @@ impl Panel {
                 Running::Count(n) => (format!("{n} 个进程"), c.green),
                 Running::No => ("未运行".into(), c.dim),
             };
+            // The edge follows the network state, not whether it is running.
+            let state = match status {
+                Status::Blocked => c.red,
+                Status::Active if waiting || unconfirmed => c.amber,
+                Status::Active => c.green,
+                _ => c.line,
+            };
+            edge(ui.painter(), r, state);
             p_marker(ui.painter(), right - vec2(302., 0.), label, color);
             if running == Running::Unknown {
                 ui.interact(
@@ -909,14 +955,17 @@ impl Panel {
                             .is_some_and(|p| p.to_lowercase() == proc.path.to_lowercase())
                     })
                 }) {
-                    ("已阻断", c.amber)
+                    ("已阻断", c.red)
                 } else {
                     match self.report.status() {
                         Status::Active => ("已授权", c.green),
-                        Status::Blocked => ("已阻断", c.amber),
+                        Status::Blocked => ("已阻断", c.red),
                         _ => ("未保护", c.dim),
                     }
                 };
+                if main {
+                    edge(p, r, color);
+                }
                 p_marker(
                     p,
                     end - vec2(175. + extra, if bulk { 11. } else { 0. }),
@@ -952,14 +1001,7 @@ impl Panel {
                         .on_hover_text(format!("仅结束 PID {}", proc.pid))
                         .clicked()
                     {
-                        self.dialog = Some(Dialog::Confirm(
-                            format!("结束 {}？", name(&proc.path)),
-                            format!(
-                                "将强制结束 PID {}，未保存的数据可能丢失。其他实例和保护规则会保留。\n\n{}",
-                                proc.pid, proc.path
-                            ),
-                            Action::End(proc.clone()),
-                        ));
+                        self.dialog = Some(Dialog::End(proc.clone()));
                     }
                 } else if button(ui, b, "加入保护", "", Kind::Soft, !self.busy)
                     .on_hover_text("加入主程序组，对此 EXE 路径的所有实例生效")
@@ -1031,6 +1073,12 @@ impl Panel {
         for (i, title, desc, on) in [
             (0, "深色模式", "切换界面配色", Some(self.dark)),
             (
+                3,
+                "动态效果",
+                "窗口在前台时播放状态动画。远程桌面卡顿时可关闭",
+                Some(self.motion),
+            ),
+            (
                 1,
                 "关闭窗口时收起到托盘",
                 "最小化保留在任务栏。单击托盘图标恢复，右键可退出界面",
@@ -1057,19 +1105,21 @@ impl Panel {
             );
             let toggle = r.right_center() - vec2(47., 0.);
             if let Some(enabled) = on {
-                p.rect_filled(
-                    center(toggle, 45., 25.),
-                    13,
-                    if enabled { c.primary } else { c.dim },
-                );
-                p.circle_filled(
-                    toggle + vec2(if enabled { 10. } else { -10. }, 0.),
-                    9.,
-                    WHITE,
-                );
+                let k = ui.ctx().animate_bool(Id::new(("toggle", i)), enabled);
+                let off = c.dim.gamma_multiply(0.7);
+                hero::gradient(p, center(toggle, 45., 25.), 12.5, (4, 1), |u, _| {
+                    off.lerp_to_gamma(c.primary.lerp_to_gamma(rgb(0x8656ee), u), k)
+                });
+                p.circle_filled(toggle + vec2(20. * k - 10., 0.), 9., WHITE);
                 if hit(ui, r, true).clicked() {
                     match i {
                         0 => self.switch_theme(),
+                        3 => {
+                            self.motion = !self.motion;
+                            if let Err(e) = desktop::save("Motion", self.motion) {
+                                self.message(e.to_string(), true);
+                            }
+                        }
                         1 => {
                             self.close_to_tray = !self.close_to_tray;
                             if let Err(e) = desktop::save("CloseToTray", self.close_to_tray) {
