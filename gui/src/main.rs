@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 mod app_icon;
 mod batch;
+mod children;
 mod control;
 mod desktop;
 mod dialogs;
+mod loopback;
 mod picker;
 mod process;
 mod style;
@@ -33,6 +35,8 @@ enum Dialog {
     Adapter,
     Source(Adapter),
     Confirm(String, String, Action),
+    Children(children::Children),
+    Loopback(loopback::Edit),
     Details(String),
 }
 #[derive(Default)]
@@ -61,7 +65,7 @@ impl Panel {
         if let Some(policy) = &self.report.policy {
             paths.extend(policy.paths.iter().map(|p| p.to_lowercase()));
         }
-        for group in &self.report.groups {
+        for group in self.report.groups.iter().flatten() {
             paths.extend(group.others.iter().map(|p| p.path.to_lowercase()));
         }
         self.icons.retain(&paths);
@@ -92,7 +96,9 @@ impl Panel {
             || self.report.policy.as_ref().map(|v| &v.reason)
                 != r.policy.as_ref().map(|v| &v.reason)
             || self.report.policy.as_ref().map(|v| &v.waiting)
-                != r.policy.as_ref().map(|v| &v.waiting);
+                != r.policy.as_ref().map(|v| &v.waiting)
+            || self.report.policy.as_ref().map(|v| &v.loopback_issue)
+                != r.policy.as_ref().map(|v| &v.loopback_issue);
         if changed {
             let mut info = r.label().to_owned();
             if r.status() == Status::Blocked {
@@ -101,8 +107,17 @@ impl Panel {
             if !r.error.is_empty() {
                 info.push_str(&format!("  ·  {}", r.error));
             }
-            let warning =
-                matches!(r.status(), Status::Blocked | Status::Offline) || !r.error.is_empty();
+            let loopback = r
+                .policy
+                .as_ref()
+                .map(|s| s.loopback_issue.as_str())
+                .unwrap_or_default();
+            if !loopback.is_empty() {
+                info.push_str(&format!("  ·  本机回环保持阻断  {loopback}"));
+            }
+            let warning = matches!(r.status(), Status::Blocked | Status::Offline)
+                || !r.error.is_empty()
+                || !loopback.is_empty();
             if let Some(t) = tray {
                 let _ = t.set_tooltip(Some(format!("TunnelLatch · {}", r.label())));
                 if warning && (previous != Status::Offline || r.status() == Status::Blocked) {
@@ -146,9 +161,10 @@ impl Panel {
         }
         let processes_changed = self.report.groups != r.groups
             || self.report.policy.as_ref().map(|p| &p.paths) != r.policy.as_ref().map(|p| &p.paths);
-        if processes_changed {
+        // Keep expanded rows across a failed read.
+        if processes_changed && let Some(groups) = &r.groups {
             self.expanded
-                .retain(|key| r.groups.iter().any(|g| g.root == *key));
+                .retain(|key| groups.iter().any(|g| g.root == *key));
         }
         // Saved groups can outlive every running instance. Keep their UI
         // state separate and collapse a group when new children are added.

@@ -358,7 +358,7 @@ mod tests {
                 .spawn()?;
             let check = (|| -> Result<()> {
                 let snapshot = config.snapshot(false, "");
-                let rows = list(&snapshot.paths)?;
+                let rows = list(&snapshot.paths)?.rows;
                 let child_proc = rows
                     .iter()
                     .find(|p| p.pid == child.id() && p.path == path)
@@ -366,7 +366,7 @@ mod tests {
                 assert!(!child_proc.protected);
                 let updated = config.edit(&format!("add-children {parent}|{path}"))?;
                 let state = updated.snapshot(false, "");
-                let groups = monitor(list(&state.paths)?, state.families.as_ref().unwrap());
+                let groups = monitor(list(&state.paths)?.rows, state.families.as_ref().unwrap());
                 ensure!(
                     groups.len() == 1
                         && groups[0]
@@ -393,7 +393,7 @@ mod tests {
             .args(["--ignored", "--exact", "process::tests::sleeper"])
             .spawn()?;
         let result = (|| {
-            let rows = list(std::slice::from_ref(&path))?;
+            let rows = list(std::slice::from_ref(&path))?.rows;
             let proc = rows.iter().find(|p| p.pid == child.id()).unwrap();
             assert!(
                 running_with_windows(&HashSet::from([child.id()]))?
@@ -414,6 +414,7 @@ mod tests {
             assert!(child.try_wait()?.is_none());
             assert!(
                 !list(&[format!(r"C:\wrong\{}", name(&path))])?
+                    .rows
                     .iter()
                     .any(|p| p.pid == child.id())
             );
@@ -452,6 +453,7 @@ mod tests {
         for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if let Some(probe) = list(&[target.to_owned()])?
+                .rows
                 .into_iter()
                 .find(|p| p.protected)
             {

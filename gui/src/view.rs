@@ -1,5 +1,5 @@
 use super::*;
-use crate::{process::name, style::*};
+use crate::{control::Running, process::name, style::*};
 use std::net::Ipv4Addr;
 
 const NAV: [(Page, &str, &str); 4] = [
@@ -8,6 +8,35 @@ const NAV: [(Page, &str, &str); 4] = [
     (Page::Events, "事件日志", "\u{E81C}"),
     (Page::Settings, "偏好设置", "\u{E713}"),
 ];
+
+/// Empty for the strict default. A wider mode is always visible in the list.
+fn loopback_note(s: &policy::Snapshot, path: &str) -> String {
+    s.loopback_of(path)
+        .filter(|mode| !mode.is_strict())
+        .map(|mode| format!("本机回环 {}", loopback::describe(mode)))
+        .unwrap_or_default()
+}
+
+fn loopback_button(ui: &mut Ui, r: Rect, s: &policy::Snapshot, path: &str, on: bool) -> Response {
+    let note = loopback_note(s, path);
+    let state = if note.is_empty() {
+        "本机回环 严格。点击修改".into()
+    } else if !s.enabled {
+        format!("{note}\n保护开启后生效")
+    } else if !s.loopback_issue.is_empty() {
+        format!("{note}\n未生效，保持阻断  {}", s.loopback_issue)
+    } else if s.waiting_for(path) || !s.loopback_granted {
+        format!("{note}\n尚未生效，保持阻断")
+    } else {
+        format!("{note}\n已授权，与所选网卡是否在线无关")
+    };
+    let kind = if note.is_empty() {
+        Kind::Ghost
+    } else {
+        Kind::Soft
+    };
+    button(ui, r, "", "\u{E71B}", kind, on).on_hover_text(state)
+}
 
 fn subtitle(r: &Report) -> String {
     let Some(s) = &r.policy else {
@@ -443,6 +472,7 @@ impl Panel {
             }
             return;
         }
+        let mut loopback = None;
         for path in s.roots() {
             let r = rect(ui, 75.);
             let members = s.members(path).filter(|m| !m.is_empty());
@@ -456,7 +486,7 @@ impl Panel {
                 path,
                 38.,
             );
-            let area = slot(r, 70., if members.is_some() { 396. } else { 284. });
+            let area = slot(r, 70., if members.is_some() { 432. } else { 320. });
             line(
                 p,
                 area.translate(vec2(0., -11.)),
@@ -465,13 +495,21 @@ impl Panel {
                 c.fg,
                 true,
             );
-            line(p, area.translate(vec2(0., 12.)), path, 12.5, c.dim, false);
-            let group = self
-                .report
-                .groups
-                .iter()
-                .find(|g| g.root == path.to_lowercase());
-            let count = group.map_or(0, |g| 1 + g.others.len() - g.unlisted());
+            let note = loopback_note(s, path);
+            let detail = if note.is_empty() {
+                path.clone()
+            } else {
+                format!("{note}  ·  {path}")
+            };
+            line(
+                p,
+                area.translate(vec2(0., 12.)),
+                &detail,
+                12.5,
+                if note.is_empty() { c.dim } else { c.amber },
+                false,
+            );
+            let running = self.report.running(path);
             let waiting = s.group_waiting(path);
             let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
             if hit(ui, area, true).on_hover_text(hint).clicked() {
@@ -481,7 +519,7 @@ impl Panel {
                 let open = self.expanded_families.contains(path);
                 if button(
                     ui,
-                    center(right - vec2(337., 0.), 100., 30.),
+                    center(right - vec2(373., 0.), 100., 30.),
                     &format!("子程序 {}", children.len()),
                     if open { "\u{E70D}" } else { "\u{E76C}" },
                     Kind::Soft,
@@ -501,28 +539,28 @@ impl Panel {
                     }
                 }
             }
-            let color = if waiting {
-                c.amber
-            } else if count > 0 {
-                c.green
-            } else {
-                c.dim
+            let (label, color) = match running {
+                _ if waiting => ("待退出".into(), c.amber),
+                Running::Unknown => ("状态未知".into(), c.amber),
+                Running::Count(n) => (format!("{n} 个进程"), c.green),
+                Running::No => ("未运行".into(), c.dim),
             };
-            p_marker(
-                ui.painter(),
-                right - vec2(266., 0.),
-                if waiting {
-                    "待退出".into()
-                } else if count > 0 {
-                    format!("{count} 个进程")
+            p_marker(ui.painter(), right - vec2(302., 0.), label, color);
+            if running == Running::Unknown {
+                ui.interact(
+                    center(right - vec2(264., 0.), 84., 28.),
+                    ui.id().with(("unknown", path)),
+                    Sense::hover(),
+                )
+                .on_hover_text(if self.report.error.is_empty() {
+                    "存在无法读取的同名进程，不能确认是否正在运行"
                 } else {
-                    "未运行".into()
-                },
-                color,
-            );
+                    &self.report.error
+                });
+            }
             if button(
                 ui,
-                center(right - vec2(171., 0.), 30., 32.),
+                center(right - vec2(207., 0.), 30., 32.),
                 "",
                 "\u{E9D9}",
                 Kind::Ghost,
@@ -532,6 +570,11 @@ impl Panel {
             .clicked()
             {
                 self.page = Page::Processes;
+            }
+            if loopback_button(ui, center(right - vec2(171., 0.), 30., 32.), s, path, live)
+                .clicked()
+            {
+                loopback = Some(path.clone());
             }
             if button(
                 ui,
@@ -595,7 +638,7 @@ impl Panel {
                 let left = row.left_center();
                 p.rect_filled(slot(row, 30., 0.), 10, c.card);
                 tile(&mut self.icons, p, left + vec2(58., 0.), child, 28.);
-                let area = slot(row, 84., 86.);
+                let area = slot(row, 84., 122.);
                 line(
                     p,
                     area.translate(vec2(0., -10.)),
@@ -612,9 +655,33 @@ impl Panel {
                     c.fg,
                     true,
                 );
-                line(p, area.translate(vec2(0., 10.)), child, 12., c.dim, false);
+                let note = loopback_note(s, child);
+                let detail = if note.is_empty() {
+                    child.clone()
+                } else {
+                    format!("{note}  ·  {child}")
+                };
+                line(
+                    p,
+                    area.translate(vec2(0., 10.)),
+                    &detail,
+                    12.,
+                    if note.is_empty() { c.dim } else { c.amber },
+                    false,
+                );
                 ui.interact(area, ui.id().with(child), Sense::hover())
                     .on_hover_text(child);
+                if loopback_button(
+                    ui,
+                    center(row.right_center() - vec2(97., 0.), 30., 30.),
+                    s,
+                    child,
+                    live,
+                )
+                .clicked()
+                {
+                    loopback = Some(child.clone());
+                }
                 if button(
                     ui,
                     center(row.right_center() - vec2(42., 0.), 68., 30.),
@@ -636,6 +703,9 @@ impl Panel {
                 }
             }
         }
+        if let Some(path) = loopback {
+            self.edit_loopback(&path);
+        }
     }
 
     fn pick(&mut self) {
@@ -652,15 +722,29 @@ impl Panel {
             "范围外的 EXE 即使所选网卡在线也可能直连。加入后请重启相关应用和子程序，无需重复加入。"
         };
         line(ui.painter(), r, msg, 14., c.dim, false);
-        if self.report.groups.is_empty() {
+        let known = self.report.groups.is_some();
+        let groups = self.report.groups.as_deref().unwrap_or_default();
+        if !self.report.unreadable.is_empty() {
+            let r = rect(ui, 24.);
+            let msg = format!(
+                "以下程序有实例无法读取，运行状态未知  {}",
+                self.report.unreadable.join("  ")
+            );
+            line(ui.painter(), r, &msg, 13., c.amber, false);
+        }
+        if groups.is_empty() {
             let r = rect(ui, 182.);
             panel(ui.painter(), r, c);
             ui.painter().text(
                 r.center() - vec2(0., 22.),
                 Align2::CENTER_CENTER,
-                "暂未发现匹配的进程",
+                if known {
+                    "暂未发现匹配的进程"
+                } else {
+                    "运行状态未知，未能读取进程列表"
+                },
                 FontId::proportional(16.),
-                c.dim,
+                if known { c.dim } else { c.amber },
             );
             if button(
                 ui,
@@ -675,7 +759,7 @@ impl Panel {
                 self.page = Page::Home;
             }
         }
-        for group in &self.report.groups {
+        for group in groups {
             let key = group.root.clone();
             let mut open = self.expanded.contains(&key);
             let paths = group.unlisted_paths();
@@ -816,16 +900,18 @@ impl Panel {
                         12.,
                         c.amber,
                     );
-                    if button(ui, center(end - vec2(161., 0.), 102., 33.),
-                        "一键加入保护", "", Kind::Soft, !self.busy)
-                        .on_hover_text(format!(
-                            "加入以下子程序的所有实例，包括其他应用调用的实例。请勿加入系统服务或隧道客户端。\n\n{}",
-                            paths.join("\n")
-                        ))
-                        .clicked()
+                    if button(
+                        ui,
+                        center(end - vec2(161., 0.), 102., 33.),
+                        "一键加入保护",
+                        "",
+                        Kind::Soft,
+                        !self.busy,
+                    )
+                    .on_hover_text(format!("查看并选择要加入的子程序\n\n{}", paths.join("\n")))
+                    .clicked()
                     {
-                        let selected = paths.join("|");
-                        self.add_children(&key, &selected);
+                        self.dialog = Some(Dialog::Children(children::Children::new(&key, &paths)));
                         return;
                     }
                 }

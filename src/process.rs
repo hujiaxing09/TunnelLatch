@@ -173,11 +173,20 @@ pub fn system_app(path: &str, windows: &str) -> bool {
     })
 }
 
-pub fn list(paths: &[String]) -> Result<Vec<Process>> {
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub rows: Vec<Process>,
+    /// Lowercase EXE names that match a listed path but could not be opened.
+    /// Such an application must not be reported as stopped.
+    pub unreadable: Vec<String>,
+}
+
+pub fn list(paths: &[String]) -> Result<Listing> {
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Listing::default());
     }
     let entries = snapshot()?;
+    let mut unreadable = std::collections::BTreeSet::new();
     // Match full paths first. Follow only children whose parent predates them.
     let mut found = HashMap::<u32, Process>::new();
     let targets: Vec<_> = paths.iter().map(|s| s.to_lowercase()).collect();
@@ -191,12 +200,17 @@ pub fn list(paths: &[String]) -> Result<Vec<Process>> {
             if !candidate && !found.contains_key(parent) {
                 continue;
             }
-            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) })
-            else {
-                continue;
-            };
-            let Ok((path, created)) = identity(Handle(h).0) else {
-                continue;
+            let image = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) }
+                .map_err(anyhow::Error::from)
+                .and_then(|h| identity(Handle(h).0));
+            let (path, created) = match image {
+                Ok(image) => image,
+                Err(e) => {
+                    if candidate && !exited(&e) {
+                        unreadable.insert(exe.clone());
+                    }
+                    continue;
+                }
             };
             let protected = targets.contains(&path.to_lowercase());
             if protected || found.get(parent).is_some_and(|p| p.created <= created) {
@@ -216,7 +230,25 @@ pub fn list(paths: &[String]) -> Result<Vec<Process>> {
             break;
         }
     }
-    Ok(found.into_values().collect())
+    Ok(Listing {
+        rows: found.into_values().collect(),
+        unreadable: unreadable.into_iter().collect(),
+    })
+}
+
+// A PID that vanished after the snapshot is no longer running. Any other
+// failure leaves the state unknown.
+fn exited(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code() == ERROR_INVALID_PARAMETER.to_hresult())
+}
+
+#[test]
+fn only_a_vanished_pid_counts_as_exited() {
+    let error = |code: WIN32_ERROR| windows::core::Error::from(code).into();
+    assert!(exited(&error(ERROR_INVALID_PARAMETER)));
+    assert!(!exited(&error(ERROR_ACCESS_DENIED)));
+    assert!(!exited(&anyhow::anyhow!("invalid name")));
 }
 
 #[derive(Debug, Clone, PartialEq)]

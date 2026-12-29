@@ -33,7 +33,7 @@ fn fixture() -> Panel {
             reply: None,
             report: Report {
                 installed: true,
-                groups: process::monitor(
+                groups: Some(process::monitor(
                     [
                         (3024, paths[0].clone(), true),
                         (6088, paths[0].clone(), true),
@@ -57,7 +57,8 @@ fn fixture() -> Panel {
                     })
                     .collect(),
                     &process::Families::new(),
-                ),
+                )),
+                unreadable: Vec::new(),
                 policy: Some(Snapshot {
                     families: Some(Default::default()),
                     batch_add: true,
@@ -201,10 +202,24 @@ fn short_dialog_can_grow_and_fit_after_resize() {
     assert!(tall > short + 100., "{short} -> {tall}");
     assert!(measure(Dialog::Source(a), id, vec2(1080., 720.)) > tall);
     measure(Dialog::Adapter, Id::new("adapters"), size);
+    let paths: Vec<_> = (0..40)
+        .map(|n| format!(r"C:\Apps\Browser\tool{n}.exe"))
+        .collect();
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let list = children::Children::new(r"c:\apps\browser\browser.exe", &paths);
+    let id = Id::new(("children", &list.root));
+    measure(Dialog::Children(list), id, size);
+    let edit = loopback::Edit::new(
+        r"C:\App\main.exe",
+        vec!["child.exe".into()],
+        &"8080".parse().unwrap(),
+    );
+    let id = Id::new(("loopback", &edit.path));
+    measure(Dialog::Loopback(edit), id, size);
 }
 
 #[test]
-fn one_click_adds_only_distinct_unlisted_images_in_this_group() {
+fn bulk_add_lists_every_image_and_submits_only_the_checked_ones() {
     let mut panel = fixture();
     let policy = panel.report.policy.as_mut().unwrap();
     policy.enabled = false;
@@ -215,7 +230,7 @@ fn one_click_adds_only_distinct_unlisted_images_in_this_group() {
     style::fonts(&ctx).unwrap();
     panel.page = Page::Processes;
     frame(&ctx, &mut panel, vec![]);
-    let group = &mut panel.report.groups[0];
+    let group = &mut panel.report.groups.as_mut().unwrap()[0];
     let mut helper = group.others[0].clone();
     helper.pid += 1;
     helper.path = helper.path.to_lowercase();
@@ -224,14 +239,83 @@ fn one_click_adds_only_distinct_unlisted_images_in_this_group() {
     helper.path = r"C:\Other\Renderer.exe".into();
     group.others.push(helper);
     click(&ctx, &mut panel, pos2(879., 170.));
+    // The first click only opens the list. Foreign folders start unchecked.
+    assert!(panel.next.is_none());
+    let Some(Dialog::Children(list)) = &mut panel.dialog else {
+        panic!("no confirmation list");
+    };
+    assert_eq!(list.root, r"c:\apps\browser\browser.exe");
+    assert_eq!(
+        list.items
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect::<Vec<_>>(),
+        [r"D:\Shared Tools\Renderer.exe", r"C:\Other\Renderer.exe"]
+    );
+    assert!(list.selected().is_empty());
+    let id = Id::new(("children", &list.root));
+    for _ in 0..3 {
+        frame(&ctx, &mut panel, vec![]);
+    }
+    let area = ctx.memory(|m| m.area_rect(id).unwrap());
+    let submit = area.right_bottom() - vec2(24. + 55., 24. + 18.);
+    click(&ctx, &mut panel, submit);
+    assert!(panel.next.is_none() && panel.dialog.is_some());
+    // Tick the second row, which sits directly above the footer.
+    click(&ctx, &mut panel, area.center_bottom() - vec2(0., 24. + 80.));
+    click(&ctx, &mut panel, submit);
     assert!(panel.dialog.is_none());
     assert!(matches!(panel.next.take(), Some(Action::Batch(cmd))
-        if cmd == r"add-children C:\Apps\Browser\Browser.exe|D:\Shared Tools\Renderer.exe|C:\Other\Renderer.exe"));
+        if cmd == r"add-children C:\Apps\Browser\Browser.exe|C:\Other\Renderer.exe"));
+}
+
+#[test]
+fn loopback_dialog_saves_the_chosen_mode_for_one_image() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = grouped_fixture();
+    // A 0.2.1 service reports no modes. Do not offer an edit it would reject.
+    frame(&ctx, &mut panel, vec![]);
+    let button = pos2(1048. - 171., 453.);
+    click(&ctx, &mut panel, button);
+    assert!(matches!(&panel.dialog, Some(Dialog::Details(s)) if s.contains("更新")));
+    panel.dialog = None;
+    let policy = panel.report.policy.as_mut().unwrap();
+    let root = policy.paths[0].clone();
+    policy.loopback = Some(vec![Default::default(); policy.paths.len()]);
+    for _ in 0..3 {
+        frame(&ctx, &mut panel, vec![]);
+    }
+    click(&ctx, &mut panel, button);
+    let Some(Dialog::Loopback(edit)) = &mut panel.dialog else {
+        panic!("no loopback dialog");
+    };
+    assert_eq!((edit.mode, edit.children.len()), (0, 1));
+    edit.mode = 2;
+    let id = Id::new(("loopback", &root));
+    for ports in ["", "8080"] {
+        let Some(Dialog::Loopback(edit)) = &mut panel.dialog else {
+            panic!("dialog closed without a valid port");
+        };
+        edit.ports = ports.into();
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, vec![]);
+        }
+        let area = ctx.memory(|m| m.area_rect(id).unwrap());
+        click(
+            &ctx,
+            &mut panel,
+            area.right_bottom() - vec2(24. + 55., 24. + 18.),
+        );
+        assert_eq!(panel.next.is_some(), !ports.is_empty());
+    }
+    assert!(matches!(panel.next.take(), Some(Action::Edit(cmd))
+        if cmd == format!("loopback 8080 {root}")));
 }
 
 fn grouped_fixture() -> Panel {
     let mut panel = fixture();
-    let group = &mut panel.report.groups[0];
+    let group = &mut panel.report.groups.as_mut().unwrap()[0];
     group.others[0].protected = true;
     let child = group.others[0].path.clone();
     let policy = panel.report.policy.as_mut().unwrap();
@@ -272,8 +356,8 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     let paths = panel.report.policy.as_ref().unwrap().paths.clone();
     panel.expanded.insert(paths[0].to_lowercase());
     frame(&ctx, &mut panel, vec![]);
-    let first = pos2(710., 453.);
-    let second = pos2(710., 536.);
+    let first = pos2(674., 453.);
+    let second = pos2(674., 536.);
     // The second row is another application, even with six saved children above it.
     click(&ctx, &mut panel, second);
     assert!(panel.expanded_families.contains(&paths[1]));
@@ -285,7 +369,7 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     assert!(panel.page == Page::Home && panel.next.is_none());
 
     let mut report = panel.report.clone();
-    report.groups.clear();
+    report.groups = Some(Vec::new());
     panel.receive(
         Update {
             report: report.clone(),
@@ -326,7 +410,7 @@ fn protection_center_confirms_one_child_or_the_exact_group() {
         let mut panel = grouped_fixture();
         frame(&ctx, &mut panel, vec![]);
         if command.starts_with("remove-path ") {
-            click(&ctx, &mut panel, pos2(710., 453.));
+            click(&ctx, &mut panel, pos2(674., 453.));
         }
         click(&ctx, &mut panel, pos);
         assert!(
@@ -412,6 +496,9 @@ impl eframe::App for Gallery {
             "children",
             "adapter-many",
             "source-many",
+            "children-select",
+            "loopback",
+            "unknown",
         ];
         if self.1 >= names.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -424,7 +511,7 @@ impl eframe::App for Gallery {
                     self.0 = grouped_fixture();
                     self.0
                         .expanded_families
-                        .insert(self.0.report.groups[0].main.path.clone());
+                        .insert(self.0.report.groups.as_ref().unwrap()[0].main.path.clone());
                 }
                 1 => {
                     self.0 = multiple_families();
@@ -476,7 +563,9 @@ impl eframe::App for Gallery {
                 9 => {
                     self.0 = grouped_fixture();
                     self.0.page = Page::Processes;
-                    self.0.expanded.insert(self.0.report.groups[0].root.clone());
+                    self.0
+                        .expanded
+                        .insert(self.0.report.groups.as_ref().unwrap()[0].root.clone());
                 }
                 10 | 11 => {
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(830., 540.)));
@@ -499,6 +588,33 @@ impl eframe::App for Gallery {
                     } else {
                         Dialog::Source(a)
                     });
+                }
+                12 => {
+                    self.0.page = Page::Processes;
+                    self.0.dialog = Some(Dialog::Children(children::Children::new(
+                        r"c:\apps\browser\browser.exe",
+                        &[
+                            r"C:\Apps\Browser\crashpad.exe",
+                            r"C:\Program Files\nodejs\node.exe",
+                            r"D:\Shared Tools\Renderer.exe",
+                            r"C:\Windows\System32\cmd.exe",
+                        ],
+                    )));
+                }
+                13 | 14 => {
+                    self.0 = grouped_fixture();
+                    let s = self.0.report.policy.as_mut().unwrap();
+                    let mut modes = vec![Default::default(); s.paths.len()];
+                    modes[0] = "8080,9000".parse().unwrap();
+                    modes[1] = "compatible".parse().unwrap();
+                    s.loopback = Some(modes);
+                    s.loopback_granted = true;
+                    if self.1 == 13 {
+                        let path = s.paths[0].clone();
+                        self.0.edit_loopback(&path);
+                    } else {
+                        self.0.report.groups = None;
+                    }
                 }
                 _ => {}
             }

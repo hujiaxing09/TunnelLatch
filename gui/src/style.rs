@@ -230,7 +230,7 @@ pub fn hero(p: &Painter, r: Rect, active: bool, blocked: bool) {
             .collect();
         p.add(Shape::line(
             points,
-            Stroke::new(0.9, Color32::from_white_alpha((6. + t * 1.6) as u8)),
+            Stroke::new(0.9_f32, Color32::from_white_alpha((6. + t * 1.6) as u8)),
         ));
     }
     for (x, y) in [

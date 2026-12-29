@@ -149,19 +149,36 @@ impl Panel {
         }
     }
 
+    pub(super) fn children_job(&self, root: &str, paths: &str) -> Result<Action, &'static str> {
+        let Some(policy) = self.report.policy.as_ref() else {
+            return Err("服务未连接，请刷新后重试");
+        };
+        let Some(parent) = policy.roots().find(|p| p.to_lowercase() == root) else {
+            return Err("主程序已移除，请刷新后重试");
+        };
+        if policy.families.is_none() {
+            return Err("当前服务不支持子程序分组，请更新标准版服务");
+        }
+        Ok(Action::Batch(format!("add-children {parent}|{paths}")))
+    }
+
     pub(super) fn add_children(&mut self, root: &str, paths: &str) {
+        match self.children_job(root, paths) {
+            Ok(job) => self.next = Some(job),
+            Err(e) => self.message(e.into(), true),
+        }
+    }
+
+    pub(super) fn edit_loopback(&mut self, path: &str) {
         let Some(policy) = self.report.policy.as_ref() else {
             return;
         };
-        let Some(parent) = policy.roots().find(|p| p.to_lowercase() == root) else {
-            self.message("主程序已移除，请刷新后重试".into(), true);
+        let Some(mode) = policy.loopback_of(path) else {
+            self.message("当前服务不支持本机回环设置，请更新标准版服务".into(), true);
             return;
         };
-        if policy.families.is_none() {
-            self.message("当前服务不支持子程序分组，请更新标准版服务".into(), true);
-            return;
-        }
-        self.next = Some(Action::Batch(format!("add-children {parent}|{paths}")));
+        let children = policy.members(path).cloned().unwrap_or_default();
+        self.dialog = Some(Dialog::Loopback(loopback::Edit::new(path, children, mode)));
     }
 
     pub fn show_picker(&mut self, ctx: &Context, c: Colors, mut picker: Picker) {

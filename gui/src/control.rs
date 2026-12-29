@@ -23,7 +23,16 @@ pub struct Report {
     pub policy: Option<Snapshot>,
     pub error: String,
     pub adapters: Vec<Adapter>,
-    pub groups: Vec<process::ProcessGroup>,
+    /// None means the process list could not be read, not that it is empty.
+    pub groups: Option<Vec<process::ProcessGroup>>,
+    pub unreadable: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Running {
+    Unknown,
+    No,
+    Count(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -55,6 +64,40 @@ impl Report {
         }
     }
 
+    /// Protected instances of a main program and its saved children.
+    pub fn running(&self, root: &str) -> Running {
+        let Some(groups) = &self.groups else {
+            return Running::Unknown;
+        };
+        let key = root.to_lowercase();
+        let count = groups
+            .iter()
+            .find(|g| g.root == key)
+            .map_or(0, |g| 1 + g.others.len() - g.unlisted());
+        if count > 0 {
+            return Running::Count(count);
+        }
+        let children = self.policy.as_ref().and_then(|s| s.members(root));
+        let unknown = std::iter::once(&key)
+            .chain(children.into_iter().flatten())
+            .any(|path| {
+                self.unreadable
+                    .contains(&process::name(path).to_lowercase())
+            });
+        if unknown {
+            Running::Unknown
+        } else {
+            Running::No
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        if !self.error.is_empty() {
+            self.error.push('\n');
+        }
+        self.error.push_str(&error);
+    }
+
     fn read(cached: Option<&Self>) -> Self {
         let mut report = Self::default();
         let result = (|| -> Result<()> {
@@ -68,6 +111,7 @@ impl Report {
             ensure!(snapshot.standard, "请安装配套的标准版后台服务");
             if let Some(old) = cached
                 && old.error.is_empty()
+                && old.groups.is_some()
                 && let Some(policy) = &old.policy
                 && policy.paths == snapshot.paths
                 && policy.enabled == snapshot.enabled
@@ -75,25 +119,24 @@ impl Report {
                 && policy.waiting == snapshot.waiting
             {
                 report.groups.clone_from(&old.groups);
+                report.unreadable.clone_from(&old.unreadable);
                 report.policy = Some(snapshot);
                 return Ok(());
             }
-            let groups = process::list(&snapshot.paths).map(|rows| {
-                process::monitor(
-                    rows,
-                    snapshot.families.as_ref().unwrap_or(&Default::default()),
-                )
-            });
+            let listing = process::list(&snapshot.paths);
+            let families = snapshot.families.clone().unwrap_or_default();
             report.policy = Some(snapshot);
-            report.groups = groups.context("进程列表读取失败")?;
+            let listing = listing.context("进程列表读取失败，运行状态未知")?;
+            report.groups = Some(process::monitor(listing.rows, &families));
+            report.unreadable = listing.unreadable;
             Ok(())
         })();
         if let Err(e) = result {
-            report.error = format!("{e:#}");
+            report.fail(format!("{e:#}"));
         }
         match network::adapters() {
             Ok(list) => report.adapters = list,
-            Err(e) => report.error = format!("网卡读取失败  {e:#}"),
+            Err(e) => report.fail(format!("网卡读取失败  {e:#}")),
         }
         report
     }
@@ -124,6 +167,7 @@ impl Action {
                         process::name(arg.split('|').next().unwrap_or_default())
                     ),
                     "select" => "已更新网卡和地址设置".into(),
+                    "loopback" => "已更新本机回环访问设置".into(),
                     "disable" => "已停用保护，程序可直接联网".into(),
                     _ => "已提交保护策略，请查看各程序的授权状态".into(),
                 })
@@ -228,6 +272,31 @@ mod tests {
         pending.store(false, Ordering::Relaxed);
         network_changed(&pending, &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::Network)));
+    }
+    #[test]
+    fn unreadable_processes_are_never_reported_as_stopped() {
+        let root = r"C:\App\Main.exe";
+        let mut r = Report {
+            policy: Some(Snapshot {
+                paths: vec![root.into(), r"D:\Helper.exe".into()],
+                families: Some([(root.into(), vec![r"D:\Helper.exe".into()])].into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(r.running(root), Running::Unknown);
+        r.groups = Some(vec![]);
+        assert_eq!(r.running(root), Running::No);
+        for exe in ["main.exe", "helper.exe"] {
+            r.unreadable = vec![exe.into()];
+            assert_eq!(r.running(root), Running::Unknown, "{exe}");
+        }
+        r.unreadable = vec!["other.exe".into()];
+        assert_eq!(r.running(root), Running::No);
+        // A second failure must not hide the first one.
+        r.fail("a".into());
+        r.fail("b".into());
+        assert_eq!(r.error, "a\nb");
     }
     #[test]
     fn only_a_confirmed_enabled_policy_can_launch() {
