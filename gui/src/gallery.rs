@@ -529,6 +529,115 @@ fn without_motion_a_status_change_is_complete_in_one_frame() {
 }
 
 #[test]
+fn an_unavailable_launch_looks_blocked_and_says_why() {
+    let launch = pos2(943., 475.);
+    let hover = |ctx: &Context, panel: &mut Panel| {
+        let mut shown = String::new();
+        let mut cursor = CursorIcon::Default;
+        for n in 0..10 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+                time: Some(n as f64),
+                events: if n < 2 {
+                    vec![Event::PointerMoved(launch)]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| panel.draw(ctx));
+            cursor = output.platform_output.cursor_icon;
+            shown.clear();
+            for shape in output.shapes {
+                if let Shape::Text(text) = shape.shape {
+                    shown.push_str(text.galley.text());
+                    shown.push('\n');
+                }
+            }
+        }
+        (cursor, shown)
+    };
+    for (enabled, granted, busy, cursor, text) in [
+        (
+            true,
+            true,
+            false,
+            CursorIcon::PointingHand,
+            "启动一个新实例",
+        ),
+        (true, false, false, CursorIcon::NotAllowed, "网卡已断开"),
+        (false, false, false, CursorIcon::NotAllowed, "请先点击上方"),
+        (true, true, true, CursorIcon::Progress, "正在处理"),
+    ] {
+        let ctx = Context::default();
+        style::fonts(&ctx).unwrap();
+        let mut panel = grouped_fixture();
+        panel.busy = busy;
+        let s = panel.report.policy.as_mut().unwrap();
+        (s.enabled, s.granted, s.reason) = (enabled, granted, "网卡已断开".into());
+        let (icon, shown) = hover(&ctx, &mut panel);
+        assert_eq!(icon, cursor);
+        assert!(shown.contains(text), "{text} not in {shown}");
+        let denied = shown.contains('\u{E733}');
+        assert_eq!(denied, cursor == CursorIcon::NotAllowed);
+        click(&ctx, &mut panel, launch);
+        assert_eq!(panel.next.is_some(), enabled && granted && !busy);
+    }
+}
+
+#[test]
+fn enter_confirms_only_harmless_dialogs_and_f5_refreshes() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    let press = |panel: &mut Panel, key| {
+        for _ in 0..3 {
+            frame(&ctx, panel, vec![]);
+        }
+        for pressed in [true, false] {
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&ctx, panel, vec![event]);
+        }
+        panel.next.take()
+    };
+    panel.plan_app(r"C:\Apps\Editor\editor.exe");
+    assert!(
+        matches!(press(&mut panel, Key::Enter), Some(Action::Edit(cmd)) if cmd.starts_with("add "))
+    );
+    assert!(panel.dialog.is_none());
+    let main = panel.report.groups.as_ref().unwrap()[0].main.clone();
+    panel.dialog = Some(Dialog::End(main));
+    assert!(press(&mut panel, Key::Enter).is_none());
+    assert!(press(&mut panel, Key::F5).is_none());
+    assert!(panel.dialog.is_some());
+    assert!(press(&mut panel, Key::Escape).is_none());
+    assert!(panel.dialog.is_none());
+    assert!(matches!(press(&mut panel, Key::F5), Some(Action::Refresh)));
+}
+
+#[test]
+fn a_click_beside_a_dialog_keeps_choices_made_in_it() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = grouped_fixture();
+    let edit = loopback::Edit::new(r"C:\a.exe", vec![], &"80".parse().unwrap());
+    for (dialog, stays) in [(Dialog::Loopback(edit), true), (Dialog::Adapter, false)] {
+        panel.dialog = Some(dialog);
+        for _ in 0..3 {
+            frame(&ctx, &mut panel, vec![]);
+        }
+        click(&ctx, &mut panel, pos2(20., 700.));
+        assert_eq!(panel.dialog.is_some(), stays);
+    }
+}
+
+#[test]
 fn adding_while_enabled_confirms_only_the_chosen_image() {
     let mut panel = fixture();
     let root = r"C:\Apps\Editor\editor.exe";

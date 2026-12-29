@@ -212,7 +212,8 @@ fn arc(p: &Painter, at: Pos2, radius: f32, start: f32, len: f32, width: f32, col
         .collect();
     // Fade towards the tail, like a radar sweep.
     ribbon(p, &points, width, |pos| {
-        let turn = ((pos - at).angle() - start).rem_euclid(TAU) / len;
+        // The start itself may land just below zero and must not wrap around.
+        let turn = (((pos - at).angle() - start + 0.5).rem_euclid(TAU) - 0.5) / len;
         color.gamma_multiply(turn.clamp(0., 1.))
     });
 }
@@ -253,7 +254,10 @@ fn lock(p: &Painter, at: Pos2, look: Look, tone: Tone, t: f64) {
         shackle.push(pos2(at.x, top) + Vec2::angled(a) * 23.);
     }
     shackle.push(pos2(right, body.top() + 3. + lift * 1.35));
-    ribbon(p, &shackle, 11., metal);
+    // Lighter than the body, so that the closed shackle stands out on red.
+    ribbon(p, &shackle, 11., |pos| {
+        metal(pos).lerp_to_gamma(look.light, 0.55)
+    });
     gradient(p, body, 15., (12, 10), |u, v| {
         metal(body.min + vec2(u, v) * body.size())
     });

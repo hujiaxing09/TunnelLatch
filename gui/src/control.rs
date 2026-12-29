@@ -210,6 +210,24 @@ pub enum Action {
 }
 
 impl Action {
+    /// Name of the button that confirms this action.
+    pub fn verb(&self) -> &'static str {
+        let command = match self {
+            Self::Edit(command) => command.split(' ').next().unwrap_or_default(),
+            Self::End(_) => "end",
+            _ => "",
+        };
+        match command {
+            "add" => "添加",
+            "remove-path" | "remove-family" => "移除",
+            "select" => "切换",
+            "loopback" => "保存",
+            "disable" => "停用保护",
+            "end" => "结束进程",
+            _ => "确认",
+        }
+    }
+
     fn apply(&self) -> Result<String> {
         match self {
             Self::Batch(command) => crate::batch::submit(command, pipe::request),

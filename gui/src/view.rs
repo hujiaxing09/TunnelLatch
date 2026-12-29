@@ -13,6 +13,8 @@ const NAV: [(Page, &str, &str); 4] = [
     (Page::Settings, "偏好设置", "\u{E713}"),
 ];
 
+pub const BUSY: &str = "正在处理上一个操作，请稍候";
+
 /// Empty for the strict default. A wider mode is always visible in the list.
 fn loopback_note(s: &policy::Snapshot, path: &str) -> String {
     s.loopback_of(path)
@@ -21,7 +23,13 @@ fn loopback_note(s: &policy::Snapshot, path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn loopback_button(ui: &mut Ui, r: Rect, s: &policy::Snapshot, path: &str, on: bool) -> Response {
+fn loopback_button(
+    ui: &mut Ui,
+    r: Rect,
+    s: &policy::Snapshot,
+    path: &str,
+    locked: Option<&str>,
+) -> Response {
     let note = loopback_note(s, path);
     let state = if note.is_empty() {
         "本机回环 严格。点击修改".into()
@@ -39,7 +47,7 @@ fn loopback_button(ui: &mut Ui, r: Rect, s: &policy::Snapshot, path: &str, on: b
     } else {
         Kind::Soft
     };
-    button(ui, r, "", "\u{E71B}", kind, on).on_hover_text(state)
+    button(ui, r, "", "\u{E71B}", kind, locked.is_none()).on_hover_text(locked.unwrap_or(&state))
 }
 
 fn subtitle(r: &Report) -> String {
@@ -120,6 +128,14 @@ impl Panel {
         let time = if self.motion { 0.1 } else { 0. };
         if ctx.style().animation_time != time {
             ctx.all_styles_mut(|s| s.animation_time = time);
+        }
+        set_busy(ctx, self.busy);
+        if !self.busy
+            && self.dialog.is_none()
+            && self.picker.is_none()
+            && ctx.input(|i| i.key_pressed(Key::F5))
+        {
+            self.next = Some(Action::Refresh);
         }
         let tone = self.report.tone();
         let look = hero::Look::now(ctx, tone);
@@ -254,7 +270,11 @@ impl Panel {
                     Kind::Ghost,
                     !self.busy,
                 )
-                .on_hover_text("刷新状态")
+                .on_hover_text(if self.busy {
+                    BUSY
+                } else {
+                    "刷新状态（F5）"
+                })
                 .clicked()
                 {
                     self.next = Some(Action::Refresh);
@@ -269,18 +289,24 @@ impl Panel {
                     );
                 }
                 ui.add_space(10.);
-                ScrollArea::vertical()
-                    .id_salt(title)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        match self.page {
-                            Page::Home => self.home(ui, c, look, t),
-                            Page::Processes => self.processes(ui, c),
-                            Page::Events => self.events(ui, c),
-                            Page::Settings => self.settings(ui, c),
-                        }
-                    });
+                // The scroll bar runs in the margin instead of over the cards.
+                let width = ui.available_width();
+                let mut area = ui.available_rect_before_wrap();
+                area.max.x += 16.;
+                ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(title)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            match self.page {
+                                Page::Home => self.home(ui, c, look, t),
+                                Page::Processes => self.processes(ui, c),
+                                Page::Events => self.events(ui, c),
+                                Page::Settings => self.settings(ui, c),
+                            }
+                        });
+                });
             });
         let alarm = hero::fade(ctx, "alarm", alert, 0.4);
         if alarm > 0. {
@@ -319,7 +345,17 @@ impl Panel {
         let status = self.report.status();
         let active = status == Status::Active;
         let blocked = status == Status::Blocked;
-        let live = self.report.policy.is_some() && !self.busy;
+        // The reason why the controls below cannot be used, if any.
+        let locked = if self.busy {
+            Some(BUSY)
+        } else if self.report.policy.is_some() {
+            None
+        } else if self.report.installed {
+            Some("服务未连接，请点击「重新连接」")
+        } else {
+            Some("请先安装后台服务")
+        };
+        let live = locked.is_none();
         let empty = policy::Snapshot::default();
         let s = self.report.policy.as_ref().unwrap_or(&empty);
         let r = rect(ui, 190.);
@@ -357,7 +393,12 @@ impl Panel {
         };
         // Turning protection off must not be the most inviting action.
         let kind = if s.enabled { Kind::Glass } else { Kind::Light };
-        if button(ui, button_rect, label, ic, kind, !self.busy).clicked() {
+        let main = button(ui, button_rect, label, ic, kind, !self.busy);
+        let clicked = main.clicked();
+        if self.busy {
+            main.on_hover_text(BUSY);
+        }
+        if clicked {
             if status == Status::Offline {
                 if self.report.installed {
                     self.next = Some(Action::Refresh);
@@ -422,7 +463,8 @@ impl Panel {
                 r.min + vec2((half + 14.) * i as f32, 0.),
                 vec2(half, r.height()),
             );
-            let response = hit(ui, card, live).on_hover_text(desc);
+            let hint = locked.unwrap_or(desc);
+            let response = hit(ui, card, live).on_hover_text(hint);
             let p = ui.painter();
             panel(p, card, c);
             if live && (response.hovered() || response.has_focus()) {
@@ -493,6 +535,7 @@ impl Panel {
             Kind::Solid,
             live,
         )
+        .on_hover_text(locked.unwrap_or("从运行中的应用或 EXE 文件添加"))
         .clicked()
         {
             self.pick();
@@ -581,6 +624,7 @@ impl Panel {
             let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
             if hit(ui, area, true).on_hover_text(hint).clicked() {
                 self.page = Page::Processes;
+                self.expanded.insert(path.to_lowercase());
             }
             if let Some(children) = members {
                 let open = self.expanded_families.contains(path);
@@ -647,9 +691,16 @@ impl Panel {
             .clicked()
             {
                 self.page = Page::Processes;
+                self.expanded.insert(path.to_lowercase());
             }
-            if loopback_button(ui, center(right - vec2(171., 0.), 30., 32.), s, path, live)
-                .clicked()
+            if loopback_button(
+                ui,
+                center(right - vec2(171., 0.), 30., 32.),
+                s,
+                path,
+                locked,
+            )
+            .clicked()
             {
                 loopback = Some(path.clone());
             }
@@ -661,14 +712,13 @@ impl Panel {
                 Kind::Soft,
                 active && live && !waiting && !unconfirmed,
             )
-            .on_hover_text(if unconfirmed {
-                &s.identity_issue
-            } else if waiting {
-                "请先退出本组的旧实例，等待授权"
-            } else if active {
-                "启动一个新实例"
-            } else {
-                "开启保护并获得联网授权后可启动"
+            .on_hover_text(match status {
+                _ if !live => locked.unwrap_or_default().to_owned(),
+                _ if unconfirmed => format!("暂不能启动\n{}", s.identity_issue),
+                _ if waiting => "暂不能启动\n请先退出本组的旧实例，等待授权".into(),
+                Status::Active => "启动一个新实例".into(),
+                Status::Blocked => format!("暂不能启动，当前仅保留阻断\n{}", s.reason),
+                _ => "暂不能启动\n保护未开启，请先点击上方的「开启保护」".into(),
             })
             .clicked()
             {
@@ -682,7 +732,7 @@ impl Panel {
                 Kind::Ghost,
                 live,
             )
-            .on_hover_text("从保护列表移除")
+            .on_hover_text(locked.unwrap_or("从保护列表移除"))
             .clicked()
             {
                 let (command, extra) = if let Some(children) = members {
@@ -757,7 +807,7 @@ impl Panel {
                     center(row.right_center() - vec2(97., 0.), 30., 30.),
                     s,
                     child,
-                    live,
+                    locked,
                 )
                 .clicked()
                 {
@@ -771,7 +821,7 @@ impl Panel {
                     Kind::Ghost,
                     live,
                 )
-                .on_hover_text("仅移除此子程序")
+                .on_hover_text(locked.unwrap_or("仅移除此子程序"))
                 .clicked()
                 {
                     self.dialog = Some(Dialog::Confirm(
@@ -1000,7 +1050,11 @@ impl Panel {
                         Kind::Soft,
                         !self.busy,
                     )
-                    .on_hover_text(format!("查看并选择要加入的子程序\n\n{}", paths.join("\n")))
+                    .on_hover_text(if self.busy {
+                        BUSY.into()
+                    } else {
+                        format!("查看并选择要加入的子程序\n\n{}", paths.join("\n"))
+                    })
                     .clicked()
                     {
                         self.dialog = Some(Dialog::Children(children::Children::new(&key, &paths)));
@@ -1010,13 +1064,21 @@ impl Panel {
                 let b = center(end - vec2(60., 0.), 84., 33.);
                 if proc.protected {
                     if button(ui, b, "结束", "", Kind::Ghost, !self.busy)
-                        .on_hover_text(format!("仅结束 PID {}", proc.pid))
+                        .on_hover_text(if self.busy {
+                            BUSY.into()
+                        } else {
+                            format!("仅结束 PID {}", proc.pid)
+                        })
                         .clicked()
                     {
                         self.dialog = Some(Dialog::End(proc.clone()));
                     }
                 } else if button(ui, b, "加入保护", "", Kind::Soft, !self.busy)
-                    .on_hover_text("加入主程序组，对此 EXE 路径的所有实例生效")
+                    .on_hover_text(if self.busy {
+                        BUSY
+                    } else {
+                        "加入主程序组，对此 EXE 路径的所有实例生效"
+                    })
                     .clicked()
                 {
                     let path = proc.path.clone();
@@ -1043,6 +1105,11 @@ impl Panel {
             Kind::Soft,
             self.report.installed,
         )
+        .on_hover_text(if self.report.installed {
+            "查看后台服务最近的记录"
+        } else {
+            "请先安装后台服务"
+        })
         .clicked()
         {
             self.dialog = Some(Dialog::Details(

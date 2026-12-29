@@ -35,6 +35,7 @@ pub fn fonts(ctx: &Context) -> anyhow::Result<()> {
         // Tooltips and menus.
         s.spacing.menu_margin = Margin::symmetric(13, 9);
         s.spacing.tooltip_width = 460.;
+        s.interaction.tooltip_delay = 0.25;
     });
     for theme in [Theme::Dark, Theme::Light] {
         ctx.set_visuals_of(theme, visuals(theme == Theme::Dark));
@@ -184,6 +185,15 @@ pub fn slot(r: Rect, left: f32, right: f32) -> Rect {
     Rect::from_x_y_ranges(r.left() + left..=r.right() - right, r.y_range())
 }
 
+/// A command is being processed. Controls pause for a moment, which must not
+/// look like a refusal.
+pub fn set_busy(ctx: &Context, busy: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("busy"), busy));
+}
+fn is_busy(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp(Id::new("busy")).unwrap_or_default())
+}
+
 pub fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
@@ -193,11 +203,13 @@ pub fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
         Sense::hover()
     };
     let response = ui.interact(r, id, sense);
-    if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
+    response.on_hover_cursor(if enabled {
+        CursorIcon::PointingHand
+    } else if is_busy(ui) {
+        CursorIcon::Progress
     } else {
-        response
-    }
+        CursorIcon::NotAllowed
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +227,10 @@ pub fn button(ui: &mut Ui, r: Rect, label: &str, glyph: &str, kind: Kind, on: bo
     let c = Colors::new(ui.visuals().dark_mode);
     let response = hit(ui, r, on);
     let hovered = on && (response.hovered() || response.has_focus());
+    // Pointing at an unavailable button marks it clearly as blocked.
+    let denied = !on && response.hovered() && !is_busy(ui);
+    let glyph = if denied { "\u{E733}" } else { glyph };
+    let scene = matches!(kind, Kind::Light | Kind::Glass);
     let (mut bg, mut fg) = match kind {
         Kind::Solid => (c.primary, WHITE),
         Kind::Light => (WHITE, rgb(0x141a35)),
@@ -224,15 +240,15 @@ pub fn button(ui: &mut Ui, r: Rect, label: &str, glyph: &str, kind: Kind, on: bo
         Kind::Danger => (rgb(0xd62f4c), WHITE),
     };
     if !on {
-        bg = if matches!(kind, Kind::Light | Kind::Glass) {
-            Color32::from_white_alpha(45)
-        } else {
-            c.line.gamma_multiply(0.54)
-        };
-        fg = if matches!(kind, Kind::Light | Kind::Glass) {
-            Color32::from_white_alpha(200)
-        } else {
-            c.dim
+        (bg, fg) = match kind {
+            _ if scene && denied => (Color32::from_black_alpha(120), WHITE),
+            _ if denied => (c.red.gamma_multiply(0.13), c.red),
+            _ if scene => (
+                Color32::from_white_alpha(24),
+                Color32::from_white_alpha(130),
+            ),
+            Kind::Ghost => (bg, c.dim.gamma_multiply(0.42)),
+            _ => (c.line.gamma_multiply(0.36), c.dim.gamma_multiply(0.55)),
         };
     }
     if hovered {
@@ -259,13 +275,11 @@ pub fn button(ui: &mut Ui, r: Rect, label: &str, glyph: &str, kind: Kind, on: bo
     } else {
         p.rect_filled(r, 9, bg);
     }
-    if matches!(kind, Kind::Glass) {
-        p.rect_stroke(
-            r,
-            9,
-            (1., Color32::from_white_alpha(70)),
-            StrokeKind::Inside,
-        );
+    if denied {
+        p.rect_stroke(r, 9, (1.2, fg.gamma_multiply(0.7)), StrokeKind::Inside);
+    } else if matches!(kind, Kind::Glass) {
+        let edge = Color32::from_white_alpha(70);
+        p.rect_stroke(r, 9, (1., edge), StrokeKind::Inside);
     }
     if response.has_focus() {
         p.rect_stroke(r.expand(2.), 11, (1., c.blue), StrokeKind::Outside);

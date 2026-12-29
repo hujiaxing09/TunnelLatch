@@ -1,5 +1,5 @@
 use super::*;
-use crate::style::*;
+use crate::{style::*, view::BUSY};
 
 impl Panel {
     pub(super) fn modal(&mut self, ctx: &Context, c: Colors, mut dialog: Dialog) {
@@ -88,11 +88,11 @@ impl Panel {
                         }
                     }
                     Dialog::Confirm(_, _, job) => {
-                        close |= self.confirm(ui, Some(job), "确认", danger);
+                        close |= self.confirm(ui, Ok(job), job.verb(), danger);
                     }
                     Dialog::End(p) => {
                         let job = Action::End(p.clone());
-                        close |= self.confirm(ui, Some(&job), "结束进程", true);
+                        close |= self.confirm(ui, Ok(&job), job.verb(), true);
                     }
                     Dialog::Children(d) => {
                         let paths = d.selected();
@@ -104,23 +104,44 @@ impl Panel {
                                 .ok()
                         };
                         let label = format!("加入 {} 项", paths.len());
-                        close |= self.confirm(ui, job.as_ref(), &label, false);
+                        close |= self.confirm(
+                            ui,
+                            job.as_ref().ok_or("请至少勾选一个程序"),
+                            &label,
+                            false,
+                        );
                     }
                     Dialog::Loopback(d) => {
                         let job = d.command().ok().map(Action::Edit);
-                        close |= self.confirm(ui, job.as_ref(), "保存", false);
+                        close |= self.confirm(
+                            ui,
+                            job.as_ref().ok_or("请先填写有效的端口"),
+                            "保存",
+                            false,
+                        );
                     }
                     _ => {}
                 }
             });
-        if !close && !modal.should_close() && self.dialog.is_none() {
+        // A click beside the dialog must not throw away choices made in it.
+        let keep = matches!(dialog, Dialog::Children(_) | Dialog::Loopback(_))
+            && modal.backdrop_response.clicked();
+        let dismissed = !keep && modal.should_close();
+        if !close && !dismissed && self.dialog.is_none() {
             self.dialog = Some(dialog);
         } else {
             ctx.request_repaint();
         }
     }
 
-    fn confirm(&mut self, ui: &mut Ui, job: Option<&Action>, label: &str, danger: bool) -> bool {
+    /// `job` holds the action, or the reason why there is nothing to submit yet.
+    fn confirm(
+        &mut self,
+        ui: &mut Ui,
+        job: Result<&Action, &str>,
+        label: &str,
+        danger: bool,
+    ) -> bool {
         ui.add_space(12.);
         let r = rect(ui, 37.);
         if button(
@@ -135,17 +156,38 @@ impl Panel {
         {
             return true;
         }
-        if button(
+        let on = !self.busy && job.is_ok();
+        let response = button(
             ui,
             center(r.right_center() - vec2(55., 0.), 110., 35.),
             label,
             "",
             if danger { Kind::Danger } else { Kind::Solid },
-            !self.busy && job.is_some(),
-        )
-        .clicked()
-        {
-            self.next = job.cloned();
+            on,
+        );
+        // Enter submits, except where a slip would cut or free a connection.
+        let enter = on
+            && !danger
+            && ui.memory(|m| m.focused().is_none())
+            && ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+            });
+        let clicked = response.clicked();
+        if let Some(reason) = job.err().or(self.busy.then_some(BUSY)) {
+            response.on_hover_text(reason);
+        }
+        if clicked || enter {
+            self.next = job.ok().cloned();
             return true;
         }
         false
