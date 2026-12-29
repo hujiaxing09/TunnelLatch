@@ -45,6 +45,8 @@ enum Dialog {
 struct Panel {
     brand: Option<(Tone, TextureHandle)>,
     icons: app_icon::Icons,
+    /// The last list that could be read. A failed read changes nothing here.
+    adapters: Vec<Adapter>,
     expanded: std::collections::HashSet<String>,
     expanded_families: std::collections::HashSet<String>,
     picker: Option<picker::Picker>,
@@ -154,9 +156,12 @@ impl Panel {
             }
             self.log(info, warning);
         }
-        if self.report.adapters != r.adapters {
-            for a in &r.adapters {
-                if !self.report.adapters.contains(a) {
+        if let Some(adapters) = &r.adapters
+            && self.adapters != *adapters
+        {
+            let known = std::mem::replace(&mut self.adapters, adapters.clone());
+            for a in adapters {
+                if !known.contains(a) {
                     self.log(
                         format!(
                             "{}  ·  {}  {}",
@@ -176,15 +181,10 @@ impl Panel {
                     );
                 }
             }
-            let removed: Vec<_> = self
-                .report
-                .adapters
-                .iter()
-                .filter(|a| !r.adapters.iter().any(|b| b.identity == a.identity))
-                .map(|a| a.alias.clone())
-                .collect();
-            for a in removed {
-                self.log(format!("{a}  ·  网卡已移除"), true);
+            for a in known {
+                if !adapters.iter().any(|b| b.identity == a.identity) {
+                    self.log(format!("{}  ·  网卡已移除", a.alias), true);
+                }
             }
         }
         let processes_changed = self.report.groups != r.groups

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tunnellatch::{
-    network::{self, Adapter},
+    network::{self, Adapter, Identity},
     pipe,
     policy::Snapshot,
 };
@@ -22,7 +22,8 @@ pub struct Report {
     pub installed: bool,
     pub policy: Option<Snapshot>,
     pub error: String,
-    pub adapters: Vec<Adapter>,
+    /// None means the adapters could not be read, not that there are none.
+    pub adapters: Option<Vec<Adapter>>,
     /// None means the process list could not be read, not that it is empty.
     pub groups: Option<Vec<process::ProcessGroup>>,
     pub unreadable: Vec<String>,
@@ -56,7 +57,28 @@ impl Tone {
     pub const ALL: [Self; 4] = [Self::Idle, Self::Ok, Self::Warn, Self::Alert];
 }
 
+/// What this window can say about the chosen adapter. The service decides on
+/// its own whether traffic is allowed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Link {
+    Unknown,
+    Missing,
+    Waiting,
+    Ready,
+}
+
 impl Report {
+    pub fn link(&self, id: &Identity) -> Link {
+        match &self.adapters {
+            None => Link::Unknown,
+            Some(list) => match list.iter().find(|a| a.identity == *id) {
+                None => Link::Missing,
+                Some(a) if a.ipv4 => Link::Ready,
+                Some(_) => Link::Waiting,
+            },
+        }
+    }
+
     pub fn tone(&self) -> Tone {
         match (self.status(), &self.policy) {
             (Status::Blocked, _) => Tone::Alert,
@@ -170,7 +192,7 @@ impl Report {
             report.fail(format!("{e:#}"));
         }
         match network::adapters() {
-            Ok(list) => report.adapters = list,
+            Ok(list) => report.adapters = Some(list),
             Err(e) => report.fail(format!("网卡读取失败  {e:#}")),
         }
         report

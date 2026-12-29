@@ -153,14 +153,19 @@ impl Panel {
 
     fn adapters(&mut self, ui: &mut Ui, c: Colors) {
         ui.label(RichText::new("仅显示支持的虚拟网卡。纯系统代理无法使用。").color(c.dim));
-        if self.report.adapters.is_empty() {
-            ui.label("没有找到可用网卡。请连接隧道后刷新。");
+        let adapters = self.report.adapters.as_deref().unwrap_or_default();
+        if adapters.is_empty() {
+            if self.report.adapters.is_some() {
+                ui.label("没有找到可用网卡。请连接隧道后刷新。");
+            } else {
+                ui.colored_label(c.amber, "网卡读取失败，当前状态未知。请稍后刷新。");
+            }
             let r = rect(ui, 36.);
             if button(ui, r, "刷新网卡", "\u{E72C}", Kind::Soft, !self.busy).clicked() {
                 self.next = Some(Action::Refresh);
             }
         }
-        for a in &self.report.adapters {
+        for a in adapters {
             let selected = self
                 .report
                 .policy

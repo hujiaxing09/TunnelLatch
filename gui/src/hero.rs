@@ -35,7 +35,7 @@ impl Look {
     pub fn now(ctx: &Context, tone: Tone) -> Self {
         let mut look = Self::of(tone);
         for other in Tone::ALL {
-            let left = ctx.animate_bool_with_time(Id::new(("tone", other)), other == tone, 0.6);
+            let left = fade(ctx, ("tone", other), other == tone, 0.6);
             if other == tone || left == 0. {
                 continue;
             }
@@ -54,6 +54,12 @@ impl Look {
         }
         look
     }
+}
+
+/// Transition between two states. It is instant while motion is turned off.
+pub fn fade(ctx: &Context, id: impl std::hash::Hash, on: bool, seconds: f32) -> f32 {
+    let motion = ctx.style().animation_time > 0.;
+    ctx.animate_bool_with_time(Id::new(id), on, if motion { seconds } else { 0. })
 }
 
 /// Position in a repeating cycle, 0 to 1. Kept in f64 so that motion stays
@@ -212,9 +218,7 @@ fn arc(p: &Painter, at: Pos2, radius: f32, start: f32, len: f32, width: f32, col
 }
 
 fn lock(p: &Painter, at: Pos2, look: Look, tone: Tone, t: f64) {
-    let open = p
-        .ctx()
-        .animate_bool_with_time(Id::new("open lock"), tone == Tone::Idle, 0.35);
+    let open = fade(p.ctx(), "open lock", tone == Tone::Idle, 0.35);
     let area = center(at, 88., 104.);
     // A bright band travels over a gradient that slowly breathes.
     let sweep = cycle(t, 3.6) * 2.2 - 0.6;

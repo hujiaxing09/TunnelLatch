@@ -69,7 +69,7 @@ fn fixture() -> Panel {
                     paths,
                     ..Default::default()
                 }),
-                adapters: vec![adapter],
+                adapters: Some(vec![adapter]),
                 error: String::new(),
             },
         },
@@ -102,7 +102,7 @@ fn closing_hides_but_minimizing_stays_on_the_taskbar() {
 #[test]
 fn changing_a_live_source_requires_confirmation() {
     let mut p = fixture();
-    let a = p.report.adapters[0].clone();
+    let a = p.adapters[0].clone();
     p.select(&a, None);
     assert!(p.next.is_none() && p.dialog.is_none());
     p.select(&a, Some(a.addresses[0]));
@@ -191,7 +191,7 @@ fn short_dialog_can_grow_and_fit_after_resize() {
         assert!(r.width() > 580., "{r:?} is too narrow");
         r.height()
     };
-    let mut a = fixture().report.adapters.remove(0);
+    let mut a = fixture().adapters.remove(0);
     let id = Id::new(("addresses", &a.identity.guid));
     let size = vec2(830., 540.);
     let short = measure(Dialog::Source(a.clone()), id, size);
@@ -458,6 +458,77 @@ fn animation_only_runs_in_front_and_when_wanted() {
 }
 
 #[test]
+fn a_failed_adapter_read_is_not_a_disconnect() {
+    use control::Link;
+    let mut panel = fixture();
+    let id = panel.adapters[0].identity.clone();
+    let events = panel.logs.len();
+    let mut read = |adapters: Option<Vec<Adapter>>| {
+        let report = Report {
+            adapters,
+            ..panel.report.clone()
+        };
+        panel.receive(
+            Update {
+                report,
+                reply: None,
+            },
+            None,
+        );
+        (panel.report.link(&id), panel.logs.len() - events)
+    };
+    let list = fixture().adapters;
+    assert_eq!(read(None), (Link::Unknown, 0));
+    // The same adapter after the failure is not news either.
+    assert_eq!(read(Some(list.clone())), (Link::Ready, 0));
+    let mut waiting = list;
+    waiting[0].ipv4 = false;
+    assert_eq!(read(Some(waiting)), (Link::Waiting, 1));
+    assert_eq!(read(None), (Link::Unknown, 1));
+    assert_eq!(read(Some(Vec::new())), (Link::Missing, 2));
+}
+
+#[test]
+fn without_motion_a_status_change_is_complete_in_one_frame() {
+    for motion in [false, true] {
+        let ctx = Context::default();
+        style::fonts(&ctx).unwrap();
+        let mut panel = fixture();
+        panel.motion = motion;
+        let mut time = 0.;
+        let mut draw = |panel: &mut Panel| {
+            time += 0.02;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| panel.draw(ctx));
+            (output.shapes, output.textures_delta.set.len())
+        };
+        for _ in 0..20 {
+            draw(&mut panel);
+        }
+        // Colors, the shackle, the window edge and an opening dialog.
+        panel.report.policy.as_mut().unwrap().granted = false;
+        for step in 0..3 {
+            match step {
+                1 => panel.report.policy.as_mut().unwrap().enabled = false,
+                2 => panel.dialog = Some(Dialog::Adapter),
+                _ => {}
+            }
+            // New text may load glyphs and a dialog measures itself first.
+            if step == 2 {
+                draw(&mut panel);
+            }
+            let first = draw(&mut panel).0;
+            let next = draw(&mut panel).0;
+            assert_eq!(first == next, !motion, "motion {motion}, step {step}");
+        }
+    }
+}
+
+#[test]
 fn adding_while_enabled_confirms_only_the_chosen_image() {
     let mut panel = fixture();
     let root = r"C:\Apps\Editor\editor.exe";
@@ -562,7 +633,7 @@ impl eframe::App for Gallery {
                         .expanded
                         .insert(r"c:\apps\browser\browser.exe".into());
                 }
-                3 => self.0.dialog = Some(Dialog::Source(self.0.report.adapters[0].clone())),
+                3 => self.0.dialog = Some(Dialog::Source(self.0.adapters[0].clone())),
                 4 => self.0.page = Page::Settings,
                 5 => {
                     self.0.report.policy = Some(Snapshot {
@@ -608,7 +679,7 @@ impl eframe::App for Gallery {
                 }
                 10 | 11 => {
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(830., 540.)));
-                    let list = &mut self.0.report.adapters;
+                    let list = self.0.report.adapters.as_mut().unwrap();
                     let mut a = list[0].clone();
                     a.alias = "办公网络  ·  Virtual Adapter  /  Long virtual adapter name for layout testing  ·  多地址网卡".into();
                     a.addresses = (1..=16)
@@ -659,7 +730,7 @@ impl eframe::App for Gallery {
                     let s = self.0.report.policy.as_mut().unwrap();
                     s.granted = false;
                     s.reason = "所选网卡已断开".into();
-                    self.0.report.adapters.clear();
+                    self.0.report.adapters = Some(Vec::new());
                 }
                 16 => {
                     self.0.page = Page::Processes;

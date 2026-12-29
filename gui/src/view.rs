@@ -1,5 +1,9 @@
 use super::*;
-use crate::{control::Running, process::name, style::*};
+use crate::{
+    control::{Link, Running},
+    process::name,
+    style::*,
+};
 use std::net::Ipv4Addr;
 
 const NAV: [(Page, &str, &str); 4] = [
@@ -110,6 +114,12 @@ impl Panel {
         let theme = if self.dark { Theme::Dark } else { Theme::Light };
         if ctx.theme() != theme {
             ctx.set_theme(theme);
+        }
+        // Without motion, every transition ends in the frame it starts. This
+        // includes the fades of dialogs and tooltips.
+        let time = if self.motion { 0.1 } else { 0. };
+        if ctx.style().animation_time != time {
+            ctx.all_styles_mut(|s| s.animation_time = time);
         }
         let tone = self.report.tone();
         let look = hero::Look::now(ctx, tone);
@@ -272,7 +282,7 @@ impl Panel {
                         }
                     });
             });
-        let alarm = ctx.animate_bool_with_time(Id::new("alarm"), alert, 0.4);
+        let alarm = hero::fade(ctx, "alarm", alert, 0.4);
         if alarm > 0. {
             let pulse = 0.34 + 0.4 * hero::wave(t, 1.5);
             hero::alarm(ctx, rgb(0xff2f4d), alarm * pulse);
@@ -391,6 +401,7 @@ impl Panel {
             .report
             .adapters
             .iter()
+            .flatten()
             .find(|a| Some(&a.identity) == s.interface.as_ref());
         let adapter = selected
             .map(|a| a.alias.as_str())
@@ -422,16 +433,17 @@ impl Panel {
             icon(p, pos, glyph, 19., c.blue);
             text(p, pos + vec2(34., -13.), title, 12., c.dim);
             // The state of the chosen adapter itself, enabled or not.
-            let ready = selected.is_some_and(|a| a.ipv4);
-            let state = i == 0 && s.interface.is_some();
-            if state {
-                let (label, color) = match selected {
-                    _ if ready => ("已就绪", c.green),
-                    Some(_) => ("未就绪", c.red),
-                    None => ("已断开", c.red),
+            let state = s.interface.as_ref().filter(|_| i == 0);
+            if let Some(id) = state {
+                let (label, color) = match self.report.link(id) {
+                    Link::Ready => ("已就绪", c.green),
+                    Link::Waiting => ("未就绪", c.red),
+                    Link::Missing => ("已断开", c.red),
+                    // A failed read says nothing about the adapter itself.
+                    Link::Unknown => ("状态未知", c.amber),
                 };
-                if !ready {
-                    p.rect_stroke(card, 13, (1.5, c.red), StrokeKind::Inside);
+                if color != c.green {
+                    p.rect_stroke(card, 13, (1.5, color), StrokeKind::Inside);
                 }
                 chip(p, card.right_center() - vec2(42., 0.), label, color);
             }
@@ -440,7 +452,7 @@ impl Panel {
                 slot(
                     card.translate(vec2(0., 11.)),
                     71.,
-                    if state { 120. } else { 42. },
+                    if state.is_some() { 132. } else { 42. },
                 ),
                 desc,
                 15.,
