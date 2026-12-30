@@ -6,7 +6,7 @@
 //! the rule was made is already covered on its first packet. Nothing watches
 //! the folder.
 use crate::wfp::lower;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::DirEntry,
     path::{Path, PathBuf},
@@ -163,6 +163,23 @@ fn system_folders() -> impl Iterator<Item = String> {
     .into_iter()
     .filter_map(|name| std::env::var(name).ok())
     .map(|dir| format!("{}\\", dir.trim_end_matches('\\')))
+}
+
+/// The first shared folder that `scope` would take with it.
+fn reaches<'a>(scope: &str, folders: &'a [String]) -> Option<&'a String> {
+    folders.iter().find(|dir| contains(scope, dir))
+}
+
+/// `check` for a new rule. A saved one has to load even if a user has moved a
+/// folder since, because the service would not start without its list.
+pub(crate) fn check_new(scope: &str, path: &str) -> Result<()> {
+    check(scope, path)?;
+    ensure!(!contains_self(scope), "此目录包含 TunnelLatch 自身");
+    let (folders, complete) = crate::folders::shared();
+    if let Some(dir) = reaches(scope, &folders) {
+        bail!("{} 包含共用文件夹 {dir}，范围过大", label(scope));
+    }
+    complete.context("无法核对用户文件夹的位置，未扩大保护范围")
 }
 
 /// The service must not depend on a rule about its own folder.
@@ -357,11 +374,15 @@ pub fn choices(path: &str) -> Vec<String> {
     if let Some(scope) = package(path) {
         return vec![scope];
     }
+    // The service decides, so an incomplete list only offers too much.
+    let (folders, _) = crate::folders::shared();
     let mut named = false;
     let mut inner = None;
     let mut list = Vec::new();
     let mut offer = |scope: String, pick: bool| {
-        let ok = check(&scope, path).is_ok() && !contains_self(&scope);
+        let ok = check(&scope, path).is_ok()
+            && !contains_self(&scope)
+            && reaches(&scope, &folders).is_none();
         match (ok, pick) {
             (true, true) => list.push(scope),
             // The outermost of the folders that only hold one version.

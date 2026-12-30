@@ -592,8 +592,7 @@ impl Config {
             new.apps[index] = app;
             return Ok(new);
         }
-        scope::check(scope, &app.path)?;
-        ensure!(!scope::contains_self(scope), "此目录包含 TunnelLatch 自身");
+        scope::check_new(scope, &app.path)?;
         let old = app.scope.replace(scope.to_owned());
         // Other images in the folder may be running without any rule so far.
         app.blocked_at = None;

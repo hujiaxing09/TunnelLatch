@@ -170,17 +170,22 @@ pub(crate) fn origin(handle: HANDLE) -> Option<Vec<u8>> {
     let mut n = buf.len() as u32;
     let name = PWSTR(buf.as_mut_ptr());
     unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_NATIVE, name, &mut n) }.ok()?;
-    (n > 0).then(|| with_end(&buf[..n as usize]))
+    device_id(buf.get(..n as usize)?)
 }
 
-fn with_end(name: &[u16]) -> Vec<u8> {
-    fold(name.iter().copied().chain([0]))
+/// The App ID for an image name such as `\Device\HarddiskVolume3\a.exe`. None
+/// for anything else, which must not be taken for the name of another program.
+fn device_id(name: &[u16]) -> Option<Vec<u8>> {
+    let text = String::from_utf16(name).ok()?;
+    let mut parts = text.strip_prefix(r"\Device\")?.split('\\');
+    let whole = parts.clone().count() >= 2 && parts.all(|part| !part.is_empty());
+    (whole && !text.contains(['\0', '/'])).then(|| fold(name.iter().copied().chain([0])))
 }
 
-/// The same for a process that cannot be opened. Windows does not document
-/// this call, without an answer the process counts as an old instance. Empty
-/// for a process that has no image file, such as `Registry`.
-pub(crate) fn origin_of(pid: u32) -> Option<Vec<u8>> {
+/// `origin` of a process that cannot be opened. Windows does not document this
+/// call and can change it, so every answer that is not exactly as expected
+/// counts as none. `exe` is the documented name of the same process.
+pub(crate) fn origin_of(pid: u32, exe: &str) -> Option<Vec<u8>> {
     #[repr(C)]
     struct ProcessIdInformation {
         pid: usize,
@@ -189,12 +194,14 @@ pub(crate) fn origin_of(pid: u32) -> Option<Vec<u8>> {
     windows::core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: i32, info: *mut core::ffi::c_void, size: u32, used: *mut u32) -> NTSTATUS);
     const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
     let mut buf = vec![0u16; 32767];
+    let start = PWSTR(buf.as_mut_ptr());
+    let size = (buf.len() * 2) as u16;
     let mut info = ProcessIdInformation {
         pid: pid as usize,
         name: UNICODE_STRING {
             Length: 0,
-            MaximumLength: (buf.len() * 2) as u16,
-            Buffer: PWSTR(buf.as_mut_ptr()),
+            MaximumLength: size,
+            Buffer: start,
         },
     };
     let status = unsafe {
@@ -205,15 +212,57 @@ pub(crate) fn origin_of(pid: u32) -> Option<Vec<u8>> {
             std::ptr::null_mut(),
         )
     };
-    let units = buf.get(..info.name.Length as usize / 2)?;
-    if status.is_err() {
+    let bytes = info.name.Length;
+    if status != STATUS_SUCCESS
+        || info.pid != pid as usize
+        || info.name.Buffer != start
+        || bytes > size
+        || !bytes.is_multiple_of(2)
+    {
         return None;
     }
-    Some(if units.is_empty() {
-        Vec::new()
-    } else {
-        with_end(units)
-    })
+    let units = buf.get(..bytes as usize / 2)?;
+    let id = device_id(units)?;
+    (name(&lower(&String::from_utf16(units).ok()?)) == exe).then_some(id)
+}
+
+/// Parts of the kernel that are listed as processes and have no image file.
+/// Only the kernel itself can start a process as a child of PID 4.
+pub(crate) fn kernel_process(parent: u32, exe: &str) -> bool {
+    parent == 4
+        && matches!(
+            exe,
+            "registry" | "secure system" | "memory compression" | "memcompression"
+        )
+}
+
+#[test]
+fn only_a_complete_image_name_tells_a_process_apart() {
+    let id = |text: &str| device_id(&text.encode_utf16().collect::<Vec<_>>());
+    let name = r"\Device\HarddiskVolume3\Apps\Ö.exe";
+    let mut units: Vec<_> = name.encode_utf16().collect();
+    assert_eq!(id(name), Some(fold(units.iter().copied().chain([0]))));
+    for bad in [
+        "",
+        "a.exe",
+        r"C:\Apps\a.exe",
+        r"\??\C:\Apps\a.exe",
+        r"\Device\",
+        r"\Device\HarddiskVolume3",
+        r"\Device\HarddiskVolume3\",
+        r"\Device\\a.exe",
+        r"\Device\HarddiskVolume3\Apps\",
+        "\\Device\\HarddiskVolume3\\a.exe\0",
+        "\\Device\\HarddiskVolume3\\a\0b.exe",
+    ] {
+        assert_eq!(id(bad), None, "{bad:?}");
+    }
+    units[10] = 0xd800;
+    assert_eq!(device_id(&units), None);
+
+    assert!(kernel_process(4, "registry"));
+    // The same name started by a program is an ordinary process.
+    assert!(!kernel_process(1200, "registry") && !kernel_process(4, "smss.exe"));
 }
 
 #[derive(Default)]
@@ -244,8 +293,8 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
     let mut holding = BTreeMap::new();
     for (index, app, subject, since) in watched {
         let key = lower(&app.path);
-        for (pid, _, exe) in entries.iter().filter(|(pid, ..)| *pid > 4) {
-            if app.scope.is_none() && name(&key) != exe {
+        for (pid, parent, exe) in entries.iter().filter(|(pid, ..)| *pid > 4) {
+            if kernel_process(*parent, exe) || app.scope.is_none() && name(&key) != exe {
                 continue;
             }
             // The files that exist now say nothing about what is still running.
@@ -258,7 +307,9 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
                     true
                 }
                 Image::Known { .. } => continue,
-                Image::Unreadable if origin_of(*pid).is_some_and(|id| !subject.covers(&id)) => {
+                Image::Unreadable
+                    if origin_of(*pid, exe).is_some_and(|id| !subject.covers(&id)) =>
+                {
                     continue;
                 }
                 Image::Unreadable => false,

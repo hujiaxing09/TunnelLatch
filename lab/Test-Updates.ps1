@@ -60,6 +60,24 @@ $listener.Start(200)
 $target = "127.0.0.1:$($listener.LocalEndpoint.Port)"
 $old = $null
 $package = $null
+$downloads = $null
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class TLFolders {
+    static Guid Downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHSetKnownFolderPath(ref Guid id, uint flags, IntPtr token, string path);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHGetKnownFolderPath(ref Guid id, uint flags, IntPtr token, out IntPtr path);
+    public static void Set(string path) { SHSetKnownFolderPath(ref Downloads, 0, IntPtr.Zero, path); }
+    public static string Get() {
+        IntPtr p;
+        SHGetKnownFolderPath(ref Downloads, 0x4000, IntPtr.Zero, out p); // KF_FLAG_DONT_VERIFY
+        try { return Marshal.PtrToStringUni(p); } finally { Marshal.FreeCoTaskMem(p); }
+    }
+}
+'@
 $certs = @()
 # A package has to name the architecture of its programs.
 $pe = [IO.File]::ReadAllBytes($probe)
@@ -84,6 +102,30 @@ kind = 53
 '@)
     New-Service -Name TunnelLatch -BinaryPathName "`"$home_\tlservice.exe`"" -DependsOn BFE -StartupType Manual | Out-Null
     Start-Service TunnelLatch
+
+    Write-Host 'Shared folders that a user has moved'
+    $moved = "$work\Load"
+    $tool = "$moved\Tool\tool.exe"
+    Place "$moved\tool.exe"
+    Place $tool
+    Check ((Ctl scopes "$moved\tool.exe").Contains("`"$moved\*`"")) 'an ordinary folder is offered'
+    # The service runs as SYSTEM and has to find the folder of this user.
+    $downloads = [TLFolders]::Get()
+    [TLFolders]::Set($moved)
+    Check ([TLFolders]::Get() -eq $moved) 'Windows moved Downloads'
+    Check (!(Ctl scopes "$moved\tool.exe").Contains("`"$moved\*`"")) 'Downloads is no longer offered'
+    $refused = try { $null = Ctl cover "$moved\*" "$moved\tool.exe"; $false } catch { "$_".Contains($moved) }
+    Check $refused 'service refuses the moved Downloads'
+    $null = Ctl cover "$moved\Tool\*" $tool
+    $null = Ctl remove 1
+    # Many users move a folder with a link instead.
+    cmd /d /c mklink /J "$work\Link" $moved | Out-Null
+    [TLFolders]::Set("$work\Link")
+    $refused = try { $null = Ctl cover "$moved\*" "$moved\tool.exe"; $false } catch { "$_".Contains($moved) }
+    Check $refused 'service refuses the target of a linked Downloads'
+    cmd /d /c rmdir "$work\Link"
+    [TLFolders]::Set($downloads)
+    $downloads = $null
 
     Write-Host 'EXE that installs every version into a new folder'
     $app = "$work\Editor"
@@ -206,6 +248,7 @@ kind = 53
     Expect $alias open 'package'
     Expect "$app\app-2.0\Editor.exe" open 'EXE'
 } finally {
+    if ($downloads) { [TLFolders]::Set($downloads) }
     if ($old -and !$old.HasExited) { Stop-Process -Id $old.Id -Force }
     if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {
         Stop-Service TunnelLatch -ErrorAction Continue

@@ -40,7 +40,7 @@ const SHARED: [&str; 22] = [
     "msedgewebview2.exe",
 ];
 const TUNNEL: [&str; 14] = [
-    "openv",
+    "openvpn",
     "wireguard",
     "tailscale",
     "zerotier",
@@ -220,7 +220,11 @@ fn only_files_inside_a_dedicated_app_folder_are_preselected() {
             r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe",
             Origin::System,
         ),
+        (r"C:\Program Files\Editor\openvpn.exe", Origin::Tunnel),
         (r"C:\Program Files\Editor\wireguard.exe", Origin::Tunnel),
+        // Only the start of their names is like a tunnel's.
+        (r"C:\Program Files\Editor\openviewer.exe", Origin::App),
+        (r"C:\Program Files\Editor\openvideo.exe", Origin::App),
         (r"D:\Tools\Clash for Windows.exe", Origin::Tunnel),
     ] {
         assert_eq!(Origin::of(root, path, r"c:\windows"), origin, "{path}");
@@ -239,8 +243,9 @@ fn only_files_inside_a_dedicated_app_folder_are_preselected() {
         &tunnellatch::wfp::lower(root),
         &[
             r"D:\Vendor\updater.exe",
-            r"C:\Program Files\Editor\helper.exe",
+            r"C:\Program Files\Editor\openvpn.exe",
+            r"C:\Program Files\Editor\OpenViewer.exe",
         ],
     );
-    assert_eq!(list.selected(), [r"C:\Program Files\Editor\helper.exe"]);
+    assert_eq!(list.selected(), [r"C:\Program Files\Editor\OpenViewer.exe"]);
 }

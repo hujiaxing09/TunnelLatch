@@ -1410,7 +1410,10 @@ mod tests {
             fs::rename(&from, root.join(to))?;
             let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
             let origin = crate::process::origin(handle);
-            assert_eq!(crate::process::origin_of(child.id()), origin);
+            assert_eq!(
+                crate::process::origin_of(child.id(), &lower(crate::process::name(&from))),
+                origin
+            );
             std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"\n")?;
             let code = child.wait()?.code();
             println!("renamed to {to} while running: {code:?}");
@@ -1418,14 +1421,15 @@ mod tests {
             let denied = ids[0].covers(&origin.unwrap());
             assert_eq!(code, Some(if denied { 41 } else { 40 }), "{to}");
         }
-        // Without access to them, every process still has to have a known name.
+        // Without access to them, only parts of the kernel have no known name.
         let unknown: Vec<_> = crate::process::snapshot()?
             .into_iter()
-            .filter(|(pid, ..)| *pid > 4)
-            .map(|(pid, _, exe)| (pid, exe, crate::process::origin_of(pid)))
-            .filter(|(.., id)| id.as_ref().is_none_or(Vec::is_empty))
+            .filter(|(pid, _, exe)| *pid > 4 && crate::process::origin_of(*pid, exe).is_none())
             .collect();
         println!("processes without an image name: {unknown:?}");
+        for (_, parent, exe) in unknown {
+            assert!(crate::process::kernel_process(parent, &exe), "{exe}");
+        }
         // Names that Rust and Windows fold differently. For every spelling the
         // service has to come to the same result as the kernel.
         for (i, name) in [
