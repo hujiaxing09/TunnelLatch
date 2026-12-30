@@ -5,7 +5,7 @@
 //! token of every user. This reads the settings behind it instead, for all
 //! users that are signed in. Other users only have their usual folders.
 use crate::wfp::lower;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::{collections::HashMap, io::ErrorKind, path::Path};
 use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::HSTRING};
 use winreg::{
@@ -92,8 +92,10 @@ fn common(name: &str) -> Option<String> {
     .then(|| std::env::var(name).ok())?
 }
 
+/// The folders, and the first location that is not in the list because it
+/// could not be resolved. The search goes on, a client offers what is known.
 #[derive(Default)]
-struct Found(Vec<String>);
+struct Found(Vec<String>, Option<anyhow::Error>);
 impl Found {
     fn add(&mut self, path: &str) {
         let bytes = path.as_bytes();
@@ -122,10 +124,17 @@ impl Found {
             push(real);
         }
     }
+    fn resolve(&mut self, text: &str, variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let path = expand(text, variable);
+        if path.is_none() {
+            self.1
+                .get_or_insert_with(|| anyhow!("无法解析文件夹位置 {text}"));
+        }
+        path
+    }
     fn expand(&mut self, text: &str, variable: impl Fn(&str) -> Option<String>) {
-        match expand(text, variable) {
-            Some(path) => self.add(&path),
-            None => tracing::warn!(text, "无法解析共用文件夹位置"),
+        if let Some(path) = self.resolve(text, variable) {
+            self.add(&path);
         }
     }
 }
@@ -135,7 +144,7 @@ impl Found {
 pub(crate) fn shared() -> (Vec<String>, Result<()>) {
     let mut found = Found::default();
     let result = collect(&mut found);
-    (found.0, result)
+    (found.0, result.and(found.1.map_or(Ok(()), Err)))
 }
 
 fn collect(found: &mut Found) -> Result<()> {
@@ -163,7 +172,7 @@ fn collect(found: &mut Found) -> Result<()> {
         let values = values(machine, &format!(r"{PROFILES}\{sid}"))?.unwrap_or_default();
         let Some(profile) = values
             .get("profileimagepath")
-            .and_then(|p| expand(p, common))
+            .and_then(|p| found.resolve(p, common))
         else {
             continue;
         };
@@ -177,7 +186,7 @@ fn collect(found: &mut Found) -> Result<()> {
     for sid in RegKey::predef(HKEY_USERS).enum_keys() {
         let sid = sid?;
         // `.DEFAULT` is another name of the SYSTEM user.
-        if sid.ends_with("_Classes") || sid == ".DEFAULT" {
+        if lower(&sid).ends_with("_classes") || sid.eq_ignore_ascii_case(".DEFAULT") {
             continue;
         }
         // One unreadable user must not hide the folders of the others.
@@ -268,6 +277,11 @@ mod tests {
         for path in ["", "x", r"\\host\share", "C:", "é:\\x", r"relative\x"] {
             found.add(path);
         }
-        assert!(found.0.is_empty(), "{:?}", found.0);
+        assert!(found.0.is_empty() && found.1.is_none(), "{:?}", found.0);
+        // A location that is missing from the list is reported, not only logged.
+        found.expand(r"%MYDATA%\Downloads", variable);
+        found.expand(r"%OTHER%\Desktop", variable);
+        assert!(found.0.is_empty());
+        assert!(found.1.unwrap().to_string().contains("%MYDATA%"));
     }
 }
