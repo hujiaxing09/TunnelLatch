@@ -22,6 +22,39 @@ use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 const GUID_TRAY: u128 = 0x94cb19d6_9534_47da_845d_08f62ab77c90;
 const PREFS: &str = r"Software\TunnelLatch";
 
+/// Losing keyboard focus doesn't hide a window on a second monitor. Sample
+/// the status area and the lower edge before keeping an inactive window busy.
+pub fn exposed(frame: &eframe::Frame, ctx: &egui::Context) -> bool {
+    use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    let Some(RawWindowHandle::Win32(handle)) = frame.window_handle().ok().map(|h| h.as_raw())
+    else {
+        return false;
+    };
+    let hwnd = HWND(handle.hwnd.get() as _);
+    let mut r = RECT::default();
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut r).is_err()
+        {
+            return false;
+        }
+        let scale = ctx.pixels_per_point();
+        let lock_x = r.right - (170. * scale) as i32;
+        let lock_y = r.top + (205. * scale) as i32;
+        for x in [lock_x, (r.left + r.right) / 2, r.left + 32, r.right - 32] {
+            for y in [lock_y, r.bottom - 32] {
+                if WindowFromPoint(POINT { x, y }) == hwnd {
+                    return true;
+                }
+            }
+        }
+    }
+    // Another window can uncover us without changing keyboard focus.
+    ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    false
+}
+
 pub fn clock() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)

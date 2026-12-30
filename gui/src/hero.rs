@@ -4,6 +4,24 @@ use crate::{control::Tone, style::*};
 use eframe::egui::*;
 use std::f32::consts::{PI, TAU};
 
+/// Only advance the scene for time actually spent animating. A second layout
+/// pass has the same timestamp. A slow frame or resume mustn't skip a sweep.
+#[derive(Default)]
+pub struct Clock {
+    last: Option<f64>,
+    elapsed: f64,
+}
+
+impl Clock {
+    pub fn advance(&mut self, now: Option<f64>) -> f64 {
+        if let (Some(previous), Some(current)) = (self.last, now) {
+            self.elapsed += (current - previous).clamp(0., 0.05);
+        }
+        self.last = now;
+        self.elapsed
+    }
+}
+
 /// Colors of one status. A change blends from the old set to the new one.
 #[derive(Clone, Copy)]
 pub struct Look {
@@ -74,10 +92,21 @@ fn bell(x: f32, width: f32) -> f32 {
     (-(x / width) * (x / width)).exp()
 }
 
+/// A continuous leading edge lights the next ticks before the sweep reaches
+/// them. Wrapping a one-sided sawtooth used to switch a tick on in one frame.
+fn tick_light(angle: f32) -> f32 {
+    let behind = angle.rem_euclid(TAU);
+    let trail = (1. - behind / TAU).powi(4);
+    let lead = bell(TAU - behind, 2. * TAU / 60.);
+    trail.max(lead)
+}
+
 /// Round light that fades to nothing.
 pub fn glow(p: &Painter, at: Pos2, radius: f32, color: Color32) {
     const N: u32 = 40;
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices(1 + 3 * N as usize);
+    mesh.reserve_triangles(5 * N as usize);
     mesh.colored_vertex(at, color);
     for (size, alpha) in [(0.32, 0.62), (0.62, 0.2), (1., 0.)] {
         for i in 0..N {
@@ -126,6 +155,8 @@ pub fn gradient(
     };
     let mut mesh = Mesh::default();
     let rows = grid.1 + 1;
+    mesh.reserve_vertices(xs.len() * (rows as usize + 4));
+    mesh.reserve_triangles(2 * (xs.len() - 1) * grid.1 as usize + 4 * xs.len());
     for &(x, inset) in &xs {
         for j in 0..rows {
             let y = inset + (r.height() - 2. * inset) * j as f32 / grid.1 as f32;
@@ -174,6 +205,8 @@ pub fn gradient(
 fn ribbon(p: &Painter, points: &[Pos2], width: f32, color: impl Fn(Pos2) -> Color32) {
     let soft = 1. / p.ctx().pixels_per_point();
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices(4 * points.len());
+    mesh.reserve_triangles(6 * points.len().saturating_sub(1));
     for (i, &pos) in points.iter().enumerate() {
         let next = points[(i + 1).min(points.len() - 1)];
         let normal = (next - points[i.saturating_sub(1)]).normalized().rot90();
@@ -378,17 +411,17 @@ pub fn draw(p: &Painter, r: Rect, look: Look, tone: Tone, t: f64) {
     );
     for i in 0..2 {
         let k = cycle(t + f64::from(i) * beat / 2., beat);
+        let opacity = (k * 12.).min(1.) * (1. - k);
         p.circle_stroke(
             at,
             58. + 60. * k,
-            (1.4, look.light.gamma_multiply((1. - k) * 0.4)),
+            (1.4, look.light.gamma_multiply(opacity * 0.4)),
         );
     }
     let turn = cycle(t, if alert { 4. } else { 14. }) * TAU;
     for i in 0..60 {
         let dir = Vec2::angled(i as f32 / 60. * TAU);
-        let behind = (turn - i as f32 / 60. * TAU).rem_euclid(TAU) / TAU;
-        let alpha = 0.16 + 0.6 * (1. - behind).powi(4);
+        let alpha = 0.16 + 0.6 * tick_light(turn - i as f32 / 60. * TAU);
         let size = if i % 5 == 0 { 6. } else { 3. };
         p.line_segment(
             [at + dir * 81., at + dir * (81. + size)],
@@ -425,4 +458,37 @@ pub fn alarm(ctx: &Context, color: Color32, strength: f32) {
     }
     p.add(mesh);
     p.rect_stroke(r, 0, (1.5, color), StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_keeps_refresh_rate_and_skips_time_spent_paused() {
+        let mut clock = Clock::default();
+        for frame in 0..=165 {
+            let time = frame as f64 / 165.;
+            let t = clock.advance(Some(time));
+            assert!((t - time).abs() < 1e-9);
+            assert_eq!(clock.advance(Some(time)), t);
+        }
+        let paused = clock.advance(None);
+        assert_eq!(clock.advance(Some(300.)), paused);
+        assert!(clock.advance(Some(310.)) - paused <= 0.051);
+    }
+
+    #[test]
+    fn tick_brightness_is_continuous_even_at_wraparound() {
+        for seconds in [4., 14.] {
+            let frames = (seconds * 60.) as usize;
+            for frame in 0..frames {
+                let start = TAU * frame as f32 / frames as f32;
+                let end = TAU * (frame + 1) as f32 / frames as f32;
+                assert!((tick_light(start) - tick_light(end)).abs() < 0.12);
+            }
+        }
+        assert_eq!(tick_light(0.), 1.);
+        assert!(tick_light(PI) < 0.1);
+    }
 }

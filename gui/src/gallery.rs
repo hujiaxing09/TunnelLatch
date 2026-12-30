@@ -428,33 +428,42 @@ fn protection_center_confirms_one_child_or_the_exact_group() {
 }
 
 #[test]
-fn animation_only_runs_in_front_and_when_wanted() {
+fn animation_only_runs_when_visible_and_wanted() {
     let ctx = Context::default();
     style::fonts(&ctx).unwrap();
     let mut panel = fixture();
-    let idle = |panel: &mut Panel, focused| {
+    let idle = |panel: &mut Panel, focused, minimized| {
         let mut delay = Duration::ZERO;
         for n in 0..12 {
-            let input = RawInput {
+            let mut input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
                 time: Some(n as f64),
                 focused,
                 ..Default::default()
             };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(minimized);
             let output = ctx.run(input, |ctx| panel.draw(ctx));
             delay = output.viewport_output[&ViewportId::ROOT].repaint_delay;
         }
         delay > Duration::from_secs(1)
     };
-    assert!(idle(&mut panel, true));
+    assert!(idle(&mut panel, true, false));
     panel.motion = true;
-    assert!(!idle(&mut panel, true));
-    assert!(idle(&mut panel, false));
+    assert!(!idle(&mut panel, true, false));
+    assert!(idle(&mut panel, false, false));
+    panel.exposed = true;
+    assert!(!idle(&mut panel, false, false));
+    assert!(idle(&mut panel, false, true));
+    assert!(idle(&mut panel, true, true));
     // Other pages stay still, unless the red warning has to be seen.
     panel.page = Page::Settings;
-    assert!(idle(&mut panel, true));
+    assert!(idle(&mut panel, true, false));
     panel.report.policy.as_mut().unwrap().granted = false;
-    assert!(!idle(&mut panel, true));
+    assert!(!idle(&mut panel, true, false));
 }
 
 #[test]

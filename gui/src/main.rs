@@ -59,6 +59,9 @@ struct Panel {
     motion: bool,
     /// Frames are drawn by the processor, so there should be fewer of them.
     software: bool,
+    /// A second window can have keyboard focus while this one is still visible.
+    exposed: bool,
+    animation: hero::Clock,
     close_to_tray: bool,
     startup: Option<bool>,
     dialog: Option<Dialog>,
@@ -80,26 +83,24 @@ impl Panel {
         self.icons.retain(&paths);
     }
 
-    /// Time for animated parts. Frames are only requested while the window is
-    /// in front, so a hidden or covered window costs nothing.
-    fn clock(&self, ctx: &Context, visible: bool) -> f64 {
-        if !self.motion {
-            return 2.;
-        }
-        let (time, focused, last) = ctx.input(|i| (i.time, i.focused, i.unstable_dt));
-        if visible && focused {
-            // Follow the display. A fixed interval drifts against its refresh
-            // and shows some frames longer than others.
-            ctx.request_repaint_after(if self.software {
-                Duration::from_millis(50)
-            } else if last < 0.004 {
-                // Nothing waits for a display that is locked or turned off.
-                Duration::from_millis(16)
+    fn clock(&mut self, ctx: &Context, animated: bool) -> f64 {
+        let (now, visible) = ctx.input(|i| {
+            (
+                i.time,
+                i.viewport().minimized != Some(true) && (i.focused || self.exposed),
+            )
+        });
+        let running = self.motion && animated && visible;
+        if running {
+            if self.software {
+                ctx.request_repaint_after(Duration::from_secs_f64(1. / 30.));
             } else {
-                Duration::ZERO
-            });
+                // Let the swap chain pace frames, including on high refresh displays.
+                ctx.request_repaint();
+            }
         }
-        time
+        let t = self.animation.advance(running.then_some(now));
+        if self.motion { t } else { 2. }
     }
 
     fn log(&mut self, message: String, warning: bool) {
@@ -354,8 +355,14 @@ fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
 }
 
 impl eframe::App for Interface {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.0.borrow_mut().update(ctx);
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        let mut window = self.0.borrow_mut();
+        let panel = &mut window.panel;
+        panel.exposed = panel.motion
+            && (panel.page == Page::Home || panel.report.tone() == Tone::Alert)
+            && !ctx.input(|i| i.focused)
+            && desktop::exposed(frame, ctx);
+        window.update(ctx);
     }
 
     // Runs before the graphics device is torn down, which can take a while.

@@ -349,7 +349,9 @@ impl Panel {
         let s = self.report.policy.as_ref().unwrap_or(&empty);
         let r = rect(ui, 190.);
         let p = ui.painter();
-        hero::draw(p, r, look, self.report.tone(), t);
+        if ui.is_rect_visible(r.expand(32.)) {
+            hero::draw(p, r, look, self.report.tone(), t);
+        }
         let a = r.min + vec2(28., 46.);
         let dot = a + vec2(6., 0.);
         hero::glow(p, dot, 17., look.glow.gamma_multiply(0.8));
@@ -574,6 +576,11 @@ impl Panel {
         let mut loopback = None;
         for path in s.roots() {
             let r = rect(ui, 75.);
+            // An expanded group can have visible children below a clipped
+            // header. Collapsed rows need only reserve their scroll height.
+            if !ui.is_rect_visible(r.expand(12.)) && !self.expanded_families.contains(path) {
+                continue;
+            }
             let members = s.members(path).filter(|m| !m.is_empty());
             let right = r.right_center();
             let p = ui.painter();
@@ -1143,7 +1150,7 @@ impl Panel {
             (
                 3,
                 "动态效果",
-                "窗口在前台时播放状态动画。远程桌面卡顿时可关闭",
+                "窗口可见时播放状态动画。远程桌面卡顿时可关闭",
                 Some(self.motion),
             ),
             (
