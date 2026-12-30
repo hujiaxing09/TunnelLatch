@@ -126,8 +126,15 @@ kind = 53
     cmd /d /c rmdir "$work\Link"
     # The service cannot know this location, so it must not widen anything.
     $shell = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
-    Set-ItemProperty $shell '{374DE290-123F-4565-9164-39C4925E467B}' '%TLUNKNOWN%\Load' -Type ExpandString
-    $refused = try { $null = Ctl cover "$moved\Tool\*" $tool; $false } catch { "$_".Contains('%TLUNKNOWN%') }
+    $value = '{374DE290-123F-4565-9164-39C4925E467B}'
+    $saved = (Get-ItemProperty $shell).$value
+    Set-ItemProperty $shell $value '%TLUNKNOWN%\Load' -Type ExpandString
+    try {
+        $refused = try { $null = Ctl cover "$moved\Tool\*" $tool; $false } catch { "$_".Contains('%TLUNKNOWN%') }
+    } finally {
+        # Windows itself cannot move a folder away from such a location.
+        Set-ItemProperty $shell $value $saved -Type ExpandString
+    }
     Check $refused 'service refuses to widen while a folder cannot be resolved'
     [TLFolders]::Set($downloads)
     $downloads = $null
