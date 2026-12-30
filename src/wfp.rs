@@ -13,19 +13,22 @@ use windows::{
     core::{GUID, HSTRING, PCWSTR, PWSTR},
 };
 
-// Windows SDK fwpmu.h (not exposed by windows 0.62).
-const PACKAGE_FAMILY: GUID = GUID::from_u128(0x81bc78fb_f28d_4886_a604_6acc261f261b);
-
-/// Preserve v1's byte array exactly. A PFN is a separate type, never an App ID prefix.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(untagged)]
+/// What a filter applies to. Both compare the App ID, the path of the image.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Subject {
     Path(Vec<u8>),
-    Package(String),
+    /// Every image below one folder, present now or created by a later update.
+    Tree(Vec<u8>),
 }
 
-pub fn inspect_package() -> Result<()> {
-    Engine::open(false)?.package_fields()
+/// App IDs compare bytewise, so all IDs that start with `tree` lie between it
+/// and the same bytes followed by 0xFF. The padding is longer than a file name
+/// can be, so not even one made of U+FFFF sorts after it. FWP_MATCH_PREFIX is
+/// no alternative. Despite its name it compares the end of the value.
+fn tree_end(tree: &[u8]) -> Vec<u8> {
+    let mut end = tree.to_vec();
+    end.extend([0xff; 512]);
+    end
 }
 
 const PROVIDER: GUID = GUID::from_u128(0x4036f7ef_f59d_4493_a342_933418d39b7f);
@@ -99,7 +102,9 @@ impl Rule {
 
 struct Deny {
     id: u64,
-    app: Subject,
+    /// None never equals a wanted rule, so the next edit replaces it. The
+    /// owner was checked, a rule of another version must not block cleanup.
+    app: Option<Subject>,
     layer: GUID,
     kind: Rule,
 }
@@ -118,8 +123,8 @@ fn required(apps: &[Subject]) -> HashSet<Scope<'_>> {
 }
 
 impl Deny {
-    fn scope(&self) -> Scope<'_> {
-        (&self.app, self.layer, self.kind)
+    fn scope(&self) -> Option<Scope<'_>> {
+        Some((self.app.as_ref()?, self.layer, self.kind))
     }
 }
 
@@ -137,6 +142,16 @@ fn owned<T>(p: *mut T) -> Result<Owned<T>> {
     Ok(Owned(p))
 }
 
+/// The kernel compares App IDs in lowercase, folded with its own table.
+/// FwpmGetAppIdFromFileName0 only folds ASCII letters, so without this a rule
+/// for `Ö.exe` never matches.
+pub(crate) fn fold(id: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    windows::core::link!("ntdll.dll" "system" fn RtlDowncaseUnicodeChar(source: u16) -> u16);
+    id.into_iter()
+        .flat_map(|c| unsafe { RtlDowncaseUnicodeChar(c) }.to_le_bytes())
+        .collect()
+}
+
 pub fn app_id(path: &str) -> Result<Vec<u8>> {
     ensure!(!path.contains('\0'), "invalid NUL in path");
     let mut raw = ptr::null_mut();
@@ -148,7 +163,10 @@ pub fn app_id(path: &str) -> Result<Vec<u8>> {
         let id = owned(raw)?;
         let b = &*id.0;
         ensure!(b.size > 0 && !b.data.is_null(), "empty app ID");
-        Ok(slice::from_raw_parts(b.data, b.size as usize).to_vec())
+        let bytes = slice::from_raw_parts(b.data, b.size as usize);
+        ensure!(bytes.len().is_multiple_of(2), "invalid app ID");
+        let (units, _) = bytes.as_chunks::<2>();
+        Ok(fold(units.iter().copied().map(u16::from_le_bytes)))
     }
 }
 
@@ -227,15 +245,6 @@ impl Engine {
         Ok(result)
     }
 
-    fn package_fields(&self) -> Result<()> {
-        for layer in LAYERS {
-            self.fields(
-                &layer,
-                &[(PACKAGE_FAMILY, FWP_TOKEN_ACCESS_INFORMATION_TYPE)],
-            )?;
-        }
-        Ok(())
-    }
     fn capabilities(&self) -> Result<()> {
         for key in &LAYERS {
             let n = if *key == FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
@@ -398,12 +407,10 @@ impl Engine {
                             "unexpected rule or live authorization (id={}, flags={:#x}, action={:#x})",
                             f.filterId, f.flags.0, f.action.r#type.0
                         ))?;
-                        ensure!(
-                            f.numFilterConditions == 1 && !f.filterCondition.is_null(),
-                            "invalid deny shape"
-                        );
-                        let cond = &*f.filterCondition;
-                        let app = read_subject(cond)?;
+                        let app = match f.filterCondition.as_ref() {
+                            Some(cond) if f.numFilterConditions == 1 => read_subject(cond)?,
+                            _ => None,
+                        };
                         ids.push(Deny {
                             id: f.filterId,
                             kind,
@@ -441,35 +448,52 @@ impl Engine {
 fn check_denies(apps: &[Subject], rules: &[Deny]) -> Result<()> {
     let mut missing = required(apps);
     ensure!(
-        rules.iter().all(|r| missing.remove(&r.scope())) && missing.is_empty(),
+        rules
+            .iter()
+            .all(|r| r.scope().is_some_and(|s| missing.remove(&s)))
+            && missing.is_empty(),
         "拒绝策略回读不完整，取消授权"
     );
     Ok(())
 }
 
-// Only called for conditions returned by BFE, with the backing allocation alive.
-unsafe fn read_subject(cond: &FWPM_FILTER_CONDITION0) -> Result<Subject> {
-    ensure!(cond.matchType == FWP_MATCH_EQUAL, "unexpected match type");
-    let cv = &cond.conditionValue;
-    let (raw, package) = unsafe {
-        match (cond.fieldKey, cv.r#type) {
-            (FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE) => (cv.Anonymous.byteBlob, false),
-            (PACKAGE_FAMILY, FWP_SECURITY_DESCRIPTOR_TYPE) => (cv.Anonymous.sd, true),
-            _ => bail!("unexpected deny scope"),
-        }
-    };
-    let blob = unsafe { raw.as_ref() }.ok_or_else(|| anyhow::anyhow!("missing identity"))?;
+// SAFETY: b is null or backed by a live BFE object that outlives the slice.
+unsafe fn blob<'a>(b: *const FWP_BYTE_BLOB) -> Result<&'a [u8]> {
+    let b = unsafe { b.as_ref() }.ok_or_else(|| anyhow::anyhow!("missing identity"))?;
     ensure!(
-        !blob.data.is_null() && (1..=65536).contains(&blob.size),
+        !b.data.is_null() && (1..=65536 + 512).contains(&b.size),
         "invalid identity"
     );
-    let bytes = unsafe { slice::from_raw_parts(blob.data, blob.size as usize) };
-    if package {
-        Ok(Subject::Package(unsafe {
-            crate::package::read_descriptor(bytes)?
-        }))
-    } else {
-        Ok(Subject::Path(bytes.to_vec()))
+    Ok(unsafe { slice::from_raw_parts(b.data, b.size as usize) })
+}
+
+// SAFETY: only for conditions returned by BFE, with the backing allocation alive.
+// None for a condition that this version never creates.
+unsafe fn read_subject(cond: &FWPM_FILTER_CONDITION0) -> Result<Option<Subject>> {
+    let value = &cond.conditionValue;
+    if cond.fieldKey != FWPM_CONDITION_ALE_APP_ID {
+        return Ok(None);
+    }
+    unsafe {
+        match (cond.matchType, value.r#type) {
+            (FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE) => Ok(Some(Subject::Path(
+                blob(value.Anonymous.byteBlob)?.to_vec(),
+            ))),
+            (FWP_MATCH_RANGE, FWP_RANGE_TYPE) => {
+                let range = value
+                    .Anonymous
+                    .rangeValue
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing range"))?;
+                if [range.valueLow.r#type, range.valueHigh.r#type] != [FWP_BYTE_BLOB_TYPE; 2] {
+                    return Ok(None);
+                }
+                let tree = blob(range.valueLow.Anonymous.byteBlob)?.to_vec();
+                let end = blob(range.valueHigh.Anonymous.byteBlob)?;
+                Ok((tree_end(&tree) == end).then_some(Subject::Tree(tree)))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -497,18 +521,24 @@ fn filter<T>(
             (FWPM_FILTER_FLAGS::default(), "TunnelLatch loopback\0")
         }
     };
-    let sd;
-    let (app, package) = match app {
-        Subject::Path(bytes) => (bytes, false),
-        Subject::Package(pfn) => {
-            sd = crate::package::descriptor(pfn)?;
-            (&sd, true)
-        }
+    let (Subject::Path(id) | Subject::Tree(id)) = app;
+    ensure!(!id.is_empty(), "empty subject");
+    let end = tree_end(id);
+    let mut high = FWP_BYTE_BLOB {
+        size: end.len().try_into()?,
+        data: end.as_ptr().cast_mut(),
     };
-    ensure!(!app.is_empty(), "empty subject");
     let mut blob = FWP_BYTE_BLOB {
-        size: app.len().try_into()?,
-        data: app.as_ptr().cast_mut(),
+        size: id.len().try_into()?,
+        data: id.as_ptr().cast_mut(),
+    };
+    let bound = |b: &mut FWP_BYTE_BLOB| FWP_VALUE0 {
+        r#type: FWP_BYTE_BLOB_TYPE,
+        Anonymous: FWP_VALUE0_0 { byteBlob: b },
+    };
+    let mut range = FWP_RANGE0 {
+        valueLow: bound(&mut blob),
+        valueHigh: bound(&mut high),
     };
     let mut luid = match kind {
         Rule::Permit(grant) => grant.luid,
@@ -526,6 +556,8 @@ fn filter<T>(
             fieldKey: field,
             matchType: if field == FWPM_CONDITION_FLAGS {
                 FWP_MATCH_FLAGS_ALL_SET
+            } else if ty == FWP_RANGE_TYPE {
+                FWP_MATCH_RANGE
             } else {
                 FWP_MATCH_EQUAL
             },
@@ -535,20 +567,21 @@ fn filter<T>(
             },
         })
     };
-    if package {
-        require(
-            PACKAGE_FAMILY,
-            FWP_SECURITY_DESCRIPTOR_TYPE,
-            FWP_CONDITION_VALUE0_0 { sd: &mut blob },
-        );
-    } else {
-        require(
+    match app {
+        Subject::Path(_) => require(
             FWPM_CONDITION_ALE_APP_ID,
             FWP_BYTE_BLOB_TYPE,
             FWP_CONDITION_VALUE0_0 {
                 byteBlob: &mut blob,
             },
-        );
+        ),
+        Subject::Tree(_) => require(
+            FWPM_CONDITION_ALE_APP_ID,
+            FWP_RANGE_TYPE,
+            FWP_CONDITION_VALUE0_0 {
+                rangeValue: &mut range,
+            },
+        ),
     }
     match kind {
         Rule::Persistent | Rule::Boot => {}
@@ -678,9 +711,6 @@ pub fn replace_base(apps: &[Subject]) -> Result<()> {
 /// Only the listed live permits are tolerated. Anything else aborts the edit.
 pub(crate) fn replace_base_keeping(apps: &[Subject], permits: Permits) -> Result<()> {
     let e = Engine::open(false)?;
-    if apps.iter().any(|s| matches!(s, Subject::Package(_))) {
-        e.package_fields()?;
-    }
     e.transaction(0, || {
         let (provider, sub) = e.objects(!apps.is_empty())?;
         let rules = if provider {
@@ -691,7 +721,7 @@ pub(crate) fn replace_base_keeping(apps: &[Subject], permits: Permits) -> Result
         };
         let mut missing = required(apps);
         for rule in &rules {
-            if !missing.remove(&rule.scope()) {
+            if !rule.scope().is_some_and(|s| missing.remove(&s)) {
                 unsafe {
                     check(FwpmFilterDeleteById0(e.0, rule.id), "FwpmFilterDeleteById0")?;
                 }
@@ -805,47 +835,62 @@ pub(crate) fn authorize_loopback(
 mod tests {
     use super::*;
     #[test]
-    fn family_matches_only_its_own_descriptor_across_all_lifetimes() -> Result<()> {
-        let app = Subject::Package("Example.Editor_0000000000000".into());
-        let other = Subject::Package("Example.EditorExtra_0000000000000".into());
+    fn tree_reads_back_and_covers_exactly_what_starts_with_it() -> Result<()> {
+        let text = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let tree = text(r"\device\harddiskvolume3\apps\editor\");
+        let end = tree_end(&tree);
+        for (path, inside) in [
+            (r"1.0\a.exe", true),
+            ("更新 ü\\\u{ff5e}\u{10fffd}.exe", true),
+            (&"\u{ffff}".repeat(255), true),
+        ]
+        .map(|(rest, inside)| {
+            (
+                format!(r"\device\harddiskvolume3\apps\editor\{rest}"),
+                inside,
+            )
+        })
+        .into_iter()
+        .chain(
+            [
+                r"\device\harddiskvolume3\apps\editor.exe",
+                r"\device\harddiskvolume3\apps\editor2\a.exe",
+                r"\device\harddiskvolume3\apps\edit\a.exe",
+                r"\device\harddiskvolume30\apps\editor\a.exe",
+            ]
+            .map(|path| (path.to_owned(), false)),
+        ) {
+            let id = text(&format!("{path}\0"));
+            assert_eq!(tree <= id && id <= end, inside, "{path}");
+        }
+        let app = Subject::Tree(tree);
         let grant = Grant {
             luid: 123,
             source: Some("192.0.2.1".parse()?),
         };
-        for layer in LAYERS {
-            for kind in [
-                Rule::Boot,
-                Rule::Persistent,
-                Rule::Permit(grant),
-                Rule::Loopback(Some(8080)),
-            ] {
-                let allowed = match kind {
-                    Rule::Boot | Rule::Persistent => true,
-                    Rule::Permit(_) => layer == LAYERS[0],
-                    Rule::Loopback(_) => layer == LAYERS[0] || layer == LAYERS[2],
-                };
-                let result = filter(&app, layer, kind, |rule| unsafe {
-                    assert!(allowed);
-                    let fields = slice::from_raw_parts(
-                        rule.filterCondition,
-                        rule.numFilterConditions as usize,
-                    );
-                    assert_eq!(fields[0].fieldKey, PACKAGE_FAMILY);
-                    assert_eq!(read_subject(&fields[0])?, app);
-                    assert_ne!(read_subject(&fields[0])?, other);
-                    assert_eq!(
-                        fields.len(),
-                        match kind {
-                            Rule::Boot | Rule::Persistent => 1,
-                            Rule::Permit(_) => 4,
-                            Rule::Loopback(_) if layer == LAYERS[0] => 4,
-                            Rule::Loopback(_) => 5,
-                        }
-                    );
-                    Ok(())
-                });
-                assert_eq!(result.is_ok(), allowed, "{result:?}");
-            }
+        for (kind, layer, count) in [
+            (Rule::Boot, LAYERS[3], 1),
+            (Rule::Persistent, LAYERS[1], 1),
+            (Rule::Permit(grant), LAYERS[0], 4),
+            (Rule::Loopback(Some(8080)), LAYERS[2], 5),
+        ] {
+            filter(&app, layer, kind, |rule| unsafe {
+                let cond = &*rule.filterCondition;
+                assert_eq!(rule.numFilterConditions, count);
+                assert_eq!(read_subject(cond)?.as_ref(), Some(&app));
+                // A rule of another version is ours, but never a match.
+                let mut other = *cond;
+                other.matchType = FWP_MATCH_PREFIX;
+                assert_eq!(read_subject(&other)?, None);
+                other = *cond;
+                other.fieldKey = FWPM_CONDITION_ALE_USER_ID;
+                assert_eq!(read_subject(&other)?, None);
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -856,7 +901,7 @@ mod tests {
             .into_iter()
             .map(|(app, layer, kind)| Deny {
                 id: 0,
-                app: app.clone(),
+                app: Some(app.clone()),
                 layer,
                 kind,
             })
@@ -869,6 +914,8 @@ mod tests {
         last.kind = rules[0].kind;
         last.layer = rules[0].layer;
         rules.push(last);
+        assert!(check_denies(&apps, &rules).is_err());
+        rules.last_mut().unwrap().app = None;
         assert!(check_denies(&apps, &rules).is_err());
     }
     #[test]
@@ -1166,5 +1213,164 @@ mod tests {
         let id = app_id(p.to_str().unwrap()).unwrap();
         assert!(id.len() > 4);
         assert_eq!(id, app_id(&p.to_str().unwrap().to_uppercase()).unwrap());
+        assert_eq!(
+            fold("AÖЖＡ中文ß".encode_utf16()),
+            fold("aöжａ中文ß".encode_utf16())
+        );
+    }
+
+    #[test]
+    #[ignore = "child process of isolated_tree_blocks_real_connections"]
+    fn connector() {
+        use std::net::{TcpStream, UdpSocket};
+        let target = std::env::var("TL_CONNECT").unwrap();
+        let (kind, addr) = target.split_once(' ').unwrap();
+        let addr: std::net::SocketAddr = addr.parse().unwrap();
+        let wait = std::time::Duration::from_secs(3);
+        let result = if kind == "tcp" {
+            TcpStream::connect_timeout(&addr, wait).map(drop)
+        } else {
+            // Sending succeeds even if WFP drops the datagram, so ask a DNS
+            // server for the root name servers and wait for its answer.
+            let query = b"TL\x01\0\0\x01\0\0\0\0\0\0\0\0\x02\0\x01";
+            UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+                s.set_read_timeout(Some(wait))?;
+                s.send_to(query, addr)?;
+                s.recv_from(&mut [0; 2048]).map(drop)
+            })
+        };
+        // Blocked by WFP is not the same as an unreachable server.
+        std::process::exit(match result.map_err(|e| e.raw_os_error()) {
+            Ok(()) => 40,
+            Err(Some(10013)) => 41,
+            Err(_) if kind == "udp" => 41,
+            Err(_) => 42,
+        });
+    }
+
+    /// Real sockets of real processes, over the network and over loopback.
+    #[test]
+    #[ignore = "elevated disposable Windows host only, requires TL_TEST_TARGET and TL_TEST_LUID"]
+    fn isolated_tree_blocks_real_connections() -> Result<()> {
+        use std::{fs, net::TcpListener, path::Path, process::Command};
+        let target = std::env::var("TL_TEST_TARGET")?;
+        let luid = std::env::var("TL_TEST_LUID")?.parse()?;
+        require_clean()?;
+        ensure!(
+            crate::pipe::service_status()?.is_none(),
+            "run before installing service"
+        );
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = cleanup();
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = fs::canonicalize(std::env::temp_dir())?;
+        let root = Path::new(root.to_str().unwrap().trim_start_matches(r"\\?\"))
+            .join(format!("tl-tree-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let guard = Cleanup(root.clone());
+        let image = |path: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+            file.to_str().unwrap().to_owned()
+        };
+        let old = image(r"Ünï 更新\app-1.0\Long Näme Tool.exe");
+        let outside = [
+            image(r"Ünï 更新.exe"),
+            image(r"Ünï 更新2\app-1.0\tool.exe"),
+            image(r"Ünï\tool.exe"),
+        ];
+        let local = TcpListener::bind("127.0.0.1:0")?;
+        let port = local.local_addr()?.port();
+        let local = format!("tcp 127.0.0.1:{port}");
+        let v6 = TcpListener::bind("[::1]:0")?;
+        let v6 = format!("tcp {}", v6.local_addr()?);
+        let tcp = format!("tcp {target}");
+        let udp = format!("udp {}:53", target.split(':').next().unwrap());
+        let run = |path: &str, to: &str| {
+            Command::new(path)
+                .args(["--ignored", "--exact", "wfp::tests::connector"])
+                .env("TL_CONNECT", to)
+                .output()
+                .unwrap_or_else(|e| panic!("{path}: {e}"))
+                .status
+                .code()
+                .unwrap()
+        };
+        let expect = |path: &str, results: [i32; 4], step: &str| {
+            let found = [&tcp, &udp, &local, &v6].map(|to| run(path, to));
+            assert_eq!(found, results, "{step}  {path}");
+        };
+        const OPEN: [i32; 4] = [40; 4];
+        const DENY: [i32; 4] = [41; 4];
+        expect(&old, OPEN, "baseline");
+
+        let scope = old
+            .strip_suffix(r"app-1.0\Long Näme Tool.exe")
+            .unwrap()
+            .to_owned();
+        let tree = crate::scope::tree(&app_id(&old)?, &old, &scope)?;
+        assert_eq!(crate::scope::current(&scope)?, tree);
+        let ids = [Subject::Tree(tree)];
+        replace_base(&ids)?;
+        assert_eq!(audit_denies()?, (4, 4));
+        expect(&old, DENY, "deny");
+        for path in &outside {
+            expect(path, OPEN, "neighbour");
+        }
+        // The update arrives after the rule. Its very first connection counts.
+        let new = image(r"Ünï 更新\app-2.0\bin\TÖÖL.exe");
+        let renamed = image(r"Ünï 更新\Other Näme.exe");
+        for path in [&new, &renamed] {
+            expect(path, DENY, "update");
+        }
+        // Other spellings of the same file.
+        let link = root.join("link");
+        let made = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(scope.trim_end_matches('\\'))
+            .output()?;
+        ensure!(made.status.success(), "junction failed");
+        for path in [
+            old.to_uppercase(),
+            old.to_lowercase(),
+            format!(r"{}\app-1.0\Long Näme Tool.exe", link.display()),
+        ] {
+            expect(&path, DENY, "spelling");
+        }
+
+        let none = Permits::new();
+        let wrong = Grant {
+            luid: 1,
+            source: None,
+        };
+        let grant = Grant { luid, source: None };
+        let lease = authorize(&ids, &[], wrong, &none, || true)?;
+        expect(&new, DENY, "other adapter");
+        drop(lease);
+        assert!(authorize(&ids, &[0], grant, &none, || true).is_err());
+        let lease = authorize(&ids, &[], grant, &none, || true)?;
+        lease.audit(&ids, &none)?;
+        for path in [&old, &new] {
+            expect(path, [40, 40, 41, 41], "permit");
+        }
+        drop(lease);
+        expect(&new, DENY, "revoked");
+        let scopes = [(0, port.to_string().parse()?)];
+        let lease = authorize_loopback(&ids, &scopes, &none)?;
+        expect(&new, [41, 41, 40, 41], "loopback");
+        drop(lease);
+
+        // An exact rule is not enough, which is why a folder can be chosen.
+        replace_base(&[Subject::Path(app_id(&old)?)])?;
+        expect(&old, DENY, "exact");
+        expect(&new, OPEN, "exact rule after an update");
+        drop(guard);
+        require_clean()
     }
 }

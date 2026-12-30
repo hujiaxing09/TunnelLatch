@@ -52,6 +52,23 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 
 重启验收另需隔离机和独立网关。网关先启动抓包，受控服务器持续记录，开机时自动运行专用保护探针和未保护对照，记录两者启动时刻、BFE 和服务就绪时刻。若首个探针晚于 BFE 就绪，只能验证启动后的保护。没有覆盖开机阶段的对照和抓包时，该阶段仍未验证。
 
+### 程序更新
+
+`Test-Updates.ps1` 用真实服务、EXE 和 MSIX 包检查更新后的首个连接。它会创建服务、WFP 规则和受信任的测试证书，结束时清理，只能在一次性的测试机上运行。MSIX 部分需要 Windows SDK。先从源代码根目录运行 `cargo build --locked --bins`，再在提升的终端执行以下命令。
+
+```powershell
+.\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
+```
+
+以下测试另外检查授权只在指定网卡上生效。`TL_TEST_TARGET` 须为可经默认路由访问的 IPv4 服务器，同时提供该 TCP 端口和 UDP 53 端口的 DNS 服务。
+
+```powershell
+$route = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1
+$env:TL_TEST_LUID = (Get-NetAdapter -InterfaceIndex $route.InterfaceIndex).NetLuid
+$env:TL_TEST_TARGET = '192.0.2.10:443'
+cargo test --locked --lib -- --ignored --nocapture --exact wfp::tests::isolated_tree_blocks_real_connections
+```
+
 ## 第二步，检查流量工具
 
 Python 3.11+，在 `lab` 目录操作。采集机需已有 [Npcap](https://npcap.com/guide/npcap-users-guide.html) 和抓包权限。测试依赖只用于实验室，未打入服务中。

@@ -261,7 +261,7 @@ mod tests {
             created: pid.into(),
             protected: pid != 5,
         });
-        let groups = monitor(rows.into(), &families);
+        let groups = monitor(rows.into(), &families, &[]);
         assert_eq!(
             groups[0].others.iter().map(|p| p.pid).collect::<Vec<_>>(),
             [3, 6]
@@ -289,7 +289,7 @@ mod tests {
             created: pid.into(),
             protected,
         });
-        let groups = monitor(rows.to_vec(), &families);
+        let groups = monitor(rows.to_vec(), &families, &[]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].main.pid, 1);
         assert_eq!(groups[0].unlisted(), 1);
@@ -301,7 +301,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(2, true), (3, true), (4, false)]
         );
-        let surviving = monitor(rows[1..].to_vec(), &families);
+        let surviving = monitor(rows[1..].to_vec(), &families, &[]);
         assert_eq!(surviving[0].root, parent.to_lowercase());
         assert_eq!(surviving[0].main.pid, 2);
         assert_eq!(surviving[0].unlisted(), 1);
@@ -329,7 +329,7 @@ mod tests {
             created,
             protected,
         });
-        let groups = monitor(rows.into(), &Families::new());
+        let groups = monitor(rows.into(), &Families::new(), &[]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].main.pid, 10);
         assert_eq!(groups[0].unlisted(), 2);
@@ -358,7 +358,7 @@ mod tests {
                 .spawn()?;
             let check = (|| -> Result<()> {
                 let snapshot = config.snapshot(false, "");
-                let rows = list(&snapshot.paths)?.rows;
+                let rows = list(&snapshot.paths, &[])?.rows;
                 let child_proc = rows
                     .iter()
                     .find(|p| p.pid == child.id() && p.path == path)
@@ -366,7 +366,11 @@ mod tests {
                 assert!(!child_proc.protected);
                 let updated = config.edit(&format!("add-children {parent}|{path}"))?;
                 let state = updated.snapshot(false, "");
-                let groups = monitor(list(&state.paths)?.rows, state.families.as_ref().unwrap());
+                let groups = monitor(
+                    list(&state.paths, &[])?.rows,
+                    state.families.as_ref().unwrap(),
+                    &[],
+                );
                 ensure!(
                     groups.len() == 1
                         && groups[0]
@@ -393,7 +397,7 @@ mod tests {
             .args(["--ignored", "--exact", "process::tests::sleeper"])
             .spawn()?;
         let result = (|| {
-            let rows = list(std::slice::from_ref(&path))?.rows;
+            let rows = list(std::slice::from_ref(&path), &[])?.rows;
             let proc = rows.iter().find(|p| p.pid == child.id()).unwrap();
             assert!(
                 running_with_windows(&HashSet::from([child.id()]))?
@@ -413,7 +417,7 @@ mod tests {
             );
             assert!(child.try_wait()?.is_none());
             assert!(
-                !list(&[format!(r"C:\wrong\{}", name(&path))])?
+                !list(&[format!(r"C:\wrong\{}", name(&path))], &[])?
                     .rows
                     .iter()
                     .any(|p| p.pid == child.id())
@@ -452,7 +456,7 @@ mod tests {
         }
         for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if let Some(probe) = list(&[target.to_owned()])?
+            if let Some(probe) = list(&[target.to_owned()], &[])?
                 .rows
                 .into_iter()
                 .find(|p| p.protected)

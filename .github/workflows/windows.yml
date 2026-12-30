@@ -1,0 +1,81 @@
+name: Windows
+on:
+  push:
+    branches: [main, 'claude/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    # The scripts have to work with the PowerShell that Windows includes.
+    shell: powershell
+jobs:
+  # Hosted runners are disposable VMs, so these tests may write real WFP rules
+  # and open real connections. They cannot cover a restart of Windows.
+  filters:
+    name: Real filters (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unit tests
+        run: cargo test --locked --workspace
+      - name: Rules and rollback in BFE
+        env:
+          TL_TEST_DENY_ONLY: '1'
+        run: cargo test --locked --lib -- --ignored --nocapture --test-threads=1 isolated_bfe_deny isolated_loopback
+      - name: Connections before and after an update
+        run: |
+          $route = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1
+          $env:TL_TEST_LUID = (Get-NetAdapter -InterfaceIndex $route.InterfaceIndex).NetLuid
+          $env:TL_TEST_TARGET = '1.1.1.1:443'
+          cargo test --locked --lib -- --ignored --nocapture --exact wfp::tests::isolated_tree_blocks_real_connections
+      - name: Installed service with an updating EXE and MSIX package
+        run: |
+          cargo build --locked --bins
+          if ($LASTEXITCODE) { exit 1 }
+          .\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
+  package:
+    name: Checks and installer
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: NSIS
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+      - name: Build-Release.ps1
+        run: .\scripts\Build-Release.ps1
+      # Starts from the published 1.0.0, so an update is tested as users see it.
+      - name: Update from 1.0.0, repair and uninstall
+        run: |
+          $setup = (Resolve-Path dist\TunnelLatch-Setup-x64.exe).Path
+          function Run($exe, $list) {
+              $p = Start-Process $exe $list -PassThru -Wait
+              if ($p.ExitCode) { Get-ChildItem "$env:ProgramFiles\TunnelLatch\log" -ErrorAction SilentlyContinue | Get-Content; throw "$exe failed with $($p.ExitCode)" }
+          }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v1.0.0/TunnelLatch-Setup-x64.exe"
+          $old = "$env:TEMP\tl-1.0.0.exe"
+          Invoke-WebRequest $url -OutFile $old -UseBasicParsing
+          Run $old '/S'
+          & "$env:ProgramFiles\TunnelLatch\tlctl.exe" add "$env:SystemRoot\System32\curl.exe"
+          if ($LASTEXITCODE) { throw 'Could not prepare 1.0.0' }
+          foreach ($step in 'update', 'repair') {
+              Run $setup '/S'
+              if ((Get-Service TunnelLatch).Status -ne 'Running') { throw "Service is not running after $step" }
+              $status = & "$env:ProgramFiles\TunnelLatch\tlctl.exe" status | Out-String
+              if ($LASTEXITCODE -or $status -notmatch 'curl\.exe') { throw "Service lost its list after ${step}: $status" }
+              $entry = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch
+              if ($entry.DisplayVersion -eq '1.0.0') { throw 'Version was not updated' }
+          }
+          Copy-Item "$env:ProgramFiles\TunnelLatch\Uninstall.exe" "$env:TEMP\tl-uninstall.exe"
+          Run "$env:TEMP\tl-uninstall.exe" "/S _?=$env:ProgramFiles\TunnelLatch"
+          if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) { throw 'Service still installed' }

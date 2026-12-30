@@ -1,8 +1,9 @@
 use crate::{
     loopback::Loopback,
     network::{self, Identity},
-    package, pipe,
+    pipe,
     process::Families,
+    scope,
     wfp::{self, Subject},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -21,10 +22,14 @@ use windows::{Win32::Storage::FileSystem::*, core::HSTRING};
 pub struct App {
     pub path: String,
     // Retain the exact BFE identity even if an update temporarily removes the executable.
-    id: Subject,
+    id: Vec<u8>,
     // FILETIME sampled after the first deny commit, never before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_at: Option<u64>,
+    /// Leading part of `path`. The rule then covers every image that starts
+    /// with it, including versions that a later update creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Loopback::is_strict")]
     pub loopback: Loopback,
 }
@@ -46,13 +51,35 @@ fn local(path: &str) -> Result<()> {
 }
 
 impl App {
-    pub fn id(&self) -> &Subject {
+    pub fn id(&self) -> &[u8] {
         &self.id
     }
-    pub fn family(&self) -> Option<&str> {
-        match &self.id {
-            Subject::Package(pfn) => Some(pfn),
-            _ => None,
+    fn subject(&self) -> Subject {
+        match &self.scope {
+            // validate() accepted this pair. The exact image is never a grant
+            // for more than the user chose, should that ever be missed.
+            Some(scope) => scope::tree(&self.id, &self.path, scope)
+                .map_or_else(|_| Subject::Path(self.id.clone()), Subject::Tree),
+            None => Subject::Path(self.id.clone()),
+        }
+    }
+    /// `path` needs no rule of its own.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        self.scope
+            .as_deref()
+            .is_some_and(|s| scope::contains(s, path))
+            || self.path.to_lowercase() == path.to_lowercase()
+    }
+    /// Problem with the covered folder, and the bytes it has now if they differ.
+    fn check_scope(&self, scope: &str) -> Result<(), (String, Option<Subject>)> {
+        let name = scope::label(scope);
+        match scope::current(scope) {
+            Ok(now) if Subject::Tree(now.clone()) == self.subject() => Ok(()),
+            Ok(now) => Err((
+                format!("{name} 所在磁盘的标识已变，已请求拒绝新旧位置，请移除后重新添加"),
+                Some(Subject::Tree(now)),
+            )),
+            Err(e) => Err((format!("{name} 无法核对，仅保留阻断。{e:#}"), None)),
         }
     }
 
@@ -63,11 +90,12 @@ impl App {
         let resolved = full.to_str().context("文件名不是有效的 Unicode")?;
         let path = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
         local(path)?;
-        let id = Subject::Path(wfp::app_id(path)?);
+        let id = wfp::app_id(path)?;
         Ok(Self {
             path: path.to_owned(),
             id,
             blocked_at: None,
+            scope: None,
             loopback: Loopback::Strict,
         })
     }
@@ -105,6 +133,12 @@ pub struct Snapshot {
     pub unconfirmed: Vec<usize>,
     #[serde(default)]
     pub identity_issue: String,
+    /// Who holds up `waiting`, and what to do about it.
+    #[serde(default)]
+    pub waiting_note: String,
+    /// One entry per path, empty for an exact path. None comes from a service
+    /// that cannot follow updates.
+    pub scopes: Option<Vec<String>>,
     /// One mode per entry in paths. None comes from a service without support.
     pub loopback: Option<Vec<Loopback>>,
     /// Loopback permits are committed. Unrelated to the selected interface.
@@ -170,23 +204,40 @@ impl Snapshot {
                 .any(|v| v.contains(p))
         })
     }
-    pub fn contains(&self, path: &str) -> bool {
+    pub fn scope_at(&self, index: usize) -> Option<&str> {
+        let scope = self.scopes.as_ref()?.get(index)?;
+        (!scope.is_empty()).then_some(scope)
+    }
+    pub fn scope_of(&self, path: &str) -> Option<&str> {
+        self.scope_at(self.paths.iter().position(|p| p == path)?)
+    }
+    /// The rule that applies to an image, by its own path or by its folder.
+    fn rule(&self, path: &str) -> Option<usize> {
         let key = path.to_lowercase();
-        self.paths.iter().any(|p| p.to_lowercase() == key)
+        (0..self.paths.len()).find(|&i| {
+            self.paths[i].to_lowercase() == key
+                || self.scope_at(i).is_some_and(|s| scope::contains(s, &key))
+        })
+    }
+    /// Lowercase scope and rule path of every rule that follows updates.
+    pub fn trees(&self) -> Vec<(String, String)> {
+        self.paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((self.scope_at(i)?.to_lowercase(), p.to_lowercase())))
+            .collect()
+    }
+    pub fn contains(&self, path: &str) -> bool {
+        self.rule(path).is_some()
     }
     pub fn waiting_for(&self, path: &str) -> bool {
-        if self.waiting.is_empty() {
-            return false;
-        }
-        let key = path.to_lowercase();
-        self.waiting
-            .iter()
-            .any(|&i| self.paths.get(i).is_some_and(|p| p.to_lowercase() == key))
+        !self.waiting.is_empty() && self.rule(path).is_some_and(|i| self.waiting.contains(&i))
     }
     pub fn is_unconfirmed(&self, path: &str) -> bool {
-        self.unconfirmed
-            .iter()
-            .any(|&i| self.paths.get(i).is_some_and(|p| p == path))
+        !self.unconfirmed.is_empty()
+            && self
+                .rule(path)
+                .is_some_and(|i| self.unconfirmed.contains(&i))
     }
     pub fn loopback_of(&self, path: &str) -> Option<&Loopback> {
         let i = self.paths.iter().position(|p| p == path)?;
@@ -209,7 +260,7 @@ impl Snapshot {
             self.paths.iter().map(|p| p.to_lowercase()).collect();
         request
             .paths
-            .retain(|path| seen.insert(path.to_lowercase()));
+            .retain(|path| !self.contains(path) && seen.insert(path.to_lowercase()));
         if request.paths.is_empty() {
             return Ok(());
         }
@@ -220,7 +271,12 @@ impl Snapshot {
         );
         // Keep the complete list readable over the pipe, including after
         // multiple batches. Reserve space for status and interface metadata.
-        let size = self.paths.iter().map(|p| p.len()).sum::<usize>()
+        let size = self
+            .paths
+            .iter()
+            .chain(self.scopes.iter().flatten())
+            .map(|p| p.len())
+            .sum::<usize>()
             + request.paths.iter().map(|p| p.len()).sum::<usize>();
         ensure!(
             size <= pipe::MAX_BATCH,
@@ -254,6 +310,13 @@ impl Config {
             waiting: Vec::new(),
             unconfirmed: Vec::new(),
             identity_issue: String::new(),
+            waiting_note: String::new(),
+            scopes: Some(
+                self.apps
+                    .iter()
+                    .map(|a| a.scope.clone().unwrap_or_default())
+                    .collect(),
+            ),
             loopback: Some(self.apps.iter().map(|a| a.loopback.clone()).collect()),
             loopback_granted: false,
             loopback_issue: String::new(),
@@ -276,46 +339,33 @@ impl Config {
             );
         }
         for (i, app) in self.apps.iter().enumerate() {
-            match &app.id {
-                Subject::Path(id) => ensure!(
-                    !app.path.starts_with(package::PREFIX)
-                        && (4..=65536).contains(&id.len())
-                        && id.ends_with(&[0, 0])
-                        && id.len() % 2 == 0,
-                    "无效的 App ID"
-                ),
-                Subject::Package(pfn) => {
-                    package::validate(pfn)?;
-                    ensure!(
-                        app.path.strip_prefix(package::PREFIX) == Some(pfn),
-                        "包身份与登记不一致"
-                    );
-                    for other in &self.apps {
-                        if let Subject::Path(_) = &other.id {
-                            ensure!(
-                                !package::folder(&other.path)
-                                    .and_then(package::from_folder)
-                                    .is_some_and(|id| id.eq_ignore_ascii_case(pfn)),
-                                "同一包不能同时配置路径规则与包规则，请选择原路径确认转换"
-                            );
-                        }
-                    }
-                }
-            }
             ensure!(
-                !self.apps[..i]
-                    .iter()
-                    .any(|other| other.id == app.id || other.path.eq_ignore_ascii_case(&app.path)),
+                app.id.len() >= 4
+                    && app.id.len() <= 65536
+                    && app.id.ends_with(&[0, 0])
+                    && app.id.len() % 2 == 0
+                    && !self.apps[..i].iter().any(|other| other.id == app.id),
                 "无效或重复的 App ID"
             );
+            if let Some(scope) = &app.scope {
+                scope::check(scope, &app.path)?;
+                scope::tree(&app.id, &app.path, scope)?;
+                // Two rules for one image could grant what one of them withholds.
+                for (j, other) in self.apps.iter().enumerate() {
+                    ensure!(
+                        i == j || !scope::contains(scope, &other.path),
+                        "{} 与 {} 的保护范围重叠",
+                        other.path,
+                        scope::label(scope)
+                    );
+                }
+            }
         }
         let mut assigned = std::collections::HashSet::new();
         for (root, members) in &self.families {
             for path in std::iter::once(root).chain(members) {
                 ensure!(
-                    !path.starts_with(package::PREFIX)
-                        && assigned.insert(path)
-                        && self.apps.iter().any(|a| a.path == *path),
+                    assigned.insert(path) && self.apps.iter().any(|a| a.path == *path),
                     "应用分组无效"
                 );
             }
@@ -338,8 +388,9 @@ impl Config {
         });
         self != other && *self == copy
     }
+    /// One subject per app, in the same order.
     pub(crate) fn ids(&self) -> Vec<Subject> {
-        self.apps.iter().map(|app| app.id.clone()).collect()
+        self.apps.iter().map(App::subject).collect()
     }
     pub fn base(&self) -> Base {
         let mut base = Base::default();
@@ -348,8 +399,13 @@ impl Config {
         }
         base.ids = self.ids();
         for (index, app) in self.apps.iter().enumerate() {
-            // A PFN stays valid across removal of every old image.
-            if app.family().is_some() {
+            if let Some(scope) = &app.scope {
+                // An update may remove the registered image, the folder counts.
+                if let Err((problem, now)) = app.check_scope(scope) {
+                    base.ids.extend(now);
+                    base.issue.get_or_insert(problem);
+                    base.unconfirmed.push(index);
+                }
                 continue;
             }
             // Cover both device paths after a volume remap, but never follow a
@@ -357,8 +413,9 @@ impl Config {
             let problem = match App::resolve(&app.path) {
                 Ok(now) if now.path == app.path && now.id == app.id => continue,
                 Ok(now) if now.path == app.path => {
-                    if !base.ids.contains(&now.id) {
-                        base.ids.push(now.id);
+                    let now = Subject::Path(now.id);
+                    if !base.ids.contains(&now) {
+                        base.ids.push(now);
                     }
                     format!(
                         "{} 的 App ID 已变，已请求拒绝新旧身份，请重新添加",
@@ -366,7 +423,10 @@ impl Config {
                     )
                 }
                 Ok(_) => format!("{} 路径已重定向，新目标不在保护范围", app.path),
-                Err(e) => format!("仅保留原路径阻断，换路径后的版本未受保护。{e:#}"),
+                Err(e) => format!(
+                    "{} 已不在原位置，换路径后的版本未受保护。请改为保护整个安装目录，或重新添加。{e:#}",
+                    app.path
+                ),
             };
             base.issue.get_or_insert(problem);
             base.unconfirmed.push(index);
@@ -390,58 +450,18 @@ impl Config {
         let mut new = self.clone();
         let (op, arg) = command.split_once(' ').unwrap_or((command, ""));
         match (op, arg) {
-            ("enable", "") => {
-                if self.apps.iter().any(|app| app.family().is_some()) {
-                    wfp::inspect_package().context("当前系统不支持所需的 WFP 包身份条件")?;
-                }
-                new.enabled = true
-            }
+            ("enable", "") => new.enabled = true,
             ("disable", "") => new.enabled = false,
-            ("add-package" | "replace-package", arg) => {
-                let (confirmed, path) = arg
-                    .split_once(' ')
-                    .context("请明确确认整包的包族名和 EXE 路径")?;
-                let pfn = package::resolve(path)?;
-                ensure!(
-                    confirmed.eq_ignore_ascii_case(&pfn),
-                    "包身份已变化，请重新核对并确认范围"
-                );
-                wfp::inspect_package().context("当前系统不支持所需的 WFP 包身份条件")?;
-                if op == "replace-package" {
-                    let index = self
-                        .apps
-                        .iter()
-                        .position(|a| a.path.eq_ignore_ascii_case(path))
-                        .context("原路径已变更，请重新确认")?;
-                    ensure!(
-                        !self
-                            .families
-                            .iter()
-                            .any(|(root, m)| root == &self.apps[index].path
-                                || m.contains(&self.apps[index].path)),
-                        "此路径属于应用分组，不能自动替换"
-                    );
-                    let current = App::resolve(path)?;
-                    ensure!(
-                        current.id == self.apps[index].id,
-                        "原路径身份已变化，请重新核对"
-                    );
-                    new.apps.remove(index);
-                }
-                new.apps.push(App {
-                    path: format!("{}{pfn}", package::PREFIX),
-                    id: Subject::Package(pfn),
-                    blocked_at: None,
-                    loopback: Loopback::Strict,
-                });
-                new.check_size()?;
-            }
             ("add" | "add-many" | "add-children", _) => {
                 let mut request = AddRequest::parse(command)?;
                 self.snapshot(false, "").check_add(&mut request)?;
                 for path in request.paths {
                     let app = App::resolve(path).with_context(|| format!("无法添加 {path}"))?;
-                    if new.apps.iter().any(|a| a.id == app.id) {
+                    if new
+                        .apps
+                        .iter()
+                        .any(|a| a.id == app.id || a.covers(&app.path))
+                    {
                         continue;
                     }
                     if let Some(parent) = request.parent {
@@ -456,6 +476,11 @@ impl Config {
                     }
                     new.apps.push(app);
                 }
+                new.check_size()?;
+            }
+            ("cover", arg) => {
+                let (scope, path) = arg.split_once('|').context("缺少程序路径")?;
+                new = self.follow(scope, path)?;
                 new.check_size()?;
             }
             ("remove" | "remove-path" | "remove-family", arg) => {
@@ -540,6 +565,73 @@ impl Config {
         new.validate()?;
         Ok(new)
     }
+    /// Widen the rule of one main program to its install folder, adding the
+    /// program first if necessary. Rules below that folder merge into it. An
+    /// empty scope returns to the exact path.
+    fn follow(&self, scope: &str, path: &str) -> Result<Self> {
+        let mut new = self.clone();
+        let find = |c: &Self| {
+            c.apps
+                .iter()
+                .position(|a| a.path.to_lowercase() == path.to_lowercase())
+        };
+        if find(&new).is_none() {
+            ensure!(!scope.is_empty(), "列表已更新，请刷新后重试");
+            new = self.edit(&format!("add {path}"))?;
+        }
+        let index = find(&new).context("程序已由其他目录规则保护，或路径已重定向")?;
+        let mut app = new.apps[index].clone();
+        // A process can report its path in another case than the disk has.
+        let known = app.path.get(..scope.len()).map(str::to_owned);
+        let scope = known
+            .as_deref()
+            .filter(|s| s.to_lowercase() == scope.to_lowercase())
+            .unwrap_or(scope);
+        if app.scope.as_deref() == Some(scope) {
+            return Ok(new);
+        }
+        ensure!(
+            !new.families.values().any(|m| m.contains(&app.path)),
+            "此程序是其他应用的子程序，请先从该应用中移除"
+        );
+        if scope.is_empty() {
+            // Back to the exact path. Fewer images, so nothing new to wait for.
+            app.scope = None;
+            new.apps[index] = app;
+            return Ok(new);
+        }
+        scope::check(scope, &app.path)?;
+        ensure!(!scope::contains_self(scope), "此目录包含 TunnelLatch 自身");
+        app.scope = Some(scope.to_owned());
+        // Other images in the folder may be running without any rule so far.
+        app.blocked_at = None;
+        app.check_scope(scope)
+            .map_err(|(e, _)| anyhow::anyhow!(e))?;
+        let inside = |path: &str| scope::contains(scope, path);
+        // Never give an image a wider loopback mode than it had.
+        if new
+            .apps
+            .iter()
+            .any(|a| inside(&a.path) && a.loopback != app.loopback)
+        {
+            app.loopback = Loopback::Strict;
+        }
+        let mut outside = Vec::new();
+        new.families.retain(|root, members| {
+            members.retain(|m| !inside(m));
+            if inside(root) {
+                outside.append(members);
+            }
+            !members.is_empty()
+        });
+        if !outside.is_empty() {
+            new.families.insert(app.path.clone(), outside);
+        }
+        new.apps.retain(|a| a.path == app.path || !inside(&a.path));
+        let index = find(&new).context("程序已移除")?;
+        new.apps[index] = app;
+        Ok(new)
+    }
     pub fn summary(&self) -> String {
         let mut s = format!("enabled = {}\n", self.enabled);
         if let Some(i) = &self.interface {
@@ -550,6 +642,9 @@ impl Config {
         }
         for (idx, a) in self.apps.iter().enumerate() {
             s.push_str(&format!("{}  {}", idx + 1, a.path));
+            if let Some(scope) = &a.scope {
+                s.push_str(&format!("  scope={}", scope::label(scope)));
+            }
             if !a.loopback.is_strict() {
                 s.push_str(&format!("  loopback={}", a.loopback));
             }
@@ -668,8 +763,9 @@ mod tests {
             }),
             apps: vec![App {
                 path: format!(r"C:\{n}.exe"),
-                id: Subject::Path(vec![n, 0, 0, 0]),
+                id: vec![n, 0, 0, 0],
                 blocked_at: None,
+                scope: None,
                 loopback: Loopback::Strict,
             }],
         }
@@ -681,52 +777,6 @@ mod tests {
         assert!(decoded.standard && decoded.families.unwrap().is_empty());
         assert!(state.contains(r"C:\1.exe") && !state.contains(r"C:\helper.exe"));
     }
-    fn package_config() -> Config {
-        let mut c = fixture(1);
-        let pfn = "Example.Editor_0000000000000";
-        c.apps[0].id = Subject::Package(pfn.into());
-        c.apps[0].path = format!("msix:{pfn}");
-        c
-    }
-
-    #[test]
-    fn package_identity_survives_missing_images_and_coexists_with_v1_paths() -> Result<()> {
-        let mut c = package_config();
-        c.validate()?;
-        assert!(c.base().unconfirmed.is_empty());
-        let mut old = fixture(1);
-        let text = toml::to_string(&old)?;
-        assert!(text.contains("id = [1, 0, 0, 0]"));
-        old.apps[0].path = r"C:\Other\Editor.exe".into();
-        c.apps.extend(old.apps);
-        let c = c.edit(&format!("loopback 4321 {}", c.apps[0].path))?;
-        let copy: Config = toml::from_str(&toml::to_string(&c)?)?;
-        copy.validate()?;
-        assert_eq!(copy, c);
-        assert_eq!(copy.base().unconfirmed, [1]);
-        assert_eq!(copy.edit("remove 1")?.apps, [c.apps[1].clone()]);
-        Ok(())
-    }
-
-    #[test]
-    fn package_rejects_ambiguous_or_injected_scopes() {
-        let mut c = package_config();
-        c.apps.extend(fixture(2).apps);
-        c.apps[1].path =
-            r"C:\Program Files\WindowsApps\Example.Editor_9.0.0.0_x64__0000000000000\Other.exe"
-                .into();
-        assert!(c.validate().is_err());
-        c.apps.pop();
-        c.apps[0].path = r"C:\test.exe".into();
-        assert!(c.validate().is_err());
-        for pfn in ["", "abc", "name_12345", "a\"))", "a\0b", "*_0000000000000"] {
-            assert!(package::descriptor(pfn).is_err());
-        }
-        let exe = std::env::current_exe().unwrap();
-        let cmd = format!("add-package Example.Editor_0000000000000 {}", exe.display());
-        assert!(fixture(1).edit(&cmd).is_err());
-    }
-
     #[test]
     fn loopback_is_strict_by_default_and_set_per_image() {
         let mut c = fixture(1);
@@ -774,8 +824,9 @@ mod tests {
         full.apps = (0..MAX_APPS)
             .map(|n| App {
                 path: format!(r"C:\{}\{n}.exe", "a".repeat(370)),
-                id: Subject::Path(vec![n as u8, 1, 0, 0]),
+                id: vec![n as u8, 1, 0, 0],
                 blocked_at: None,
+                scope: None,
                 loopback: Loopback::Strict,
             })
             .collect();
@@ -989,7 +1040,7 @@ mod tests {
         assert!(state.contains(&helper.path));
         let base = restored.base();
         assert!(base.issue.is_none());
-        assert_eq!(base.ids, [root.id, helper.id]);
+        assert_eq!(base.ids, [Subject::Path(root.id), Subject::Path(helper.id)]);
         assert_eq!(restored.edit(&cmd).unwrap(), restored);
         assert!(
             restored
@@ -1031,7 +1082,9 @@ mod tests {
         );
         let loaded: Config = toml::from_str(&toml::to_string(&config)?)?;
         let mut state = loaded.snapshot(true, "");
-        state.waiting = crate::process::waiting(&loaded.apps)?;
+        let found = crate::process::waiting(&loaded.apps)?;
+        assert!(found.note.contains(&std::process::id().to_string()));
+        state.waiting = found.apps;
         assert_eq!(state.waiting, [1]);
         assert!(state.group_waiting(&loaded.apps[0].path));
         assert!(!state.waiting_for(&loaded.apps[0].path));
@@ -1045,7 +1098,7 @@ mod tests {
                 .all(|a| a.blocked_at.is_none())
         );
         config.apps[1].blocked_at = Some(1);
-        assert!(crate::process::waiting(&config.apps)?.is_empty());
+        assert!(crate::process::waiting(&config.apps)?.apps.is_empty());
         assert_eq!(config.base().ids, config.ids());
         Ok(())
     }
@@ -1080,7 +1133,7 @@ mod tests {
         let saved = config.apps[0].id.clone();
         config.apps[0].path = app.path;
         let base = config.base();
-        assert_eq!(base.ids, [saved, app.id]);
+        assert_eq!(base.ids, [Subject::Path(saved), Subject::Path(app.id)]);
         assert!(base.issue.is_some());
         let off = config.edit("disable").unwrap().base();
         assert!(off.ids.is_empty() && off.issue.is_none());
@@ -1131,9 +1184,9 @@ mod tests {
             exe.to_str().unwrap().trim_start_matches(r"\\?\"),
         )?];
         c.apps[0].blocked_at = Some(crate::process::now() * 2);
-        assert_eq!(crate::process::waiting(&c.apps)?, [0]);
+        assert_eq!(crate::process::waiting(&c.apps)?.apps, [0]);
         settle_after_boot(&dir, &mut c)?;
-        assert!(crate::process::waiting(&c.apps)?.is_empty());
+        assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
         // Also after a later service restart, and after the next edit.
         assert_eq!(load(&dir)?, c);
         c.apps[0].blocked_at.get_or_insert(crate::process::now());
@@ -1146,7 +1199,212 @@ mod tests {
         c.apps.extend(fixture(2).apps);
         c.apps[1].path = r"C:\missing-tl-test-dir-531ec9\absent.exe".into();
         let base = c.edit("remove 1").unwrap().base();
-        assert_eq!(base.ids, [c.apps[1].id.clone()]);
+        assert_eq!(base.ids, [c.apps[1].subject()]);
         assert!(base.issue.is_some());
+    }
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tl-{name}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn image(&self, path: &str) -> App {
+            let file = self.0.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+            App::resolve(file.to_str().unwrap()).unwrap()
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_followed_folder_survives_an_update_that_removes_the_image() -> Result<()> {
+        let dir = Folder::new("follow");
+        let app = dir.image(r"编辑器\app-1.0\Editor.exe");
+        let scopes = scope::choices(&app.path);
+        let folder = &scopes[0];
+        assert!(folder.ends_with(r"\编辑器\"), "{scopes:?}");
+        let mut c = fixture(1);
+        c.apps.clear();
+        c.enabled = false;
+        let c = c.edit(&format!("cover {folder}|{}", app.path))?;
+        assert_eq!(c.apps[0].scope.as_ref(), Some(folder));
+        let mut c = c.edit("enable")?;
+        c.apps[0].blocked_at = Some(7);
+        let copy: Config = toml::from_str(&toml::to_string(&c)?)?;
+        copy.validate()?;
+        assert_eq!(copy, c);
+        let exact = c.edit(&format!("cover |{}", app.path))?;
+        assert_eq!(
+            (&exact.apps[0].scope, exact.apps[0].blocked_at),
+            (&None, Some(7))
+        );
+        assert_eq!(exact.base().ids, [Subject::Path(app.id.clone())]);
+        assert!(c.edit(r"cover |C:\missing.exe").is_err());
+        // Submitting it again must not restart the wait for old instances.
+        assert_eq!(c.edit(&format!("cover {folder}|{}", app.path))?, c);
+
+        let next = dir.image(r"编辑器\app-2.0\Editor.exe");
+        fs::remove_dir_all(dir.0.join(r"编辑器\app-1.0"))?;
+        let base = c.base();
+        assert!(base.issue.is_none() && base.unconfirmed.is_empty());
+        let [Subject::Tree(tree)] = base.ids.as_slice() else {
+            panic!("{:?}", base.ids);
+        };
+        assert!(next.id.starts_with(tree));
+        let other = dir.image("编辑器2.exe");
+        assert!(!other.id.starts_with(tree));
+        // The new version is covered already and never becomes a second rule.
+        assert_eq!(c.edit(&format!("add {}", next.path))?, c);
+        let state = c.snapshot(true, "");
+        assert!(state.contains(&next.path) && !state.contains(&other.path));
+        assert_eq!(state.scope_of(&app.path), Some(folder.as_str()));
+        assert_eq!(state.roots().count(), 1);
+
+        fs::remove_dir_all(dir.0.join("编辑器"))?;
+        let base = c.base();
+        assert_eq!(base.ids, c.ids(), "every deny must stay");
+        assert_eq!(base.unconfirmed, [0]);
+        assert!(base.issue.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn following_merges_rules_below_the_folder_without_widening_loopback() -> Result<()> {
+        let dir = Folder::new("merge");
+        let main = dir.image(r"App\1.0\main.exe");
+        let helper = dir.image(r"App\1.0\helper.exe");
+        let second = dir.image(r"App\tool.exe");
+        let outside = dir.image(r"Shared\runtime.exe");
+        let folder = main.path.strip_suffix(r"1.0\main.exe").unwrap().to_owned();
+        let mut c = fixture(1);
+        c.apps.clear();
+        c.enabled = false;
+        let c = c
+            .edit(&format!("add-many {}|{}", main.path, second.path))?
+            .edit(&format!("add-children {}|{}", main.path, helper.path))?
+            .edit(&format!("add-children {}|{}", second.path, outside.path))?
+            .edit(&format!("loopback compatible {}", main.path))?;
+        let command = format!("cover {folder}|{}", main.path);
+        let merged = c.edit(&command)?;
+        assert_eq!(merged.apps.len(), 2);
+        assert!(merged.apps.iter().all(|a| a.loopback.is_strict()));
+        // The shared helper outside keeps its own rule and a group.
+        assert_eq!(
+            merged.families,
+            [(main.path.clone(), vec![outside.path.clone()])].into()
+        );
+        let upper = format!(
+            "cover {}|{}",
+            folder.to_uppercase(),
+            main.path.to_uppercase()
+        );
+        assert_eq!(c.edit(&upper)?, merged);
+        // Equal modes are no widening and stay.
+        let paths = [&main, &second, &helper].map(|a| a.path.as_str()).join("|");
+        let same = c.edit(&format!("loopback 8080 {paths}"))?.edit(&command)?;
+        assert_eq!(same.apps[0].loopback.to_string(), "8080");
+
+        // No rule may start inside another one, whatever the order.
+        let mut bad = merged.clone();
+        bad.apps.push(helper.clone());
+        assert!(bad.validate().is_err());
+        let up = dir.0.join(r"App\1.0");
+        assert!(!up.as_os_str().is_empty());
+        for wrong in [
+            format!(r"cover {folder}1.0\|{}", outside.path),
+            format!("cover {folder}|{}", helper.path),
+            format!(r"cover C:\|{}", main.path),
+            format!("cover {folder}"),
+        ] {
+            assert!(merged.edit(&wrong).is_err(), "{wrong}");
+        }
+        // A child belongs to its main program, which has to be widened instead.
+        assert!(
+            c.edit(&format!(r"cover {folder}1.0\|{}", helper.path))
+                .is_err()
+        );
+        assert!(
+            merged
+                .edit(&format!("remove-path {}", main.path))?
+                .apps
+                .len()
+                == 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tampered_or_redirected_folder_is_never_granted() -> Result<()> {
+        let dir = Folder::new("redirect");
+        let app = dir.image(r"App\main.exe");
+        let folder = app.path.strip_suffix("main.exe").unwrap().to_owned();
+        let mut c = fixture(1);
+        c.apps = vec![app.clone()];
+        let c = c.edit(&format!("cover {folder}|{}", app.path))?;
+        let mut bad = c.clone();
+        bad.apps[0].id[8] ^= 1;
+        assert!(bad.validate().is_ok(), "only the device part differs");
+        let base = bad.base();
+        assert_eq!(base.unconfirmed, [0]);
+        // Both the saved and the present location are denied.
+        assert_eq!(base.ids, [bad.apps[0].subject(), c.apps[0].subject()]);
+        let end = bad.apps[0].id.len() - 40;
+        bad.apps[0].id[end] ^= 1;
+        assert!(bad.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_image_below_the_folder_holds_up_the_permit() -> Result<()> {
+        let dir = Folder::new("wait");
+        let main = dir.image(r"App\main.exe");
+        let helper = dir.image(r"App\other\helper.exe");
+        let folder = main.path.strip_suffix("main.exe").unwrap().to_owned();
+        let mut c = fixture(1);
+        c.apps = vec![main.clone()];
+        let mut c = c.edit(&format!("cover {folder}|{}", main.path))?;
+        let mut child = std::process::Command::new(&helper.path)
+            .args(["--ignored", "--exact", "policy::tests::sleeper"])
+            .spawn()?;
+        let result = (|| -> Result<()> {
+            // An unprotected program that runs before the rule has to exit,
+            // whatever its name is. A later one starts under the rule.
+            c.apps[0].blocked_at = Some(crate::process::now() + 10_000_000);
+            let found = crate::process::waiting(&c.apps)?;
+            assert_eq!(found.apps, [0]);
+            assert!(
+                found
+                    .note
+                    .contains(&format!("helper.exe (PID {})", child.id()))
+            );
+            c.apps[0].blocked_at = Some(1);
+            assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+            let state = c.snapshot(true, "");
+            let trees = state.trees();
+            let rows = crate::process::list(&state.paths, &trees)?.rows;
+            let row = rows.iter().find(|p| p.pid == child.id()).unwrap();
+            assert!(row.protected);
+            let groups = crate::process::monitor(rows, &Families::new(), &trees);
+            assert_eq!(groups[0].root, main.path.to_lowercase());
+            Ok(())
+        })();
+        child.kill()?;
+        child.wait()?;
+        c.apps[0].blocked_at = Some(crate::process::now());
+        assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+        result
+    }
+
+    #[test]
+    #[ignore = "child process of a_running_image_below_the_folder_holds_up_the_permit"]
+    fn sleeper() {
+        std::thread::sleep(std::time::Duration::from_secs(20));
     }
 }

@@ -9,13 +9,18 @@
 - 独立 TUN 或 TAP 从虚拟接口候选中由管理员明确选定。持久身份包含接口 GUID、描述和类型，别名只用于显示。每次重新获取 LUID。重建后 GUID 变化必须重新选择。此身份无法证明隧道对端、加密状态或特定地区。不请求公网地址。仅当 IPv4 有可用单播地址、路由和强主机发送约束时才尝试授权。
 - 后台服务不改路由、不全局封网、不控制目标进程。只有用户在界面里选择并确认才会结束指定实例。其它应用没有匹配的 App ID。管理员应避免将隧道承载进程加入列表。
 
-## 可选的 MSIX 包族条件（实验性）
+## 覆盖更新的目录范围
 
-原有配置继续按精确路径生效。新增的匹配主体为 `Subject::Package`。服务自行核对已部署包的规范目录、完整包名和包族名，并要求请求同时给出用户确认的包族名。目录只在登记和检查冲突时使用。保存时路径模式的 `id` 仍为原始字节数组，整包为字符串，`msix:<PFN>` 仅作界面与命令中的规则键。旧程序无法把新规则当作路径规则加载。
+`apps` 的可选字段 `scope` 是登记路径的开头部分，如 `C:\Apps\Editor\` 或 `C:\Program Files\Viewer `。没有此字段时仍按精确路径生效。旧版本遇到此字段会拒绝加载并保持阻断。
 
-- 在四个 ALE 层检查 [FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-) 的字段类型为 `FWP_TOKEN_ACCESS_INFORMATION_TYPE`。匹配值为 `FWP_SECURITY_DESCRIPTOR_TYPE`，只有一条检查 `WIN://SYSAPPID` 包含指定 PFN 的条件 ACE。包名须通过字符限制和 Windows 校验。回读时用候选 PFN 重建并比对整个描述符，不接受附加放行条件。不能把 `ALE_PACKAGE_ID` 的 AppContainer SID 当作所有 MSIX 桌面应用的身份。
-- 拒绝、隧道许可和本机回环许可都使用同一主体，后两者继续叠加已有条件。事务差集和复核键同时包含主体类型、值、层和生命周期。整包规则不随旧文件消失而失效。原有的启用前实例检查对包读取进程的 `GetPackageFamilyName`，不以 EXE 名筛选。读取失败时暂缓包授权。枚举只影响旧实例退出后的授权，不参与首包拒绝。
-- 普通 Win32 的 [AppId Tagging](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/AppIdTagging/design-create-appid-tagging-policies) 依赖独立于 WFP 规则的签名和标记策略，标记缺失时没有可靠的同范围兜底。产品不部署该策略，不跟踪目录，不按发布者、通配符或文件名扩大范围。
+- **条件**　[FWP_MATCH_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/fwptypes/ne-fwptypes-fwp_match_type) 中的 `FWP_MATCH_PREFIX` 实际比较结尾，不能表示目录。App ID 是可排序的字节串，因此用 `FWP_MATCH_RANGE`，下限为目录的 App ID 前缀，上限为同一前缀加 512 字节 0xFF。单个文件名最长 510 字节，所以任何以该前缀开头的路径都在区间内，其他路径都不在。前缀保留末尾的反斜杠，`Editor2` 不会命中 `Editor`。
+- **首包**　比较由内核在分类时完成，服务不监视目录，也不枚举文件。开机、持久和动态规则使用同一条件。
+- **前缀来源**　从登记 EXE 的 App ID 截去范围之后的部分，并核对两者一致。复核时由盘符当前的设备名重新计算。登记的 EXE 被更新删除不影响授权。目录消失、被重定向或磁盘标识改变时撤销授权。磁盘标识改变时同时拒绝新旧两个位置。
+- **范围限制**　多个程序共用的目录、Windows 目录和 TunnelLatch 自身所在目录会被拒绝。一条规则的范围内不得有其他规则，否则一条规则可能放行另一条正在等待的程序。扩大范围时合并其中的规则，并重新等待目录内所有旧实例退出。
+- **MSIX**　范围为 `WindowsApps\包名_`。这些目录只能由系统创建。没有使用 [FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-)，因为内部版本 20348 的 WFP 没有这个条件，而且它无法覆盖同一包中不带包身份运行的程序。按路径匹配也不需要读取其他进程的令牌。
+- **没有采用的方案**　[AppId Tagging](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/AppIdTagging/design-create-appid-tagging-policies) 依赖独立部署的签名策略，标记缺失时没有同范围的兜底。监视目录后再补规则有时间差，不能保护首个连接。
+
+`lab\Test-Updates.ps1` 和 GitHub Actions 在一次性的 Windows 主机上用真实 EXE、MSIX 包和连接验证以上行为。托管主机不能重启，冷启动阶段仍需按[实验室说明](lab/README.md)单独验证。
 
 ## TAP-Windows 识别
 
@@ -70,9 +75,9 @@ V1 的隧道许可只覆盖 IPv4 出站连接，包括 TCP、UDP、QUIC 等。IP
 
 ### 启用边界
 
-从关闭切到开启时，先为已保存的 App ID 提交拒绝，再读文件核对身份。首次启用或新增路径在拒绝提交后记录 Windows FILETIME 到该项的 `blocked_at`，同策略一起落盘。修改网卡或重复添加不重置时间，停用时清除。进程创建时间不晚于该时间的同路径实例仍在运行时，保留该 EXE 的全部拒绝，跳过它的许可。同名候选进程无法核对时保留阻断。其他路径仍可按接口授权。仅有待退出路径时每 4 秒复核进程，旧实例退出后重新验证授权。服务重启时按保存的时间重建等待集合。Windows 重启后，持久拒绝从开机起就已生效，不存在更早的实例，服务首次启动时将保存的时间清零，避免重启前后的时钟误差造成误判。是否首次启动由服务注册表项下的易失子项判断，它随系统重启消失。
+从关闭切到开启时，先为已保存的 App ID 提交拒绝，再读文件核对身份。首次启用或新增路径在拒绝提交后记录 Windows FILETIME 到该项的 `blocked_at`，同策略一起落盘。修改网卡或重复添加不重置时间，停用时清除。进程创建时间不晚于该时间的同路径实例仍在运行时，保留该 EXE 的全部拒绝，跳过它的许可。目录范围检查目录内的所有映像，不限文件名。无法读取的进程只有在与登记的 EXE 同名，或目录中存在同名文件时才视为候选并保留阻断，与目标无关的受限系统进程不会造成无限等待。状态中列出占用的进程名和 PID。其他路径仍可按接口授权。仅有待退出路径时每 4 秒复核进程，旧实例退出后重新验证授权。服务重启时按保存的时间重建等待集合。Windows 重启后，持久拒绝从开机起就已生效，不存在更早的实例，服务首次启动时将保存的时间清零，避免重启前后的时钟误差造成误判。是否首次启动由服务注册表项下的易失子项判断，它随系统重启消失。
 
-快照的 `waiting` 是 `paths` 的零基索引。`granted` 表示存在有效授权，`waiting` 中的 EXE 没有许可。界面和 `prepare` 都会检查目标及其保存的子程序组。运行中加入之前的连接无法追溯保护。[ALE 重授权](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization)不保证收回已经离开协议栈的数据。点击、服务收到命令、WFP 提交是三个不同的时刻。首次连接需要保护时，必须等规则就绪后再启动。时间比较依赖系统时钟，进程快照不能证明曾经退出的进程没有发过包。
+快照的 `waiting` 是 `paths` 的零基索引，`waiting_note` 说明具体进程。`scopes` 与 `paths` 按索引对应，空字符串表示精确路径，旧服务缺少此字段时界面不提供目录范围。`granted` 表示存在有效授权，`waiting` 中的 EXE 没有许可。界面和 `prepare` 都会检查目标及其保存的子程序组。运行中加入之前的连接无法追溯保护。[ALE 重授权](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization)不保证收回已经离开协议栈的数据。点击、服务收到命令、WFP 提交是三个不同的时刻。首次连接需要保护时，必须等规则就绪后再启动。时间比较依赖系统时钟，进程快照不能证明曾经退出的进程没有发过包。
 
 ### 程序身份变化
 

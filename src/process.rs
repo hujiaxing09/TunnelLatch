@@ -129,72 +129,107 @@ pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
     Ok(entries)
 }
 
-// A package can have any number of differently named EXEs. Check the token
-// once per process for all selected families, never for installing new denies.
-fn older_packages(entries: &[(u32, u32, String)]) -> Result<HashMap<String, u64>> {
-    let mut oldest = HashMap::<String, u64>::new();
-    for &(pid, _, _) in entries {
-        if pid == 0 || pid == 4 {
-            continue;
-        }
-        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-            Ok(h) => Handle(h),
-            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => continue,
-            Err(e) => anyhow::bail!("无法确认进程 {pid} 的包身份，暂不授权。{e}"),
-        };
-        if let Some(family) = crate::package::process_family(handle.0)? {
-            let (_, created) = identity(handle.0)?;
-            let time = oldest.entry(family.to_ascii_lowercase()).or_insert(created);
-            *time = (*time).min(created);
-        }
+enum Image {
+    Gone,
+    Unreadable,
+    Known(String, u64),
+}
+
+fn image(pid: u32) -> Image {
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => Handle(h),
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Image::Gone,
+        Err(_) => return Image::Unreadable,
+    };
+    if let Ok((path, created)) = identity(handle.0) {
+        return Image::Known(path, created);
     }
-    Ok(oldest)
+    // An open handle elsewhere keeps the object, not its sockets.
+    let mut code = 0;
+    match unsafe { GetExitCodeProcess(handle.0, &mut code) } {
+        Ok(()) if code != STILL_ACTIVE.0 as u32 => Image::Gone,
+        _ => Image::Unreadable,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Waiting {
+    pub apps: Vec<usize>,
+    /// Which processes hold them up, for the user.
+    pub note: String,
 }
 
 // A pre-existing socket cannot be made safe retroactively. Withhold the
-// entire image's permit until every instance predating its deny has exited.
-pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Vec<usize>> {
+// entire rule's permit until every instance predating its deny has exited.
+pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
+    // After a restart (0) nothing can predate the persistent denies.
+    let watched: Vec<_> = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, app)| Some((i, app, app.blocked_at.filter(|&t| t != 0)?)))
+        .collect();
+    let mut result = Waiting::default();
+    if watched.is_empty() {
+        return Ok(result);
+    }
     let entries = snapshot()?;
-    let mut pending = Vec::new();
-    let mut packages = None;
-    for (i, app) in apps.iter().enumerate() {
-        let Some(since) = app.blocked_at else {
-            continue;
-        };
-        if let Some(pfn) = app.family() {
-            if since != 0 {
-                let times = packages.get_or_insert_with(|| older_packages(&entries));
-                let blocked = match times {
-                    Ok(map) => map
-                        .get(&pfn.to_ascii_lowercase())
-                        .is_some_and(|time| *time <= since),
-                    Err(e) => {
-                        tracing::warn!(error=%e, "无法排除旧实例，整包保持阻断");
-                        true
-                    }
-                };
-                if blocked {
-                    pending.push(i);
-                }
-            }
-            continue;
-        }
+    let mut images = HashMap::new();
+    let mut holding = BTreeMap::new();
+    for (index, app, since) in watched {
         let key = app.path.to_lowercase();
-        for (pid, _, exe) in &entries {
-            if name(&key) != exe {
+        let mut files = None;
+        for (pid, _, exe) in entries.iter().filter(|(pid, ..)| *pid > 4) {
+            if app.scope.is_none() && name(&key) != exe {
                 continue;
             }
-            let image = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) }
-                .ok()
-                .and_then(|h| identity(Handle(h).0).ok());
-            // An unreadable same-name candidate must not unlock this path.
-            if image.is_none_or(|(path, created)| created <= since && path.to_lowercase() == key) {
-                pending.push(i);
-                break;
+            let readable = match images.entry(*pid).or_insert_with(|| image(*pid)) {
+                Image::Gone => continue,
+                Image::Known(path, created) if *created <= since && app.covers(path) => true,
+                Image::Known(..) => continue,
+                // An unreadable candidate of the same name must not unlock the
+                // rule. An unrelated system process must not lock it forever.
+                Image::Unreadable => {
+                    if let Some(scope) = &app.scope
+                        && files
+                            .get_or_insert_with(|| crate::scope::files(scope))
+                            .as_ref()
+                            .is_some_and(|names| !names.contains(exe))
+                    {
+                        continue;
+                    }
+                    false
+                }
+            };
+            if result.apps.last() != Some(&index) {
+                result.apps.push(index);
             }
+            holding.insert(*pid, (exe.as_str(), readable));
         }
     }
-    Ok(pending)
+    let list = |wanted: bool| {
+        let mut names: Vec<_> = holding
+            .iter()
+            .filter(|(_, (_, readable))| *readable == wanted)
+            .map(|(pid, (exe, _))| format!("{exe} (PID {pid})"))
+            .collect();
+        let more = names.len().saturating_sub(6);
+        names.truncate(6);
+        let mut text = names.join("、");
+        if more > 0 {
+            text.push_str(&format!(" 等 {} 个进程", more + 6));
+        }
+        text
+    };
+    let (known, unknown) = (list(true), list(false));
+    if !known.is_empty() {
+        result.note = format!("仍在运行：{known}。请全部退出，无法退出的后台服务可重启电脑解决。");
+    }
+    if !unknown.is_empty() {
+        result.note.push_str(&format!(
+            "无法核对：{unknown}。请退出，或重启电脑，重启后自动解除等待。"
+        ));
+    }
+    Ok(result)
 }
 
 // Match directory boundaries, not just EXE names. Keep third-party Store apps
@@ -265,7 +300,8 @@ pub struct Listing {
     pub unreadable: Vec<String>,
 }
 
-pub fn list(paths: &[String]) -> Result<Listing> {
+/// `trees` holds the lowercase scope and rule path of rules that cover a folder.
+pub fn list(paths: &[String], trees: &[(String, String)]) -> Result<Listing> {
     if paths.is_empty() {
         return Ok(Listing::default());
     }
@@ -281,7 +317,8 @@ pub fn list(paths: &[String]) -> Result<Listing> {
                 continue;
             }
             let candidate = before == 0 && targets.iter().any(|p| name(p) == exe);
-            if !candidate && !found.contains_key(parent) {
+            let tree = before == 0 && !trees.is_empty() && *pid > 4;
+            if !candidate && !tree && !found.contains_key(parent) {
                 continue;
             }
             let image = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) }
@@ -296,7 +333,8 @@ pub fn list(paths: &[String]) -> Result<Listing> {
                     continue;
                 }
             };
-            let protected = targets.contains(&path.to_lowercase());
+            let key = path.to_lowercase();
+            let protected = targets.contains(&key) || rule(trees, &key).is_some();
             if protected || found.get(parent).is_some_and(|p| p.created <= created) {
                 found.insert(
                     *pid,
@@ -318,6 +356,11 @@ pub fn list(paths: &[String]) -> Result<Listing> {
         rows: found.into_values().collect(),
         unreadable: unreadable.into_iter().collect(),
     })
+}
+
+fn rule<'a>(trees: &'a [(String, String)], key: &str) -> Option<&'a String> {
+    let (_, root) = trees.iter().find(|(scope, _)| key.starts_with(scope))?;
+    Some(root)
 }
 
 // A PID that vanished after the snapshot is no longer running. Any other
@@ -359,7 +402,11 @@ impl ProcessGroup {
 
 /// Shared helpers appear under their actual running application. Fall back
 /// to the saved group for standalone launches or after a parent exits.
-pub fn monitor(processes: Vec<Process>, families: &Families) -> Vec<ProcessGroup> {
+pub fn monitor(
+    processes: Vec<Process>,
+    families: &Families,
+    trees: &[(String, String)],
+) -> Vec<ProcessGroup> {
     let mut owners = HashMap::new();
     for (root, members) in families {
         for member in members {
@@ -377,7 +424,10 @@ pub fn monitor(processes: Vec<Process>, families: &Families) -> Vec<ProcessGroup
         // Bound the walk even for a malformed snapshot with equal creation times.
         for _ in 0..processes.len() {
             if owner.protected {
-                let key = owner.path.to_lowercase();
+                let mut key = owner.path.to_lowercase();
+                if let Some(root) = rule(trees, &key) {
+                    key.clone_from(root);
+                }
                 if let Some(saved) = owners.get(&key) {
                     group.get_or_insert_with(|| saved.clone());
                 } else {
@@ -408,7 +458,16 @@ pub fn monitor(processes: Vec<Process>, families: &Families) -> Vec<ProcessGroup
                     && by_pid
                         .get(&p.parent)
                         .is_some_and(|a| a.created <= p.created && a.path.to_lowercase() == image);
-                (!p.protected, image != key, same_parent, p.created, p.pid)
+                // After an update the main program has the same name elsewhere.
+                let other = name(&image) != name(&key);
+                (
+                    !p.protected,
+                    image != key,
+                    other,
+                    same_parent,
+                    p.created,
+                    p.pid,
+                )
             });
             let mut rows = rows.into_iter().cloned();
             ProcessGroup {

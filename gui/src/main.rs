@@ -3,6 +3,7 @@ mod app_icon;
 mod batch;
 mod children;
 mod control;
+mod coverage;
 mod desktop;
 mod dialogs;
 mod hero;
@@ -41,6 +42,7 @@ enum Dialog {
     End(process::Process),
     Children(children::Children),
     Loopback(loopback::Edit),
+    Coverage(coverage::Edit),
     Details(String),
 }
 #[derive(Default)]
