@@ -24,10 +24,16 @@ jobs:
         os: [windows-2022, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      # The only hosted Windows 11 runs on ARM. It emulates our x64 programs,
+      # the filters are evaluated by its own kernel.
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
       - name: Unit tests
-        run: cargo test --locked --workspace
+        run: |
+          rustup target add $env:CARGO_BUILD_TARGET
+          cargo test --locked --workspace
       - name: Rules and rollback in BFE
         env:
           TL_TEST_DENY_ONLY: '1'
@@ -42,7 +48,7 @@ jobs:
         run: |
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
-          .\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
+          .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
   package:
     name: Checks and installer
     runs-on: windows-2025

@@ -29,7 +29,7 @@
 
 ## 程序更新
 
-GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11 ARM64 上自动执行以下检查。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
+GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11（ARM64 主机，x64 程序）上自动执行以下检查。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
 
 - 更新前后的版本、新增的子程序、大小写和目录联接等不同写法，首个连接均被阻断。相邻目录和名称相近的目录不受影响。
 - 授权只在所选网卡上放行，撤销后恢复阻断。停止和重启服务期间保持阻断。
