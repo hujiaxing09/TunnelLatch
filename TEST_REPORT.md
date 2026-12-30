@@ -29,12 +29,12 @@
 
 ## 程序更新
 
-GitHub Actions 的 `Windows` 工作流在 Windows Server 2022 和 2025 上自动执行以下检查。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
+GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11 ARM64 上自动执行以下检查。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
 
 - 更新前后的版本、新增的子程序、大小写和目录联接等不同写法，首个连接均被阻断。相邻目录和名称相近的目录不受影响。
 - 授权只在所选网卡上放行，撤销后恢复阻断。停止和重启服务期间保持阻断。
 - 以 LocalSystem 运行的服务在旧实例退出后结束等待，并在等待时列出进程名和 PID。
-- MSIX 包从版本 1 更新到版本 2 后，首个连接被阻断。
+- MSIX 包从版本 1 更新到版本 2 后，首个连接被阻断。名称以它开头的另一个包不受影响。其他发布者的同名包同样被阻断，这是包名目录匹配的已知范围。
 
 以下仍需在实机上检查。
 

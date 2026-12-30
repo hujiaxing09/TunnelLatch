@@ -4,6 +4,9 @@ use super::*;
 use crate::style::*;
 use tunnellatch::scope;
 
+/// This compares folder names, not the signed identity of a package.
+const PACKAGE: &str = "按包名匹配 WindowsApps 下的目录，对所有用户生效，包括同一包中的其他程序和以后更新的版本。只核对包名，不区分发布者，其他发布者的同名包也会受限。包外的更新器和子程序仍需单独添加。";
+
 pub struct Edit {
     pub path: String,
     /// Offered folders, the recommended one first. The exact path comes last.
@@ -75,7 +78,7 @@ impl Edit {
             let scope = self.scopes.get(i);
             let title = match scope {
                 None => "仅此 EXE 文件",
-                Some(s) if scope::package(&self.path).as_ref() == Some(s) => "此应用包的所有版本",
+                Some(s) if scope::package(&self.path).as_ref() == Some(s) => "MSIX 包名目录",
                 Some(s) if s.ends_with('\\') && i > 0 => "更大范围的目录",
                 Some(s) if s.ends_with('\\') => "整个安装目录",
                 Some(_) => "所有版本的目录",
@@ -127,9 +130,13 @@ impl Edit {
             ));
             return;
         };
+        let package = scope::package(&self.path).as_ref() == Some(scope);
         ui.add(note(
-            "目录内的所有程序，包括以后更新出现的版本，都只能通过所选网卡联网。目录外的程序仍需单独添加。请确认目录内没有隧道客户端。"
-                .into(),
+            if package {
+                PACKAGE.into()
+            } else {
+                "目录内的所有程序，包括以后更新出现的版本，都只能通过所选网卡联网。目录外的程序仍需单独添加。请确认目录内没有隧道客户端。".into()
+            },
             c.fg,
         ));
         let merged: Vec<_> = self

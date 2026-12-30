@@ -17,7 +17,7 @@
 - **首包**　比较由内核在分类时完成，服务不监视目录，也不枚举文件。开机、持久和动态规则使用同一条件。
 - **前缀来源**　从登记 EXE 的 App ID 截去范围之后的部分，并核对两者一致。复核时由盘符当前的设备名重新计算。登记的 EXE 被更新删除不影响授权。目录消失、被重定向或磁盘标识改变时撤销授权。磁盘标识改变时同时拒绝新旧两个位置。
 - **范围限制**　多个程序共用的目录、Windows 目录和 TunnelLatch 自身所在目录会被拒绝。一条规则的范围内不得有其他规则，否则一条规则可能放行另一条正在等待的程序。扩大范围时合并其中的规则，并重新等待目录内所有旧实例退出。
-- **MSIX**　范围为 `WindowsApps\包名_`。这些目录只能由系统创建。没有使用 [FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-)，因为内部版本 20348 的 WFP 没有这个条件，而且它无法覆盖同一包中不带包身份运行的程序。按路径匹配也不需要读取其他进程的令牌。
+- **MSIX 包名目录**　范围为 `WindowsApps\包名_`。这些目录只能由系统创建。包名不含下划线，所以 `Vendor.Tool2_` 不会命中 `Vendor.Tool_`。目录名末尾的发布者 ID 位于版本号之后，不能写入同一个区间。同一字段的多个条件按“或”组合，也不能再叠加一个后缀条件。因此规则不区分发布者，这不等于包族身份匹配。同名包只会被多限制，不会获得更宽的权限。没有使用 [FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-)，因为内部版本 20348 的 WFP 没有这个条件，而且它无法覆盖同一包中不带包身份运行的程序。按路径匹配也不需要读取其他进程的令牌。
 - **没有采用的方案**　[AppId Tagging](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/AppIdTagging/design-create-appid-tagging-policies) 依赖独立部署的签名策略，标记缺失时没有同范围的兜底。监视目录后再补规则有时间差，不能保护首个连接。
 
 `lab\Test-Updates.ps1` 和 GitHub Actions 在一次性的 Windows 主机上用真实 EXE、MSIX 包和连接验证以上行为。托管主机不能重启，冷启动阶段仍需按[实验室说明](lab/README.md)单独验证。

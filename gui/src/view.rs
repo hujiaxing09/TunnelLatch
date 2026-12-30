@@ -772,7 +772,7 @@ impl Panel {
                 active && live && !waiting && !unconfirmed && !package,
             )
             .on_hover_text(match status {
-                _ if package => "应用包由系统启动，请从开始菜单打开".into(),
+                _ if package => "MSIX 应用由系统启动，请从开始菜单打开".into(),
                 _ if !live => locked.unwrap_or_default().to_owned(),
                 _ if unconfirmed => format!("暂不能启动\n{}", s.identity_issue),
                 _ if waiting => format!(
