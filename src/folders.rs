@@ -155,8 +155,13 @@ fn collect(found: &mut Found) -> Result<()> {
     {
         found.expand(text, common);
     }
-    for text in values(machine, SHELL)?.unwrap_or_default().values() {
-        found.expand(text, common);
+    // A location for all users can still be a different one for each of them.
+    let (shared, each): (Vec<_>, Vec<_>) = values(machine, SHELL)?
+        .unwrap_or_default()
+        .into_values()
+        .partition(|text| expand(text, common).is_some());
+    for text in shared {
+        found.expand(&text, common);
     }
     let environment = values(machine, MACHINE)?.unwrap_or_default();
     for name in VARIABLES {
@@ -178,6 +183,12 @@ fn collect(found: &mut Found) -> Result<()> {
         };
         for folder in USUAL {
             found.add(&format!(r"{profile}\{folder}"));
+        }
+        for text in &each {
+            found.expand(text, |name| match name {
+                "userprofile" => Some(profile.clone()),
+                _ => common(name),
+            });
         }
         profiles.insert(sid, profile);
     }
