@@ -20,6 +20,15 @@ pub enum Subject {
     /// Every image below one folder, present now or created by a later update.
     Tree(Vec<u8>),
 }
+impl Subject {
+    /// The same decision as the filter makes for this App ID.
+    pub(crate) fn covers(&self, id: &[u8]) -> bool {
+        match self {
+            Self::Path(path) => path == id,
+            Self::Tree(tree) => id.starts_with(tree),
+        }
+    }
+}
 
 /// App IDs compare bytewise, so all IDs that start with `tree` lie between it
 /// and the same bytes followed by 0xFF. The padding is longer than a file name
@@ -145,11 +154,21 @@ fn owned<T>(p: *mut T) -> Result<Owned<T>> {
 /// The kernel compares App IDs in lowercase, folded with its own table.
 /// FwpmGetAppIdFromFileName0 only folds ASCII letters, so without this a rule
 /// for `Ö.exe` never matches.
-pub(crate) fn fold(id: impl IntoIterator<Item = u16>) -> Vec<u8> {
+fn down(unit: u16) -> u16 {
     windows::core::link!("ntdll.dll" "system" fn RtlDowncaseUnicodeChar(source: u16) -> u16);
-    id.into_iter()
-        .flat_map(|c| unsafe { RtlDowncaseUnicodeChar(c) }.to_le_bytes())
-        .collect()
+    unsafe { RtlDowncaseUnicodeChar(unit) }
+}
+pub(crate) fn fold(id: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    id.into_iter().flat_map(|c| down(c).to_le_bytes()).collect()
+}
+/// `fold` for text. Two paths are the same to a filter exactly if these are
+/// equal. `str::to_lowercase` differs, it knows `İ`, `ẞ` and the final `Σ`.
+pub fn lower(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
+    let units: Vec<_> = path.encode_utf16().map(down).collect();
+    String::from_utf16_lossy(&units)
 }
 
 pub fn app_id(path: &str) -> Result<Vec<u8>> {
@@ -1224,6 +1243,9 @@ mod tests {
     fn connector() {
         use std::net::{TcpStream, UdpSocket};
         let target = std::env::var("TL_CONNECT").unwrap();
+        if std::env::var_os("TL_WAIT").is_some() {
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+        }
         let (kind, addr) = target.split_once(' ').unwrap();
         let addr: std::net::SocketAddr = addr.parse().unwrap();
         let wait = std::time::Duration::from_secs(3);
@@ -1365,6 +1387,76 @@ mod tests {
         let lease = authorize_loopback(&ids, &scopes, &none)?;
         expect(&new, [41, 41, 40, 41], "loopback");
         drop(lease);
+
+        // The filter knows a running process by the name it started with, and
+        // so must the wait for old instances. Updaters rename running files.
+        for (from, to) in [
+            (r"Ünï 更新\app-3.0\in.exe", "out.exe"),
+            ("free.exe", r"Ünï 更新\app-3.0\free.exe"),
+        ] {
+            let from = image(from);
+            let started = app_id(&from)?;
+            let mut child = Command::new(&from)
+                .args(["--ignored", "--exact", "wfp::tests::connector"])
+                .env("TL_CONNECT", &local)
+                .env("TL_WAIT", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()?;
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            fs::rename(&from, root.join(to))?;
+            let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
+            let origin = crate::process::origin(handle);
+            assert_eq!(crate::process::origin_of(child.id()), origin);
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"\n")?;
+            let code = child.wait()?.code();
+            println!("renamed to {to} while running: {code:?}");
+            assert_eq!(origin, Some(started));
+            let denied = ids[0].covers(&origin.unwrap());
+            assert_eq!(code, Some(if denied { 41 } else { 40 }), "{to}");
+        }
+        // Without access to them, every process still has to have a known name.
+        let unknown: Vec<_> = crate::process::snapshot()?
+            .into_iter()
+            .filter(|(pid, ..)| *pid > 4)
+            .map(|(pid, _, exe)| (pid, exe, crate::process::origin_of(pid)))
+            .filter(|(.., id)| id.as_ref().is_none_or(Vec::is_empty))
+            .collect();
+        println!("processes without an image name: {unknown:?}");
+        // Names that Rust and Windows fold differently. For every spelling the
+        // service has to come to the same result as the kernel.
+        for (i, name) in [
+            "ΟΔΟΣ",
+            "İstanbul",
+            "STRAẞE",
+            "\u{212a}elvin",
+            "ȺȾ",
+            "Ꭰ",
+            "ǅ",
+            "Ⅷ",
+            "Ａ",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let exe = image(&format!(r"{i}\{name}\1.0\tool.exe"));
+            let scope = exe.strip_suffix(r"1.0\tool.exe").unwrap();
+            let rule = Subject::Tree(crate::scope::tree(&app_id(&exe)?, &exe, scope)?);
+            replace_base(std::slice::from_ref(&rule))?;
+            let mut names = vec![name.to_owned(), name.to_lowercase(), name.to_uppercase()];
+            names.push(lower(name));
+            for other in names {
+                let exe = image(&format!(r"{i}\{other}\1.0\tool.exe"));
+                // Another spelling can still open the folder that exists.
+                let real = fs::canonicalize(&exe)?;
+                let real = real.to_str().unwrap().trim_start_matches(r"\\?\");
+                let inside = crate::scope::contains(scope, real);
+                assert_eq!(rule.covers(&app_id(real)?), inside, "{name} {other}");
+                let code = run(&exe, &local);
+                println!("{name} {other}: covered {inside}, result {code}");
+                assert_eq!(code, if inside { 41 } else { 40 }, "{name} {other}");
+            }
+        }
 
         // An exact rule is not enough, which is why a folder can be chosen.
         replace_base(&[Subject::Path(app_id(&old)?)])?;

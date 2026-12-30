@@ -1,3 +1,4 @@
+use crate::wfp::{fold, lower};
 use anyhow::Result;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -117,7 +118,7 @@ pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
-        let exe = String::from_utf16_lossy(&entry.szExeFile[..n]).to_lowercase();
+        let exe = lower(&String::from_utf16_lossy(&entry.szExeFile[..n]));
         entries.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
         if let Err(e) = unsafe { Process32NextW(snap.0, &mut entry) } {
             if e.code() != ERROR_NO_MORE_FILES.to_hresult() {
@@ -132,7 +133,11 @@ pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
 enum Image {
     Gone,
     Unreadable,
-    Known(String, u64),
+    Known {
+        path: String,
+        origin: Vec<u8>,
+        created: u64,
+    },
 }
 
 fn image(pid: u32) -> Image {
@@ -141,8 +146,14 @@ fn image(pid: u32) -> Image {
         Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Image::Gone,
         Err(_) => return Image::Unreadable,
     };
-    if let Ok((path, created)) = identity(handle.0) {
-        return Image::Known(path, created);
+    if let Ok((path, created)) = identity(handle.0)
+        && let Some(origin) = origin(handle.0)
+    {
+        return Image::Known {
+            path,
+            origin,
+            created,
+        };
     }
     // An open handle elsewhere keeps the object, not its sockets.
     let mut code = 0;
@@ -150,6 +161,59 @@ fn image(pid: u32) -> Image {
         Ok(()) if code != STILL_ACTIVE.0 as u32 => Image::Gone,
         _ => Image::Unreadable,
     }
+}
+
+/// The App ID a process started with. An updater can rename or replace the
+/// file of a running program, which changes the path of `identity`, not this.
+pub(crate) fn origin(handle: HANDLE) -> Option<Vec<u8>> {
+    let mut buf = vec![0u16; 32768];
+    let mut n = buf.len() as u32;
+    let name = PWSTR(buf.as_mut_ptr());
+    unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_NATIVE, name, &mut n) }.ok()?;
+    (n > 0).then(|| with_end(&buf[..n as usize]))
+}
+
+fn with_end(name: &[u16]) -> Vec<u8> {
+    fold(name.iter().copied().chain([0]))
+}
+
+/// The same for a process that cannot be opened. Windows does not document
+/// this call, without an answer the process counts as an old instance. Empty
+/// for a process that has no image file, such as `Registry`.
+pub(crate) fn origin_of(pid: u32) -> Option<Vec<u8>> {
+    #[repr(C)]
+    struct ProcessIdInformation {
+        pid: usize,
+        name: UNICODE_STRING,
+    }
+    windows::core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: i32, info: *mut core::ffi::c_void, size: u32, used: *mut u32) -> NTSTATUS);
+    const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
+    let mut buf = vec![0u16; 32767];
+    let mut info = ProcessIdInformation {
+        pid: pid as usize,
+        name: UNICODE_STRING {
+            Length: 0,
+            MaximumLength: (buf.len() * 2) as u16,
+            Buffer: PWSTR(buf.as_mut_ptr()),
+        },
+    };
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    let units = buf.get(..info.name.Length as usize / 2)?;
+    if status.is_err() {
+        return None;
+    }
+    Some(if units.is_empty() {
+        Vec::new()
+    } else {
+        with_end(units)
+    })
 }
 
 #[derive(Default)]
@@ -166,7 +230,10 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
     let watched: Vec<_> = apps
         .iter()
         .enumerate()
-        .filter_map(|(i, app)| Some((i, app, app.blocked_at.filter(|&t| t != 0)?)))
+        .filter_map(|(i, app)| {
+            let since = app.blocked_at.filter(|&t| t != 0)?;
+            Some((i, app, app.subject(), since))
+        })
         .collect();
     let mut result = Waiting::default();
     if watched.is_empty() {
@@ -175,30 +242,26 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
     let entries = snapshot()?;
     let mut images = HashMap::new();
     let mut holding = BTreeMap::new();
-    for (index, app, since) in watched {
-        let key = app.path.to_lowercase();
-        let mut files = None;
+    for (index, app, subject, since) in watched {
+        let key = lower(&app.path);
         for (pid, _, exe) in entries.iter().filter(|(pid, ..)| *pid > 4) {
             if app.scope.is_none() && name(&key) != exe {
                 continue;
             }
+            // The files that exist now say nothing about what is still running.
+            // Only a process whose own image is known to be another one, or to
+            // be younger than the rule, does not hold it up.
             let readable = match images.entry(*pid).or_insert_with(|| image(*pid)) {
                 Image::Gone => continue,
-                Image::Known(path, created) if *created <= since && app.covers(path) => true,
-                Image::Known(..) => continue,
-                // An unreadable candidate of the same name must not unlock the
-                // rule. An unrelated system process must not lock it forever.
-                Image::Unreadable => {
-                    if let Some(scope) = &app.scope
-                        && files
-                            .get_or_insert_with(|| crate::scope::files(scope))
-                            .as_ref()
-                            .is_some_and(|names| !names.contains(exe))
-                    {
-                        continue;
-                    }
-                    false
+                Image::Known { created, .. } if *created > since => continue,
+                Image::Known { path, origin, .. } if app.covers(path) || subject.covers(origin) => {
+                    true
                 }
+                Image::Known { .. } => continue,
+                Image::Unreadable if origin_of(*pid).is_some_and(|id| !subject.covers(&id)) => {
+                    continue;
+                }
+                Image::Unreadable => false,
             };
             if result.apps.last() != Some(&index) {
                 result.apps.push(index);
@@ -235,13 +298,11 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
 // Match directory boundaries, not just EXE names. Keep third-party Store apps
 // and browsers such as Edge while skipping Windows' packaged UI and hosts.
 pub fn windows_root() -> String {
-    std::env::var("SystemRoot")
-        .unwrap_or_else(|_| r"C:\Windows".into())
-        .to_lowercase()
+    lower(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
 }
 
 pub fn system_app(path: &str, windows: &str) -> bool {
-    let path = path.to_lowercase();
+    let path = lower(path);
     if Path::new(&path).starts_with(windows) {
         return true;
     }
@@ -309,7 +370,7 @@ pub fn list(paths: &[String], trees: &[(String, String)]) -> Result<Listing> {
     let mut unreadable = std::collections::BTreeSet::new();
     // Match full paths first. Follow only children whose parent predates them.
     let mut found = HashMap::<u32, Process>::new();
-    let targets: Vec<_> = paths.iter().map(|s| s.to_lowercase()).collect();
+    let targets: Vec<_> = paths.iter().map(|s| lower(s)).collect();
     loop {
         let before = found.len();
         for (pid, parent, exe) in &entries {
@@ -333,7 +394,7 @@ pub fn list(paths: &[String], trees: &[(String, String)]) -> Result<Listing> {
                     continue;
                 }
             };
-            let key = path.to_lowercase();
+            let key = lower(&path);
             let protected = targets.contains(&key) || rule(trees, &key).is_some();
             if protected || found.get(parent).is_some_and(|p| p.created <= created) {
                 found.insert(
@@ -394,7 +455,7 @@ impl ProcessGroup {
         let mut seen = std::collections::HashSet::new();
         self.others
             .iter()
-            .filter(|p| !p.protected && seen.insert(p.path.to_lowercase()))
+            .filter(|p| !p.protected && seen.insert(lower(&p.path)))
             .map(|p| p.path.as_str())
             .collect()
     }
@@ -410,7 +471,7 @@ pub fn monitor(
     let mut owners = HashMap::new();
     for (root, members) in families {
         for member in members {
-            owners.insert(member.to_lowercase(), root.to_lowercase());
+            owners.insert(lower(member), lower(root));
         }
     }
     let mut by_pid = HashMap::new();
@@ -424,7 +485,7 @@ pub fn monitor(
         // Bound the walk even for a malformed snapshot with equal creation times.
         for _ in 0..processes.len() {
             if owner.protected {
-                let mut key = owner.path.to_lowercase();
+                let mut key = lower(&owner.path);
                 if let Some(root) = rule(trees, &key) {
                     key.clone_from(root);
                 }
@@ -453,11 +514,11 @@ pub fn monitor(
             // Prefer a root instance. Creation time and PID break ties between
             // independent launches or surviving instances whose parents exited.
             rows.sort_by_cached_key(|p| {
-                let image = p.path.to_lowercase();
+                let image = lower(&p.path);
                 let same_parent = p.protected
                     && by_pid
                         .get(&p.parent)
-                        .is_some_and(|a| a.created <= p.created && a.path.to_lowercase() == image);
+                        .is_some_and(|a| a.created <= p.created && lower(&a.path) == image);
                 // After an update the main program has the same name elsewhere.
                 let other = name(&image) != name(&key);
                 (

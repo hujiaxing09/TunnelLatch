@@ -5,16 +5,29 @@
 //! the leading bytes of the App ID itself, so a version that did not exist when
 //! the rule was made is already covered on its first packet. Nothing watches
 //! the folder.
+use crate::wfp::lower;
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::HashSet,
     fs::DirEntry,
     path::{Path, PathBuf},
 };
 use windows::{Win32::Storage::FileSystem::QueryDosDeviceW, core::HSTRING};
 
 pub fn contains(scope: &str, path: &str) -> bool {
-    path.to_lowercase().starts_with(&scope.to_lowercase())
+    lower(path).starts_with(&lower(scope))
+}
+
+/// Split `path` after the part that `scope` covers. Folding keeps the number
+/// of UTF-16 units, but not of the UTF-8 bytes that index a string.
+pub(crate) fn split<'a>(scope: &str, path: &'a str) -> Option<(&'a str, &'a str)> {
+    let units = scope.encode_utf16().count();
+    let mut n = 0;
+    let (at, _) = path.char_indices().find(|(_, c)| {
+        let here = n;
+        n += c.len_utf16();
+        here == units
+    })?;
+    contains(scope, path).then(|| path.split_at(at))
 }
 
 /// `C:\Apps\Editor\*`, as shown to the user.
@@ -28,11 +41,7 @@ fn device_text(s: &str) -> Vec<u8> {
 
 /// Cut the App ID of `path` down to the part that `scope` covers.
 pub(crate) fn tree(id: &[u8], path: &str, scope: &str) -> Result<Vec<u8>> {
-    ensure!(contains(scope, path), "程序不在所选目录中");
-    let rest = path
-        .get(scope.len()..)
-        .filter(|rest| !rest.is_empty())
-        .context("程序不在所选目录中")?;
+    let (_, rest) = split(scope, path).context("程序不在所选目录中")?;
     let mut tail = device_text(rest);
     tail.extend([0, 0]);
     let tree = id
@@ -56,10 +65,7 @@ pub(crate) fn current(scope: &str) -> Result<Vec<u8>> {
     let real = real.to_str().context("目录名不是有效的 Unicode")?;
     let real = real.strip_prefix(r"\\?\").unwrap_or(real);
     let real = format!("{}\\", real.trim_end_matches('\\'));
-    ensure!(
-        real.to_lowercase() == folder.to_lowercase(),
-        "{folder} 已重定向到 {real}"
-    );
+    ensure!(lower(&real) == lower(&folder), "{folder} 已重定向到 {real}");
 
     let mut buf = [0u16; 1024];
     let n = unsafe { QueryDosDeviceW(&HSTRING::from(&scope[..2]), Some(&mut buf)) };
@@ -74,15 +80,22 @@ pub(crate) fn current(scope: &str) -> Result<Vec<u8>> {
 /// system can create them. This also covers the package's programs that run
 /// without its identity, and Windows versions without a WFP package condition.
 pub fn package(path: &str) -> Option<String> {
-    let start = path.to_lowercase().find(r"\windowsapps\")? + r"\windowsapps\".len();
+    let mut start = 0;
+    for part in path.split('\\') {
+        start += part.len() + 1;
+        if part.eq_ignore_ascii_case("WindowsApps") {
+            break;
+        }
+    }
     let folder = path.get(start..)?.split_once('\\')?.0;
     let parts: Vec<_> = folder.split('_').collect();
     (parts.len() == 5 && parts[0].len() >= 3 && parts[4].len() == 13)
         .then(|| path[..start + parts[0].len() + 1].to_owned())
 }
 
-/// Refuse folders shared by unrelated programs. A rule for one of them would
-/// cut or redirect far more than the application that was chosen.
+/// Refuse everything that is not one program's own location. A rule for a
+/// shared folder would cut or redirect far more than the chosen application.
+/// The service relies on this alone, whatever its client offered.
 pub fn check(scope: &str, path: &str) -> Result<()> {
     ensure!(
         scope.len() > 3
@@ -97,22 +110,59 @@ pub fn check(scope: &str, path: &str) -> Result<()> {
     if package(path).as_deref() == Some(scope) {
         return Ok(());
     }
-    let lower = scope.to_lowercase();
-    let mut parts: Vec<&str> = lower[3..].split('\\').collect();
-    let stem = parts.pop().unwrap_or_default();
+    // The text after the last separator is no folder of its own. It is only
+    // accepted as the name that all versions of this program's folder share.
+    let (above, stem) = scope.rsplit_once('\\').context("目录无效")?;
+    let folder = path[above.len() + 1..].split_once('\\');
     ensure!(
-        stem.is_empty() || stem.trim().chars().count() >= 3,
-        "目录名前缀过短"
+        stem.is_empty() || folder.is_some_and(|(name, _)| siblings(name) == Some(stem)),
+        "只能选择完整的目录，或仅版本号不同的同名目录"
     );
-    let own = parts.len() + usize::from(!stem.is_empty());
+    let folded = lower(&scope[3..]);
+    let mut parts: Vec<&str> = folded.split('\\').collect();
+    let stem = parts.pop().unwrap_or_default();
+    // `Common 2.0` must not take `Common Files` with it.
+    let stem = stem.trim_end_matches([' ', '-', '_', '.']);
+    let shared = if stem.is_empty() {
+        common(&parts) >= parts.len()
+    } else {
+        ensure!(stem.chars().count() >= 3, "目录名前缀过短");
+        let above = parts.len();
+        SHARED
+            .into_iter()
+            .filter(|name| name.starts_with(stem))
+            .chain([stem])
+            .any(|name| {
+                parts.truncate(above);
+                parts.push(name);
+                common(&parts) > above
+            })
+    };
     ensure!(
-        !Path::new(&lower).starts_with(crate::process::windows_root())
-            && !parts.contains(&"windowsapps")
-            && common(&parts) < own,
+        !shared
+            && !folded.split('\\').any(|part| part == "windowsapps")
+            && !Path::new(&lower(scope)).starts_with(crate::process::windows_root())
+            && !system_folders().any(|dir| contains(scope, &dir)),
         "{} 由多个程序共用，范围过大",
         label(scope)
     );
     Ok(())
+}
+
+/// Where Windows keeps its shared folders on this computer, in case they were
+/// moved to a place that `common` does not know.
+fn system_folders() -> impl Iterator<Item = String> {
+    [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+        "PUBLIC",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .map(|dir| format!("{}\\", dir.trim_end_matches('\\')))
 }
 
 /// The service must not depend on a rule about its own folder.
@@ -121,21 +171,11 @@ pub(crate) fn contains_self(scope: &str) -> bool {
         .is_ok_and(|exe| contains(scope, exe.to_string_lossy().trim_start_matches(r"\\?\")))
 }
 
-/// Lowercase names of the files that could be running from this scope. None if
-/// they cannot be listed completely.
-pub(crate) fn files(scope: &str) -> Option<HashSet<String>> {
-    let mut names = HashSet::new();
-    walk(scope, |name, _| {
-        names.insert(name);
-    })?;
-    Some(names)
-}
-
 /// The most recent version of an image that an update has moved.
 pub fn latest(scope: &str, name: &str) -> Option<PathBuf> {
     let mut found = None;
     walk(scope, |file, entry| {
-        if file == name.to_lowercase()
+        if file == lower(name)
             && let Ok(time) = entry.metadata().and_then(|m| m.modified())
         {
             let item = (time, entry.path());
@@ -148,7 +188,7 @@ pub fn latest(scope: &str, name: &str) -> Option<PathBuf> {
 /// None unless every file was visited.
 fn walk(scope: &str, mut visit: impl FnMut(String, &DirEntry)) -> Option<()> {
     let (folder, stem) = scope.rsplit_once('\\')?;
-    let stem = stem.to_lowercase();
+    let stem = lower(stem);
     let mut folders = vec![(format!("{folder}\\").into(), true)];
     let mut left = 50_000;
     while let Some((dir, top)) = folders.pop() {
@@ -158,7 +198,7 @@ fn walk(scope: &str, mut visit: impl FnMut(String, &DirEntry)) -> Option<()> {
                 return None;
             }
             let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let name = lower(&entry.file_name().to_string_lossy());
             if top && !name.starts_with(&stem) {
                 continue;
             }
@@ -174,14 +214,66 @@ fn walk(scope: &str, mut visit: impl FnMut(String, &DirEntry)) -> Option<()> {
     Some(())
 }
 
+/// Last components of the folders that `common` counts, apart from user names.
+const SHARED: [&str; 39] = [
+    "windows",
+    "windowsapps",
+    "modifiablewindowsapps",
+    "program files",
+    "program files (x86)",
+    "program files (arm)",
+    "programdata",
+    "common files",
+    "microsoft",
+    "google",
+    "adobe",
+    "package cache",
+    "packages",
+    "users",
+    "appdata",
+    "local",
+    "locallow",
+    "roaming",
+    "programs",
+    "temp",
+    "desktop",
+    "documents",
+    "downloads",
+    "onedrive",
+    "pictures",
+    "videos",
+    "music",
+    "scoop",
+    "apps",
+    "app",
+    "software",
+    "tools",
+    "games",
+    "软件",
+    "程序",
+    "工具",
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+];
+
 /// How many leading components are common folders rather than one program's.
 fn common(parts: &[&str]) -> usize {
     let at = |i: usize| parts.get(i).copied().unwrap_or_default();
     match at(0) {
-        "program files" | "program files (x86)" | "programdata" => match at(1) {
-            "common files" | "microsoft" | "google" | "adobe" => 2,
-            _ => 1,
-        },
+        "program files" | "program files (x86)" | "program files (arm)" | "programdata" => {
+            match at(1) {
+                "common files"
+                | "microsoft"
+                | "google"
+                | "adobe"
+                | "windowsapps"
+                | "modifiablewindowsapps"
+                | "package cache"
+                | "packages" => 2,
+                _ => 1,
+            }
+        }
         "users" => match at(2) {
             "appdata" => match at(4) {
                 "programs" | "microsoft" | "google" | "adobe" | "packages" | "temp" => 5,
@@ -195,7 +287,9 @@ fn common(parts: &[&str]) -> usize {
         "apps" | "app" | "programs" | "software" | "tools" | "games" | "软件" | "程序" | "工具" => {
             1
         }
-        "$recycle.bin" | "system volume information" | "recovery" => usize::MAX,
+        "windows" | "windowsapps" | "$recycle.bin" | "system volume information" | "recovery" => {
+            usize::MAX
+        }
         _ => 0,
     }
 }
@@ -218,8 +312,14 @@ fn versioned(name: &str) -> Option<usize> {
     })
 }
 
+/// The part of a folder name that side by side versions have in common.
+fn siblings(name: &str) -> Option<&str> {
+    let n = versioned(name).filter(|_| !generic(name))?;
+    Some(&name[..n])
+}
+
 fn generic(name: &str) -> bool {
-    let name = name.to_lowercase();
+    let name = lower(name);
     if let Some(n) = versioned(&name) {
         return matches!(
             name[..n].trim_end_matches(['-', '_', ' ', '.']),
@@ -278,9 +378,9 @@ pub fn choices(path: &str) -> Vec<String> {
         };
         // Side by side versions share only the start of their names. That is
         // about the program's own folder, not about one further up.
-        let siblings = versioned(name)
-            .filter(|_| !named && !generic(name))
-            .map(|n| format!("{above}\\{}", &name[..n]));
+        let siblings = siblings(name)
+            .filter(|_| !named)
+            .map(|stem| format!("{above}\\{stem}"));
         let siblings = siblings.is_some_and(|scope| offer(scope, true));
         named |= siblings || !generic(name);
         offer(format!("{parent}\\"), named && !siblings);
@@ -376,6 +476,94 @@ mod tests {
         // The separator keeps a neighbour with a longer name out.
         assert!(!contains(r"C:\Apps\Editor\", r"C:\Apps\EditorX\a.exe"));
         assert!(contains(r"C:\Apps\Editor\", r"c:\APPS\editor\2.0\a.exe"));
+    }
+
+    /// The service accepts any text over its pipe, not only what is offered.
+    #[test]
+    fn no_prefix_reaches_a_shared_folder() {
+        for (path, bad) in [
+            (r"C:\Program Files\Editor\e.exe", r"C:\Pro"),
+            (r"C:\Program Files\Editor\e.exe", r"C:\Program"),
+            (r"C:\Program Files\Editor\e.exe", r"C:\Program Files"),
+            (r"C:\Program Files\Editor\e.exe", r"C:\Program Files\Edi"),
+            (r"C:\Program Files\Editor\e.exe", r"C:\Program Files\Editor"),
+            (
+                r"C:\Program Files\Editor\e.exe",
+                r"C:\Program Files\Editor\e",
+            ),
+            (
+                r"C:\Program Files\Common 2.0\e.exe",
+                r"C:\Program Files\Common ",
+            ),
+            (r"C:\Program Files\Win 2.0\e.exe", r"C:\Program Files\Win "),
+            (
+                r"C:\Program Files\Windows3.1\e.exe",
+                r"C:\Program Files\Windows",
+            ),
+            (r"C:\Program Files\微软\e.exe", r"C:\Program Files\微"),
+            (r"C:\Program 2.0\e.exe", r"C:\Program "),
+            (r"C:\Windows3.1\e.exe", r"C:\Windows"),
+            (r"D:\Windows\e.exe", r"D:\Windows\"),
+            (r"C:\Users\li 2.0\e.exe", r"C:\Users\li "),
+            (r"C:\Users\lin 2.0\e.exe", r"C:\Users\lin "),
+            (r"C:\Users\li\AppData 2.0\e.exe", r"C:\Users\li\AppData "),
+            (r"C:\Users\li\Down 2.0\e.exe", r"C:\Users\li\Down "),
+            (
+                r"C:\Users\li\AppData\Local\Program-2.0\e.exe",
+                r"C:\Users\li\AppData\Local\Program-",
+            ),
+            (
+                r"C:\Program Files\WindowsApps\A.B_1.0.0.0_x64__0123456789abc\a.exe",
+                r"C:\Program Files\WindowsApps\",
+            ),
+            (
+                r"C:\Program Files\WindowsApps\A.B_1.0.0.0_x64__0123456789abc\a.exe",
+                r"C:\Program Files\WindowsApps\A.B",
+            ),
+            (
+                r"C:\Program Files\WindowsApps\A.B_1.0.0.0_x64__0123456789abc\a.exe",
+                r"C:\Program Files\WindowsApps\A.B_1",
+            ),
+        ] {
+            assert!(check(bad, path).is_err(), "{bad}");
+            assert!(!choices(path).iter().any(|s| s == bad), "{bad}");
+        }
+        check(
+            r"C:\Program Files\3D Viewer ",
+            r"C:\Program Files\3D Viewer 5.6.2\Viewer.exe",
+        )
+        .unwrap();
+        // The folders of this computer count wherever they are.
+        for dir in system_folders() {
+            let mut scope = dir.as_str();
+            while let Some((above, _)) = scope.trim_end_matches('\\').rsplit_once('\\') {
+                let path = format!(r"{scope}Editor\e.exe");
+                assert!(check(scope, &path).is_err(), "{scope}");
+                scope = &dir[..=above.len()];
+            }
+        }
+    }
+
+    /// `str::to_lowercase` changes the length of some names and depends on the
+    /// neighbouring letters. The service must decide like the filter.
+    #[test]
+    fn text_and_filter_agree_on_every_letter() {
+        let filter = |scope: &str, path: &str| device_text(path).starts_with(&device_text(scope));
+        for c in ('\u{80}'..='\u{ffff}').chain('\u{10400}'..='\u{10450}') {
+            let scope = format!(r"C:\Apps\Α{c}\");
+            let same = format!(r"{scope}1.0\{c}.exe");
+            assert_eq!(split(&scope, &same).map(|s| s.0), Some(scope.as_str()));
+            for other in [same.to_lowercase(), same.to_uppercase()] {
+                assert_eq!(contains(&scope, &other), filter(&scope, &other), "{other}");
+                if let Some((start, rest)) = split(&scope, &other) {
+                    assert_eq!(device_text(start), device_text(&scope), "{other}");
+                    assert!(rest.starts_with("1.0\\"), "{other}");
+                }
+            }
+        }
+        // The final sigma of `ΟΔΟΣ` has another small letter in Rust.
+        assert!(contains(r"C:\Apps\ΟΔΟΣ\", r"C:\Apps\οδοσ\a.exe"));
+        assert!(!contains(r"C:\Apps\ΟΔΟΣ\", r"C:\Apps\οδος\a.exe"));
     }
 
     #[test]

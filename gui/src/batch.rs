@@ -43,7 +43,7 @@ pub fn submit(command: &str, mut send: impl FnMut(&str) -> Result<String>) -> Re
                         .flat_map(|f| f.values())
                         .any(|members| members
                             .iter()
-                            .any(|p| p.to_lowercase() == path.to_lowercase())),
+                            .any(|p| tunnellatch::wfp::lower(p) == tunnellatch::wfp::lower(path))),
                 "未能核对子程序分组，请刷新并检查保护列表"
             );
         }

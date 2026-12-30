@@ -77,10 +77,15 @@ impl Panel {
     fn prune_icons(&mut self) {
         let mut paths = std::collections::HashSet::new();
         if let Some(policy) = &self.report.policy {
-            paths.extend(policy.paths.iter().map(|p| p.to_lowercase()));
+            paths.extend(policy.paths.iter().map(|p| tunnellatch::wfp::lower(p)));
         }
         for group in self.report.groups.iter().flatten() {
-            paths.extend(group.others.iter().map(|p| p.path.to_lowercase()));
+            paths.extend(
+                group
+                    .others
+                    .iter()
+                    .map(|p| tunnellatch::wfp::lower(&p.path)),
+            );
         }
         self.icons.retain(&paths);
     }

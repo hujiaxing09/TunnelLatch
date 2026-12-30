@@ -241,7 +241,7 @@ fn bulk_add_lists_every_image_and_submits_only_the_checked_ones() {
     let group = &mut panel.report.groups.as_mut().unwrap()[0];
     let mut helper = group.others[0].clone();
     helper.pid += 1;
-    helper.path = helper.path.to_lowercase();
+    helper.path = tunnellatch::wfp::lower(&helper.path);
     group.others.push(helper.clone());
     helper.pid += 1;
     helper.path = r"C:\Other\Renderer.exe".into();
@@ -362,7 +362,7 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     style::fonts(&ctx).unwrap();
     let mut panel = multiple_families();
     let paths = panel.report.policy.as_ref().unwrap().paths.clone();
-    panel.expanded.insert(paths[0].to_lowercase());
+    panel.expanded.insert(tunnellatch::wfp::lower(&paths[0]));
     frame(&ctx, &mut panel, vec![]);
     let first = pos2(674., 475.);
     let second = pos2(674., 558.);

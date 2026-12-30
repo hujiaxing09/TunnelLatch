@@ -45,7 +45,7 @@ fn group(entries: impl IntoIterator<Item = (String, u32, bool)>) -> Vec<RunningA
     let mut groups = HashMap::new();
     for (path, pid, visible) in entries {
         let (app, has_window) = groups
-            .entry(path.to_lowercase())
+            .entry(tunnellatch::wfp::lower(&path))
             .or_insert_with(|| (RunningApp { path, pids: vec![] }, false));
         app.pids.push(pid);
         *has_window |= visible;
@@ -302,7 +302,7 @@ mod tests {
             [(2, true), (3, true), (4, false)]
         );
         let surviving = monitor(rows[1..].to_vec(), &families, &[]);
-        assert_eq!(surviving[0].root, parent.to_lowercase());
+        assert_eq!(surviving[0].root, tunnellatch::wfp::lower(parent));
         assert_eq!(surviving[0].main.pid, 2);
         assert_eq!(surviving[0].unlisted(), 1);
     }

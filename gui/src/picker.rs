@@ -169,7 +169,7 @@ impl Panel {
         let Some(policy) = self.report.policy.as_ref() else {
             return Err("服务未连接，请刷新后重试");
         };
-        let Some(parent) = policy.roots().find(|p| p.to_lowercase() == root) else {
+        let Some(parent) = policy.roots().find(|p| tunnellatch::wfp::lower(p) == root) else {
             return Err("主程序已移除，请刷新后重试");
         };
         if policy.families.is_none() {
@@ -194,7 +194,9 @@ impl Panel {
             return;
         };
         let children = policy.members(path).cloned().unwrap_or_default();
-        self.dialog = Some(Dialog::Loopback(loopback::Edit::new(path, children, mode)));
+        let mut edit = loopback::Edit::new(path, children, mode);
+        edit.scope = policy.scope_of(path).map(str::to_owned);
+        self.dialog = Some(Dialog::Loopback(edit));
     }
 
     pub fn show_picker(&mut self, ctx: &Context, c: Colors, mut picker: Picker) {

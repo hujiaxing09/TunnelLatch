@@ -4,7 +4,7 @@ use crate::{
     pipe,
     process::Families,
     scope,
-    wfp::{self, Subject},
+    wfp::{self, Subject, lower},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ impl App {
     pub fn id(&self) -> &[u8] {
         &self.id
     }
-    fn subject(&self) -> Subject {
+    pub(crate) fn subject(&self) -> Subject {
         match &self.scope {
             // validate() accepted this pair. The exact image is never a grant
             // for more than the user chose, should that ever be missed.
@@ -68,7 +68,7 @@ impl App {
         self.scope
             .as_deref()
             .is_some_and(|s| scope::contains(s, path))
-            || self.path.to_lowercase() == path.to_lowercase()
+            || lower(&self.path) == lower(path)
     }
     /// Problem with the covered folder, and the bytes it has now if they differ.
     fn check_scope(&self, scope: &str) -> Result<(), (String, Option<Subject>)> {
@@ -213,9 +213,9 @@ impl Snapshot {
     }
     /// The rule that applies to an image, by its own path or by its folder.
     fn rule(&self, path: &str) -> Option<usize> {
-        let key = path.to_lowercase();
+        let key = lower(path);
         (0..self.paths.len()).find(|&i| {
-            self.paths[i].to_lowercase() == key
+            lower(&self.paths[i]) == key
                 || self.scope_at(i).is_some_and(|s| scope::contains(s, &key))
         })
     }
@@ -224,7 +224,7 @@ impl Snapshot {
         self.paths
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| Some((self.scope_at(i)?.to_lowercase(), p.to_lowercase())))
+            .filter_map(|(i, p)| Some((lower(self.scope_at(i)?), lower(p))))
             .collect()
     }
     pub fn contains(&self, path: &str) -> bool {
@@ -256,11 +256,10 @@ impl Snapshot {
                 "主程序已移除或分组已变更，请刷新后重试"
             );
         }
-        let mut seen: std::collections::HashSet<_> =
-            self.paths.iter().map(|p| p.to_lowercase()).collect();
+        let mut seen: std::collections::HashSet<_> = self.paths.iter().map(|p| lower(p)).collect();
         request
             .paths
-            .retain(|path| !self.contains(path) && seen.insert(path.to_lowercase()));
+            .retain(|path| !self.contains(path) && seen.insert(lower(path)));
         if request.paths.is_empty() {
             return Ok(());
         }
@@ -466,7 +465,7 @@ impl Config {
                     }
                     if let Some(parent) = request.parent {
                         ensure!(
-                            app.path.to_lowercase() == path.to_lowercase(),
+                            lower(&app.path) == lower(path),
                             "子程序路径已重定向，请核对后重试  {path}"
                         );
                         new.families
@@ -570,11 +569,7 @@ impl Config {
     /// empty scope returns to the exact path.
     fn follow(&self, scope: &str, path: &str) -> Result<Self> {
         let mut new = self.clone();
-        let find = |c: &Self| {
-            c.apps
-                .iter()
-                .position(|a| a.path.to_lowercase() == path.to_lowercase())
-        };
+        let find = |c: &Self| c.apps.iter().position(|a| lower(&a.path) == lower(path));
         if find(&new).is_none() {
             ensure!(!scope.is_empty(), "列表已更新，请刷新后重试");
             new = self.edit(&format!("add {path}"))?;
@@ -582,11 +577,8 @@ impl Config {
         let index = find(&new).context("程序已由其他目录规则保护，或路径已重定向")?;
         let mut app = new.apps[index].clone();
         // A process can report its path in another case than the disk has.
-        let known = app.path.get(..scope.len()).map(str::to_owned);
-        let scope = known
-            .as_deref()
-            .filter(|s| s.to_lowercase() == scope.to_lowercase())
-            .unwrap_or(scope);
+        let path = app.path.clone();
+        let scope = scope::split(scope, &path).map_or(scope, |(known, _)| known);
         if app.scope.as_deref() == Some(scope) {
             return Ok(new);
         }
@@ -602,18 +594,15 @@ impl Config {
         }
         scope::check(scope, &app.path)?;
         ensure!(!scope::contains_self(scope), "此目录包含 TunnelLatch 自身");
-        app.scope = Some(scope.to_owned());
+        let old = app.scope.replace(scope.to_owned());
         // Other images in the folder may be running without any rule so far.
         app.blocked_at = None;
         app.check_scope(scope)
             .map_err(|(e, _)| anyhow::anyhow!(e))?;
         let inside = |path: &str| scope::contains(scope, path);
-        // Never give an image a wider loopback mode than it had.
-        if new
-            .apps
-            .iter()
-            .any(|a| inside(&a.path) && a.loopback != app.loopback)
-        {
+        // Loopback was granted for the images the rule had. More images need a
+        // new decision, only a smaller part of the same folder keeps it.
+        if !old.is_some_and(|old| scope::contains(&old, scope)) {
             app.loopback = Loopback::Strict;
         }
         let mut outside = Vec::new();
@@ -1276,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn following_merges_rules_below_the_folder_without_widening_loopback() -> Result<()> {
+    fn following_merges_rules_and_never_extends_loopback() -> Result<()> {
         let dir = Folder::new("merge");
         let main = dir.image(r"App\1.0\main.exe");
         let helper = dir.image(r"App\1.0\helper.exe");
@@ -1306,10 +1295,20 @@ mod tests {
             main.path.to_uppercase()
         );
         assert_eq!(c.edit(&upper)?, merged);
-        // Equal modes are no widening and stay.
+        // Even equal modes were not given to the other programs in the folder.
         let paths = [&main, &second, &helper].map(|a| a.path.as_str()).join("|");
         let same = c.edit(&format!("loopback 8080 {paths}"))?.edit(&command)?;
-        assert_eq!(same.apps[0].loopback.to_string(), "8080");
+        assert!(same.apps[0].loopback.is_strict());
+        let alone = c.edit(&format!("remove-path {}", second.path))?;
+        assert!(!alone.apps[0].loopback.is_strict());
+        assert!(alone.edit(&command)?.apps[0].loopback.is_strict());
+        // Confirmed for the folder, a smaller part or the exact path keeps it.
+        let granted = merged.edit(&format!("loopback 8080 {}", main.path))?;
+        let part = granted.edit(&format!(r"cover {folder}1.0\|{}", main.path))?;
+        assert_eq!(part.apps[0].loopback.to_string(), "8080");
+        let exact = part.edit(&format!("cover |{}", main.path))?;
+        assert_eq!(exact.apps[0].loopback.to_string(), "8080");
+        assert!(part.edit(&command)?.apps[0].loopback.is_strict());
 
         // No rule may start inside another one, whatever the order.
         let mut bad = merged.clone();
@@ -1392,12 +1391,64 @@ mod tests {
             let row = rows.iter().find(|p| p.pid == child.id()).unwrap();
             assert!(row.protected);
             let groups = crate::process::monitor(rows, &Families::new(), &trees);
-            assert_eq!(groups[0].root, main.path.to_lowercase());
+            assert_eq!(groups[0].root, lower(&main.path));
             Ok(())
         })();
         child.kill()?;
         child.wait()?;
         c.apps[0].blocked_at = Some(crate::process::now());
+        assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+        result
+    }
+
+    /// An updater can rename the program that is running, move it away and put
+    /// new files in its place. None of that ends its old connections.
+    #[test]
+    fn an_old_instance_counts_after_its_file_was_renamed_or_replaced() -> Result<()> {
+        let dir = Folder::new("renamed");
+        let main = dir.image(r"App\main.exe");
+        let old = dir.image(r"App\1.0\engine.exe");
+        let folder = main.path.strip_suffix("main.exe").unwrap().to_owned();
+        let mut c = fixture(1);
+        c.apps = vec![main.clone()];
+        let mut tree = c.edit(&format!("cover {folder}|{}", main.path))?;
+        c.apps = vec![old.clone()];
+        let mut child = std::process::Command::new(&old.path)
+            .args(["--ignored", "--exact", "policy::tests::sleeper"])
+            .spawn()?;
+        let pid = format!("engine.exe (PID {})", child.id());
+        let handle = windows::Win32::Foundation::HANDLE(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&child),
+        );
+        for c in [&mut tree, &mut c] {
+            c.apps[0].blocked_at = Some(crate::process::now() + 10_000_000);
+        }
+        let result = (|| -> Result<()> {
+            assert_eq!(crate::process::origin(handle).unwrap(), old.id);
+            let holds = |step: &str| -> Result<()> {
+                for c in [&tree, &c] {
+                    let found = crate::process::waiting(&c.apps)?;
+                    assert_eq!(found.apps, [0], "{step}  {}", c.summary());
+                    assert!(found.note.contains(&pid), "{step}  {}", found.note);
+                }
+                assert_eq!(crate::process::origin(handle).unwrap(), old.id);
+                Ok(())
+            };
+            holds("running")?;
+            let renamed = dir.0.join(r"App\1.0\engine.old");
+            fs::rename(&old.path, &renamed)?;
+            holds("renamed")?;
+            // Another program takes the name, then the old file leaves the folder.
+            fs::copy(std::env::current_exe()?, &old.path)?;
+            holds("replaced")?;
+            fs::rename(&renamed, dir.0.join("trash.tmp"))?;
+            holds("moved away")?;
+            fs::remove_file(&old.path)?;
+            holds("no file with this name")
+        })();
+        child.kill()?;
+        child.wait()?;
+        assert!(crate::process::waiting(&tree.apps)?.apps.is_empty());
         assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
         result
     }

@@ -75,8 +75,8 @@ fn app_folder(root: &str) -> Option<&Path> {
 
 impl Origin {
     pub fn of(root: &str, path: &str, windows: &str) -> Self {
-        let root = root.to_lowercase();
-        let path = path.to_lowercase();
+        let root = tunnellatch::wfp::lower(root);
+        let path = tunnellatch::wfp::lower(path);
         let exe = name(&path);
         if process::system_app(&path, windows) {
             Self::System
@@ -236,7 +236,7 @@ fn only_files_inside_a_dedicated_app_folder_are_preselected() {
         assert_eq!(Origin::of(root, &near, r"c:\windows"), Origin::Elsewhere);
     }
     let list = Children::new(
-        &root.to_lowercase(),
+        &tunnellatch::wfp::lower(root),
         &[
             r"D:\Vendor\updater.exe",
             r"C:\Program Files\Editor\helper.exe",

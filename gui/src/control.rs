@@ -134,7 +134,7 @@ impl Report {
         let Some(groups) = &self.groups else {
             return Running::Unknown;
         };
-        let key = root.to_lowercase();
+        let key = tunnellatch::wfp::lower(root);
         let count = groups
             .iter()
             .find(|g| g.root == key)
@@ -147,7 +147,7 @@ impl Report {
             .chain(children.into_iter().flatten())
             .any(|path| {
                 self.unreadable
-                    .contains(&process::name(path).to_lowercase())
+                    .contains(&tunnellatch::wfp::lower(process::name(path)))
             });
         if unknown {
             Running::Unknown

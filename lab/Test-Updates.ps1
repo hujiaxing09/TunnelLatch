@@ -92,6 +92,10 @@ kind = 53
     Place "$work\Exact\app-1.0\Exact.exe"
     $scope = "$app\*"
     Check ((Ctl scopes "$app\app-1.0\Editor.exe").Contains("`"$scope`"  ")) 'install folder is recommended'
+    foreach ($bad in "$work\Edit*", "$env:SystemDrive\TLUp*") {
+        $refused = try { $null = Ctl cover $bad "$app\app-1.0\Editor.exe"; $false } catch { $true }
+        Check $refused "service refuses $bad"
+    }
     $null = Ctl cover $scope "$app\app-1.0\Editor.exe"
     $null = Ctl add "$work\Exact\app-1.0\Exact.exe"
     $old = Start-Process "$app\app-1.0\Editor.exe" -PassThru -WindowStyle Hidden
@@ -109,6 +113,11 @@ kind = 53
     Place "$work\Exact\app-2.0\Exact.exe"
     Expect "$work\Exact\app-1.0\Exact.exe" blocked 'exact path'
     Expect "$work\Exact\app-2.0\Exact.exe" open 'exact path after an update (known limit)'
+    # Updaters move the file of a running program away and put a new one there.
+    Move-Item "$app\app-1.0\Editor.exe" "$work\trash.tmp"
+    Start-Sleep 6
+    Check ((Ctl status).Contains("editor.exe (PID $($old.Id))")) 'still waits after the running file was moved away'
+    Place "$app\app-1.0\Editor.exe"
     Stop-Process -Id $old.Id -Force
     $old.WaitForExit()
     # A running LocalSystem service must be able to rule out every process.

@@ -146,8 +146,9 @@ fn owner(window: HWND) -> Option<String> {
 }
 
 fn same_file(path: &str, exe: &Path) -> bool {
-    exe.to_str()
-        .is_some_and(|exe| path.to_lowercase() == exe.trim_start_matches(r"\\?\").to_lowercase())
+    exe.to_str().is_some_and(|exe| {
+        tunnellatch::wfp::lower(path) == tunnellatch::wfp::lower(exe.trim_start_matches(r"\\?\"))
+    })
 }
 
 #[test]

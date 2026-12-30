@@ -8,6 +8,8 @@ pub struct Edit {
     pub mode: usize,
     pub ports: String,
     pub with_children: bool,
+    /// The rule covers a folder, so the mode applies to every program in it.
+    pub scope: Option<String>,
 }
 
 const MODES: [(&str, &str); 3] = [
@@ -40,6 +42,7 @@ impl Edit {
             mode,
             ports,
             with_children: false,
+            scope: None,
         }
     }
 
@@ -120,6 +123,13 @@ impl Edit {
                 "注意  请勿登记代理软件的端口，否则程序可以通过代理间接访问公网。同一端口上的服务更换后，许可仍然有效。"
             };
             ui.add(Label::new(RichText::new(warning).size(13.).color(c.amber)).wrap());
+        }
+        if let Some(scope) = self.scope.as_ref().filter(|_| self.mode != 0) {
+            let text = format!(
+                "此许可对目录内的所有程序生效，包括以后更新出现的程序  {}",
+                tunnellatch::scope::label(scope)
+            );
+            ui.add(Label::new(RichText::new(text).size(13.).color(c.amber)).wrap());
         }
         if !self.children.is_empty() {
             ui.checkbox(

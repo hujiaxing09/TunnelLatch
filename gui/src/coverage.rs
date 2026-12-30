@@ -16,6 +16,9 @@ pub struct Edit {
     current: Option<usize>,
     /// Other rules that would become part of the chosen folder.
     listed: Vec<String>,
+    /// Folder this rule covers now, and rules that may access loopback.
+    saved: Option<String>,
+    loopback: Vec<String>,
 }
 
 impl Edit {
@@ -48,6 +51,13 @@ impl Edit {
                 .filter(|p| *p != path)
                 .cloned()
                 .collect(),
+            saved: saved.map(str::to_owned),
+            loopback: policy
+                .paths
+                .iter()
+                .filter(|p| policy.loopback_of(p).is_some_and(|m| !m.is_strict()))
+                .cloned()
+                .collect(),
             scopes,
         })
     }
@@ -69,6 +79,17 @@ impl Edit {
             None if self.current.is_some() => format!("cover |{}", self.path),
             None => format!("add {}", self.path),
         }))
+    }
+
+    /// Saving takes loopback access away, the new folder has more programs.
+    fn resets_loopback(&self) -> bool {
+        self.scopes.get(self.pick).is_some_and(|scope| {
+            !self
+                .saved
+                .as_ref()
+                .is_some_and(|old| scope::contains(old, scope))
+                && self.loopback.iter().any(|p| scope::contains(scope, p))
+        })
     }
 
     pub fn show(&mut self, ui: &mut Ui, c: Colors) {
@@ -147,13 +168,17 @@ impl Edit {
             .collect();
         if !merged.is_empty() {
             ui.add(note(
-                format!(
-                    "目录内已有的 {} 条规则将合并，回环模式不一致时重置为严格。",
-                    merged.len()
-                ),
+                format!("目录内已有的 {} 条规则将合并。", merged.len()),
                 c.amber,
             ))
             .on_hover_text(merged.join("\n"));
+        }
+        if self.resets_loopback() {
+            ui.add(note(
+                "本机回环访问将重置为严格，原来的许可不会带给目录内的其他程序。如仍需要，请在保存后重新设置。"
+                    .into(),
+                c.amber,
+            ));
         }
         ui.add(note(
             "正在运行的旧实例全部退出后才会授权，之后再启动程序。".into(),
@@ -187,7 +212,15 @@ fn recommends_the_folder_and_only_submits_a_change() {
     edit.pick = edit.scopes.len();
     assert!(edit.job().is_err());
 
+    // A wider folder never takes over loopback access without saying so.
+    policy.loopback = Some(vec!["8080".parse().unwrap(), Default::default()]);
+    let mut edit = Edit::new(&policy, path).unwrap();
+    assert!(edit.resets_loopback());
+    edit.pick = edit.scopes.len();
+    assert!(!edit.resets_loopback());
+
     policy.scopes = Some(vec![r"D:\Apps\Editor\".into(), String::new()]);
+    assert!(!Edit::new(&policy, path).unwrap().resets_loopback());
     let mut edit = Edit::new(&policy, path).unwrap();
     assert!(edit.job().is_err());
     edit.pick = edit.scopes.len();

@@ -650,7 +650,7 @@ impl Panel {
                 .clicked()
             {
                 self.page = Page::Processes;
-                self.expanded.insert(path.to_lowercase());
+                self.expanded.insert(tunnellatch::wfp::lower(path));
             }
             if let Some(children) = members {
                 let open = self.expanded_families.contains(path);
@@ -719,7 +719,7 @@ impl Panel {
             .clicked()
             {
                 self.page = Page::Processes;
-                self.expanded.insert(path.to_lowercase());
+                self.expanded.insert(tunnellatch::wfp::lower(path));
             }
             if button_with_id(
                 ui,
