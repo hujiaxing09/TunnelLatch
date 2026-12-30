@@ -82,10 +82,10 @@ V1 的隧道许可只覆盖 IPv4 出站连接，包括 TCP、UDP、QUIC 等。IP
 
 ## 服务恢复与安装
 
-- **原地更新**　安装程序发现自己登记过的安装时，核对服务路径、版本、上级目录和配置文件的权限，任一项不符就在修改前拒绝。新文件先复制到安装目录下受保护的 `setup-new` 并核对哈希，然后才关闭界面、停止服务。停止期间持久拒绝保留，动态许可由 BFE 回收，所以只会断网，不会放行。旧文件移入 `setup-old`，失败时连同配置一起放回。服务启动并通过状态检查后，将 `setup-old` 改名为 `setup-done` 作为提交，之后的残留不会再被恢复。断电留下的 `setup-old` 由下次运行先放回再更新。
+- **原地更新**　安装、升级和卸载在读取安装状态前以全局命名互斥体独占执行，退出时释放。安装程序发现自己登记过的安装时，核对服务路径、版本、上级目录和配置文件的权限，任一项不符就在修改前拒绝。新文件先复制到安装目录下受保护的 `setup-new` 并核对哈希，然后才关闭界面、停止服务。停止期间持久拒绝保留，动态许可由 BFE 回收，所以只会断网，不会放行。先将原版本号写入备份并刷盘，连同配置快照一起改名为 `setup-old`，之后才移入旧文件。回滚先恢复程序文件，再恢复并刷写登记版本号，最后移走备份目录。当前操作失败时同时恢复配置，断电重试时保留重启后的配置。服务启动并通过状态检查后，将 `setup-old` 改名为 `setup-done` 作为提交，之后的残留不会再被恢复。断电留下的 `setup-old` 由下次运行先放回再更新。
 - **异常恢复**　安装器在服务首次启动成功后设置 [SCM 恢复操作](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actionsw)，间隔为 5 秒、30 秒、120 秒，最后一项重复执行，3600 秒无故障后清零。同时启用 [FailureActionsOnNonCrashFailures](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actions_flag)，覆盖服务报告错误后自行停止的情况。收到停止或关机请求后，即使收尾出错也以成功状态退出，避免 SCM 重启后与卸载程序争用。
 - **停止服务**　崩溃后的重启可能已经排队，单独停止服务不能取消它。卸载和回滚先将启动类型设为禁用。清理规则失败时恢复为自动，使重启系统后仍由服务管理规则。
-- **目录权限**　安装目录和新建的上级目录在创建时就带有受保护的 ACL，避免先创建后收紧的间隙。选中的空目录会删除后重建，使此前打开的句柄失效。已有的上级目录不得允许 SYSTEM、Administrators、TrustedInstaller 以外的主体删除、替换子项或修改权限。安装账户的 SID 同样不可信，因为 UAC 下该账户的普通权限进程持有相同 SID。[OWNER RIGHTS](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-security-identifiers) 项限制文件所有者隐含的改权能力。
+- **目录权限**　安装目录和新建的上级目录在创建时就带有受保护的 ACL，避免先创建后收紧的间隙。受保护路径下的空目录会删除后重建，使此前打开的句柄失效。系统盘上权限过宽的父目录下可使用已有空目录，发布联接前再次核对路径并仅非递归删除空目录。服务始终从受保护的实际目录运行。已有的上级目录不得允许 SYSTEM、Administrators、TrustedInstaller 以外的主体删除、替换子项或修改权限。安装账户的 SID 同样不可信，因为 UAC 下该账户的普通权限进程持有相同 SID。[OWNER RIGHTS](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-security-identifiers) 项限制文件所有者隐含的改权能力。
 - **回滚**　撤销步骤各自独立，逐项执行并汇总失败。移除服务是必要步骤，失败时停止回滚并保留文件和卸载入口。
 - **卸载**　顺序为停服、清理并核对规则、删除服务、写入 `uninstall.state`、删除程序和登记项、最后删除恢复工具与卸载入口。各步骤可以重复执行。只有状态文件存在且服务已移除时，才允许在缺少恢复工具的情况下继续。
 

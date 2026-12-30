@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Load only the path and registration checks, never the installer body.
 $ErrorActionPreference = 'Stop'
 foreach ($name in 'Install.ps1','Uninstall.ps1') {
@@ -6,17 +6,34 @@ foreach ($name in 'Install.ps1','Uninstall.ps1') {
     $ast = [Management.Automation.Language.Parser]::ParseFile(
         (Join-Path $PSScriptRoot $name), [ref]$tokens, [ref]$errors)
     if ($errors) { throw $errors[0] }
+    $lockFn = $ast.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Enter-SetupLock'
+    }
+    if (!$lockFn) { throw "Missing setup lock in $name" }
+    if ($name -eq 'Uninstall.ps1' -and $lockFn.Extent.Text -cne $lockSource) { throw 'Lock protocol mismatch.' }
+    $lockSource = $lockFn.Extent.Text
     if ($name -eq 'Install.ps1') {
         foreach ($node in $ast.EndBlock.Statements) {
             if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
                 $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Get-WeakParent','Get-UpdateFolder',
-                    'Test-ProtectedAcl','Move-InstallFile',
+                    'Test-ProtectedAcl','Move-InstallFile','New-UpdateBackup','Get-BackupVersion','Restore-PreviousFiles',
                     'New-InstallJunction','Remove-InstallJunction','Invoke-Rollback','Remove-InstallFile') {
                 . ([scriptblock]::Create($node.Extent.Text))
             }
         }
     }
 }
+
+# Use a unique name so a test cannot delay a real setup.
+$testName = 'Local\TunnelLatch.Test.' + [guid]::NewGuid()
+. ([scriptblock]::Create($lockSource.Replace('Global\TunnelLatch.Setup', $testName)))
+$first = Enter-SetupLock
+try {
+    $message = ''
+    try { $other = Enter-SetupLock; $other.Dispose() } catch { $message = "$_" }
+    if ($message -notmatch '正在进行') { throw 'Concurrent setup was not refused.' }
+} finally { $first.Dispose() }
+(Enter-SetupLock).Dispose()
 
 # Parent folders, then installed files. The last field is the expected result
 # for each. S-1-5-21-1-2-3-1001 stands for the installing account.
@@ -69,11 +86,11 @@ foreach ($bad in 'C:\','relative','\\host\share','C:\test\..','C:\test\.. \x',$P
 # An update in place is refused before any change unless everything matches.
 $image = '"' + (Join-Path $folder 'tlservice.exe') + '"'
 foreach ($case in @(
-    @('0.2.3', $image, 'configuration file is missing'),
-    @('0.2.10', $image, 'newer version'),
-    @('unknown', $image, 'not registered correctly'),
-    @('0.2.3', '"C:\Other\tlservice.exe"', 'does not belong'),
-    @('0.2.3', '', 'does not belong')
+    @('0.2.3', $image, '配置文件缺失'),
+    @('0.2.10', $image, '已安装更高版本'),
+    @('unknown', $image, '安装信息不完整'),
+    @('0.2.3', '"C:\Other\tlservice.exe"', '服务路径与安装记录不符'),
+    @('0.2.3', '', '服务路径与安装记录不符')
 )) {
     $entry = @{ DisplayVersion = $case[0]; RuntimeDirectory = $folder; InstallLocation = 'D:\Alias' }
     $message = ''
@@ -85,13 +102,26 @@ $target = Join-Path $scratch 'Target'
 $aliasPath = Join-Path $scratch 'Custom Path'
 New-Item -ItemType Directory -Path $target | Out-Null
 try {
-    New-InstallJunction $aliasPath $target
+    New-Item -ItemType Directory -Path $aliasPath | Out-Null
+    $unexpected = Join-Path $aliasPath 'new-file.txt'
+    [IO.File]::WriteAllText($unexpected, 'keep')
+    [IO.File]::SetAttributes($unexpected, [IO.FileAttributes]::Hidden)
+    $message = ''
+    try { New-InstallJunction $aliasPath $target -ReplaceEmpty } catch { $message = "$_" }
+    if ($message -notmatch '已有文件' -or [IO.File]::ReadAllText($unexpected) -ne 'keep') {
+        throw 'An occupied folder must survive the final check.'
+    }
+    [IO.File]::Delete($unexpected)
+    New-InstallJunction $aliasPath $target -ReplaceEmpty
     $file = Join-Path $target 'marker'
     [IO.File]::WriteAllText($file, 'ok')
     if ([IO.File]::ReadAllText((Join-Path $aliasPath 'marker')) -ne 'ok') { throw 'Invalid junction.' }
     $rejected = $false
     try { $null = Get-InstallFolder $aliasPath } catch { $rejected = $true }
     if (!$rejected) { throw 'Pre-existing junction accepted.' }
+    $rejected = $false
+    try { New-InstallJunction $aliasPath $target -ReplaceEmpty } catch { $rejected = $true }
+    if (!$rejected) { throw 'Existing junction replaced.' }
     Remove-InstallJunction $aliasPath $folder
     if (![IO.Directory]::Exists($aliasPath)) { throw 'Foreign junction removed.' }
     Remove-InstallJunction $aliasPath $target
@@ -110,6 +140,69 @@ try {
     [IO.File]::Delete((Join-Path $target 'marker'))
     [IO.Directory]::Delete($target, $false)
     [IO.Directory]::Delete($scratch, $false)
+}
+
+# Simulate interrupted upgrade and rollback with real file moves, but no
+# changes to the system registry, service or WFP. Exercise both 5.1 and pwsh.
+& {
+    function New-ProtectedFolder([string] $Path) { [IO.Directory]::CreateDirectory($Path) | Out-Null }
+    function Set-RegisteredVersion([string] $Version) {
+        if ($state.FailWrite) { throw 'simulated registry failure' }
+        $state.Version = $Version
+    }
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ('TunnelLatch-Update-' + [guid]::NewGuid())
+    $new = Join-Path $folder 'setup-new'
+    $old = Join-Path $folder 'setup-old'
+    $done = Join-Path $folder 'setup-done'
+    $installLog = Join-Path $folder 'install.log'
+    $policy = Join-Path $folder 'policy.toml'
+    $package = @('app.exe', 'service.exe')
+    $SetupVersion = '0.2.5'
+    $state = @{ Version = '0.2.3'; FailWrite = $false }
+    New-ProtectedFolder $new
+    try {
+        [IO.File]::WriteAllText($policy, 'initial')
+        foreach ($file in $package) { [IO.File]::WriteAllText((Join-Path $folder $file), 'old') }
+        foreach ($interrupted in $true,$false) {
+            New-UpdateBackup $state.Version
+            foreach ($file in $package) {
+                Move-InstallFile (Join-Path $folder $file) (Join-Path $old $file)
+                [IO.File]::WriteAllText((Join-Path $folder $file), 'new')
+            }
+            Set-RegisteredVersion $SetupVersion
+            if ($interrupted) {
+                # Power lost after DisplayVersion changed, before the commit.
+                [IO.File]::WriteAllText($policy, 'after reboot')
+                if ((Get-BackupVersion) -ne '0.2.3') { throw 'Lost source version.' }
+                $state.FailWrite = $true
+                $message = ''
+                try { Restore-PreviousFiles } catch { $message = "$_" }
+                if ($message -ne 'simulated registry failure' -or !(Test-Path -LiteralPath $old)) {
+                    throw 'A failed restore lost the pending transaction.'
+                }
+                $state.FailWrite = $false
+                Restore-PreviousFiles
+            } else {
+                # A fresh retry also fails after the new version is written.
+                [IO.File]::WriteAllText($policy, 'failed retry')
+                Restore-PreviousFiles -Configuration
+            }
+            if ($state.Version -ne '0.2.3' -or [IO.File]::ReadAllText($policy) -ne 'after reboot') {
+                throw 'Registry or policy was not recovered.'
+            }
+            foreach ($file in $package) {
+                if ([IO.File]::ReadAllText((Join-Path $folder $file)) -ne 'old') { throw 'Wrong restored file.' }
+            }
+            [IO.Directory]::Delete($done, $true)
+        }
+        New-ProtectedFolder $old
+        [IO.File]::WriteAllText($installLog, '2026-12-30T10:00:00 Update 0.2.3 to 0.2.4 in C:\App.')
+        if ((Get-BackupVersion) -ne '0.2.3') { throw 'Legacy recovery failed.' }
+        [IO.File]::WriteAllText((Join-Path $old 'previous-version'), 'invalid')
+        $message = ''
+        try { Restore-PreviousFiles } catch { $message = "$_" }
+        if ($message -notmatch '无法确认' -or !(Test-Path -LiteralPath $old)) { throw 'Damaged backup accepted.' }
+    } finally { [IO.Directory]::Delete($folder, $true) }
 }
 
 $ui = Join-Path $folder 'TunnelLatch.exe'
@@ -131,4 +224,4 @@ foreach ($field in $service.Keys) {
 if (Test-OrphanedPoc $service $task 'other.exe' $folder) { throw 'Foreign shortcut accepted.' }
 $task.Actions.Execute = 'other.exe'
 if (Test-OrphanedPoc $service $task $ui $folder) { throw 'Foreign task accepted.' }
-Write-Output 'Installer path, update, permission, rollback and orphan detection tests passed.'
+Write-Output 'Installer path, lock, interrupted update, permission, rollback and orphan detection tests passed.'

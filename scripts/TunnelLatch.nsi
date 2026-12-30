@@ -32,9 +32,11 @@ Var StartupBox
 Var StartupArg
 ; Version of the installation that is updated in place, or empty.
 Var Installed
+Var ExpectedVersion
 
-!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择本机固定磁盘上的专用空目录。配置和日志会保存在该目录中。若普通权限的程序可以修改上级目录，请选择系统盘上的新路径。安装器会在此创建指向 Program Files 下受保护目录的联接。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择本机固定磁盘上的专用目录，可以是已有空目录。若系统盘上级目录权限过宽，安装器会将空目录替换为指向 Program Files 下受保护目录的联接。"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallPath
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom Options OptionsLeave
 !insertmacro MUI_PAGE_INSTFILES
@@ -53,6 +55,7 @@ Function .onInit
         Abort
     ${EndIf}
     SetRegView 64
+    StrCpy $ExpectedVersion "fresh"
     ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch" "InstallLocation"
     ${If} $0 != ""
         StrCpy $INSTDIR $0
@@ -61,6 +64,7 @@ Function .onInit
             MessageBox MB_ICONSTOP "已有安装的登记信息不完整，请先备份配置并卸载旧版本。" /SD IDOK
             Abort
         ${EndIf}
+        StrCpy $ExpectedVersion $Installed
         ${VersionCompare} "$Installed" "${VERSION}" $1
         ${If} $1 == 1
             MessageBox MB_ICONSTOP "已安装更新的版本 $Installed。如需改用 ${VERSION}，请先备份配置并卸载。" /SD IDOK
@@ -71,6 +75,38 @@ FunctionEnd
 
 Function SkipWhenUpdating
     ${If} $Installed != ""
+        Abort
+    ${EndIf}
+FunctionEnd
+
+!macro ShowSetupError title fallback
+    StrCpy $2 ""
+    ClearErrors
+    FileOpen $1 "$PLUGINSDIR\setup-error.txt" r
+    ${IfNot} ${Errors}
+        FileReadUTF16LE $1 $2
+        FileClose $1
+    ${EndIf}
+    ${If} $2 == ""
+        StrCpy $2 "${fallback}"
+    ${EndIf}
+    MessageBox MB_ICONSTOP "${title}$\r$\n$\r$\n$2" /SD IDOK
+!macroend
+
+Function ExtractInstaller
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File "${STAGE}\Install.ps1"
+    Delete "$PLUGINSDIR\setup-error.txt"
+    !insertmacro UseWindowsModules
+FunctionEnd
+
+Function CheckInstallPath
+    Call ExtractInstaller
+    nsExec::Exec '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Install.ps1" -CheckPathOnly -InstallDir "$INSTDIR" -SetupVersion "${VERSION}" -ExpectedVersion fresh -ErrorFile "$PLUGINSDIR\setup-error.txt"'
+    Pop $0
+    ${If} $0 != 0
+        !insertmacro ShowSetupError "安装目录检查未通过" "无法运行目录检查。请确认 Windows PowerShell 可用，然后重试。"
         Abort
     ${EndIf}
 FunctionEnd
@@ -131,9 +167,7 @@ Function OptionsLeave
 FunctionEnd
 
 Section
-    InitPluginsDir
-    SetOutPath "$PLUGINSDIR"
-    File "${STAGE}\Install.ps1"
+    Call ExtractInstaller
     File "${STAGE}\Uninstall.ps1"
     File "${STAGE}\THIRD_PARTY.txt"
     File "${STAGE}\binaries.json"
@@ -143,15 +177,14 @@ Section
     File "${STAGE}\tlrecover.exe"
     File "${STAGE}\tlprobe.exe"
     WriteUninstaller "$PLUGINSDIR\Uninstall.exe"
-    !insertmacro UseWindowsModules
-    nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Install.ps1" -InstallDir "$INSTDIR" -SetupVersion "${VERSION}" $StartupArg'
+    nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Install.ps1" -InstallDir "$INSTDIR" -SetupVersion "${VERSION}" -ExpectedVersion "$ExpectedVersion" -ErrorFile "$PLUGINSDIR\setup-error.txt" $StartupArg'
     Pop $0
     ${If} $0 != 0
     ${AndIf} $Installed != ""
-        MessageBox MB_ICONSTOP "更新失败，请查看安装详情。详情中写有 restored 时已恢复原版本，否则请重新运行本安装程序。受保护的应用在此期间保持阻断。" /SD IDOK
+        !insertmacro ShowSetupError "更新未完成" "更新脚本意外退出，请查看安装详情并重新运行此安装包。"
         Abort
     ${ElseIf} $0 != 0
-        MessageBox MB_ICONSTOP "安装失败，请查看安装详情。若提示回滚未完成，请先在 Windows 设置中卸载，再重新安装。" /SD IDOK
+        !insertmacro ShowSetupError "安装未完成" "安装脚本意外退出，请检查 Windows PowerShell 和安装详情后重试。"
         Abort
     ${EndIf}
 SectionEnd
@@ -175,12 +208,13 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
+    InitPluginsDir
     SetOutPath "$WINDIR"
     !insertmacro UseWindowsModules
-    nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Uninstall.ps1" -RemoveProtection -InstallDir "$INSTDIR"'
+    nsExec::ExecToLog /OEM '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Uninstall.ps1" -RemoveProtection -InstallDir "$INSTDIR" -ErrorFile "$PLUGINSDIR\setup-error.txt"'
     Pop $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "卸载未完成，请查看详情。请确认已从托盘退出程序，处理提示的问题后再次卸载即可继续。" /SD IDOK
+        !insertmacro ShowSetupError "卸载未完成" "请从托盘退出程序，查看卸载详情后重试。"
         Abort
     ${EndIf}
 SectionEnd
