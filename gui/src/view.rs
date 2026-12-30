@@ -24,8 +24,14 @@ fn loopback_note(s: &policy::Snapshot, path: &str) -> String {
         .unwrap_or_default()
 }
 
+// Offscreen rows can disappear between key-down and activation. A path
+// belongs to exactly one protection group, regardless of display order.
+pub(super) fn protection_id(path: &str, action: &str) -> Id {
+    Id::new(("protection-list", path, action))
+}
+
 fn loopback_button(
-    ui: &mut Ui,
+    ui: &Ui,
     r: Rect,
     s: &policy::Snapshot,
     path: &str,
@@ -48,7 +54,16 @@ fn loopback_button(
     } else {
         Kind::Soft
     };
-    button(ui, r, "", "\u{E71B}", kind, locked.is_none()).on_hover_text(locked.unwrap_or(&state))
+    button_with_id(
+        ui,
+        protection_id(path, "loopback"),
+        r,
+        "",
+        "\u{E71B}",
+        kind,
+        locked.is_none(),
+    )
+    .on_hover_text(locked.unwrap_or(&state))
 }
 
 fn subtitle(r: &Report) -> String {
@@ -618,14 +633,18 @@ impl Panel {
             let running = self.report.running(path);
             let waiting = s.group_waiting(path);
             let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
-            if hit(ui, area, true).on_hover_text(hint).clicked() {
+            if hit_with_id(ui, protection_id(path, "details"), area, true)
+                .on_hover_text(hint)
+                .clicked()
+            {
                 self.page = Page::Processes;
                 self.expanded.insert(path.to_lowercase());
             }
             if let Some(children) = members {
                 let open = self.expanded_families.contains(path);
-                if button(
+                if button_with_id(
                     ui,
+                    protection_id(path, "children"),
                     center(right - vec2(373., 0.), 100., 30.),
                     &format!("子程序 {}", children.len()),
                     if open { "\u{E70D}" } else { "\u{E76C}" },
@@ -666,7 +685,7 @@ impl Panel {
             if running == Running::Unknown {
                 ui.interact(
                     center(right - vec2(264., 0.), 84., 28.),
-                    ui.id().with(("unknown", path)),
+                    protection_id(path, "unknown"),
                     Sense::hover(),
                 )
                 .on_hover_text(if self.report.error.is_empty() {
@@ -675,8 +694,9 @@ impl Panel {
                     &self.report.error
                 });
             }
-            if button(
+            if button_with_id(
                 ui,
+                protection_id(path, "processes"),
                 center(right - vec2(207., 0.), 30., 32.),
                 "",
                 "\u{E9D9}",
@@ -700,8 +720,9 @@ impl Panel {
             {
                 loopback = Some(path.clone());
             }
-            if button(
+            if button_with_id(
                 ui,
+                protection_id(path, "launch"),
                 center(right - vec2(105., 0.), 80., 33.),
                 "启动",
                 "\u{E768}",
@@ -720,8 +741,9 @@ impl Panel {
             {
                 self.next = Some(Action::Launch(path.clone()));
             }
-            if button(
+            if button_with_id(
                 ui,
+                protection_id(path, "remove"),
                 center(right - vec2(33., 0.), 34., 34.),
                 "",
                 "\u{E74D}",
@@ -796,7 +818,7 @@ impl Panel {
                     if note.is_empty() { c.dim } else { c.amber },
                     false,
                 );
-                ui.interact(area, ui.id().with(child), Sense::hover())
+                ui.interact(area, protection_id(child, "child-details"), Sense::hover())
                     .on_hover_text(child);
                 if loopback_button(
                     ui,
@@ -809,8 +831,9 @@ impl Panel {
                 {
                     loopback = Some(child.clone());
                 }
-                if button(
+                if button_with_id(
                     ui,
+                    protection_id(child, "remove-child"),
                     center(row.right_center() - vec2(42., 0.), 68., 30.),
                     "移除",
                     "",

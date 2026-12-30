@@ -210,14 +210,21 @@ function Move-InstallFile([string] $Path, [string] $Destination) {
     }
 }
 
-# Decide whether an installation can be updated in place. Anything unexpected
-# is refused before the first change.
+# Earlier uninstallers can remove service files and rollback data without
+# taking Global\TunnelLatch.Setup. Never activate them during recovery either.
+function Assert-UpdateSource([version] $Source) {
+    if ($Source -lt [version]'0.2.5') {
+        throw "版本 $Source 的卸载程序可能与更新同时运行，无法原地更新。请先备份 policy.toml 和日志，退出受保护的应用和托盘界面，完成旧版卸载后再安装。"
+    }
+}
+
 function Get-UpdateFolder($Entry, [string] $ImagePath, [string] $Version) {
     $path = if ($Entry.RuntimeDirectory) { $Entry.RuntimeDirectory } else { $Entry.InstallLocation }
     $installed = $null
     if ($path -notmatch '^[a-z]:\\[^\\]' -or ![version]::TryParse($Entry.DisplayVersion, [ref]$installed)) {
         throw '旧版安装信息不完整，请备份配置并卸载旧版后重试。'
     }
+    Assert-UpdateSource $installed
     if ($installed -gt [version]$Version) {
         throw "已安装更高版本 $installed。如需降级到 $Version，请先备份配置并卸载旧版。"
     }
@@ -318,6 +325,7 @@ function Get-BackupVersion {
     if (!$value -or ![version]::TryParse($value, [ref]$parsed) -or $parsed -gt [version]$SetupVersion) {
         throw "无法确认中断前的版本。已保留备份，请核对 $old 和 $installLog，勿删除备份。"
     }
+    Assert-UpdateSource $parsed
     return $value
 }
 
@@ -437,8 +445,14 @@ try {
         Write-Warning 'Read-only check: BFE layer access requires elevation. Setup will verify it before making changes.'
     }
     if ($entry) {
+        $old = Join-Path $folder 'setup-old'
+        $installLog = Join-Path $logDir 'install.log'
+        $from = $entry.DisplayVersion
+        $interrupted = [IO.Directory]::Exists($old)
+        # DisplayVersion can already contain the uncommitted target.
+        if ($interrupted) { $from = Get-BackupVersion }
         if ($CheckOnly) {
-            Write-Output "Package, path and permission checks passed. Update $($entry.DisplayVersion) to $SetupVersion in $folder. No changes made."
+            Write-Output "Package, path and permission checks passed. Update $from to $SetupVersion in $folder. No changes made."
             return
         }
     } else {
@@ -458,15 +472,9 @@ try {
 
     if ($entry) {
         $new = Join-Path $folder 'setup-new'
-        $old = Join-Path $folder 'setup-old'
         $done = Join-Path $folder 'setup-done'
         $package = $files + @('Uninstall.ps1','Uninstall.exe','THIRD_PARTY.txt')
-        $installLog = Join-Path $logDir 'install.log'
-        $from = $entry.DisplayVersion
-        if ([IO.Directory]::Exists($old)) {
-            # Resolve the interrupted transaction before staging a new one.
-            # DisplayVersion can already contain the uncommitted target.
-            $from = Get-BackupVersion
+        if ($interrupted) {
             try {
                 Stop-Interface $folder (Join-Path $PSScriptRoot 'TunnelLatch.exe')
                 try {

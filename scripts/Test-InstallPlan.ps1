@@ -15,7 +15,7 @@ foreach ($name in 'Install.ps1','Uninstall.ps1') {
     if ($name -eq 'Install.ps1') {
         foreach ($node in $ast.EndBlock.Statements) {
             if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Get-WeakParent','Get-UpdateFolder',
+                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Get-WeakParent','Get-UpdateFolder','Assert-UpdateSource',
                     'Test-ProtectedAcl','Move-InstallFile','New-UpdateBackup','Get-BackupVersion','Restore-PreviousFiles',
                     'New-InstallJunction','Remove-InstallJunction','Invoke-Rollback','Remove-InstallFile') {
                 . ([scriptblock]::Create($node.Extent.Text))
@@ -86,16 +86,34 @@ foreach ($bad in 'C:\','relative','\\host\share','C:\test\..','C:\test\.. \x',$P
 # An update in place is refused before any change unless everything matches.
 $image = '"' + (Join-Path $folder 'tlservice.exe') + '"'
 foreach ($case in @(
-    @('0.2.3', $image, '配置文件缺失'),
-    @('0.2.10', $image, '已安装更高版本'),
+    @('0.2.1', $image, '备份.*卸载'),
+    @('0.2.4', $image, '备份.*卸载'),
+    @('0.2.4.9', $image, '备份.*卸载'),
+    @('0.2.5', $image, '配置文件缺失'),
+    @('0.2.10', $image, '配置文件缺失'),
+    @('1.0.0', $image, '配置文件缺失'),
+    @('1.0.1', $image, '已安装更高版本'),
     @('unknown', $image, '安装信息不完整'),
-    @('0.2.3', '"C:\Other\tlservice.exe"', '服务路径与安装记录不符'),
-    @('0.2.3', '', '服务路径与安装记录不符')
+    @('0.2.5', '"C:\Other\tlservice.exe"', '服务路径与安装记录不符'),
+    @('0.2.5', '', '服务路径与安装记录不符')
 )) {
     $entry = @{ DisplayVersion = $case[0]; RuntimeDirectory = $folder; InstallLocation = 'D:\Alias' }
     $message = ''
-    try { $null = Get-UpdateFolder $entry $case[1] '0.2.4' } catch { $message = "$_" }
+    try { $null = Get-UpdateFolder $entry $case[1] '1.0.0' } catch { $message = "$_" }
     if ($message -notmatch $case[2]) { throw "Unexpected update decision for $($case[0]): $message" }
+}
+# Keep the real version, image and directory checks. Stand in for an
+# administrator-owned installation without touching Program Files.
+& {
+    function Test-Path { param($LiteralPath, $PathType) $LiteralPath -eq (Join-Path $folder 'policy.toml') }
+    function Get-WeakParent { return $null }
+    function Get-Acl { param($LiteralPath) $acl }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm("O:BAD:P$system")
+    foreach ($version in '0.2.5','0.2.6','1.0.0') {
+        $entry = @{ DisplayVersion = $version; RuntimeDirectory = $folder }
+        if ((Get-UpdateFolder $entry $image '1.0.0') -ne $folder) { throw "Valid update from $version rejected." }
+    }
 }
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('TunnelLatch-' + [guid]::NewGuid())
 $target = Join-Path $scratch 'Target'
@@ -157,8 +175,8 @@ try {
     $installLog = Join-Path $folder 'install.log'
     $policy = Join-Path $folder 'policy.toml'
     $package = @('app.exe', 'service.exe')
-    $SetupVersion = '0.2.5'
-    $state = @{ Version = '0.2.3'; FailWrite = $false }
+    $SetupVersion = '1.0.0'
+    $state = @{ Version = '0.2.5'; FailWrite = $false }
     New-ProtectedFolder $new
     try {
         [IO.File]::WriteAllText($policy, 'initial')
@@ -173,7 +191,7 @@ try {
             if ($interrupted) {
                 # Power lost after DisplayVersion changed, before the commit.
                 [IO.File]::WriteAllText($policy, 'after reboot')
-                if ((Get-BackupVersion) -ne '0.2.3') { throw 'Lost source version.' }
+                if ((Get-BackupVersion) -ne '0.2.5') { throw 'Lost source version.' }
                 $state.FailWrite = $true
                 $message = ''
                 try { Restore-PreviousFiles } catch { $message = "$_" }
@@ -187,7 +205,7 @@ try {
                 [IO.File]::WriteAllText($policy, 'failed retry')
                 Restore-PreviousFiles -Configuration
             }
-            if ($state.Version -ne '0.2.3' -or [IO.File]::ReadAllText($policy) -ne 'after reboot') {
+            if ($state.Version -ne '0.2.5' -or [IO.File]::ReadAllText($policy) -ne 'after reboot') {
                 throw 'Registry or policy was not recovered.'
             }
             foreach ($file in $package) {
@@ -197,7 +215,17 @@ try {
         }
         New-ProtectedFolder $old
         [IO.File]::WriteAllText($installLog, '2026-12-30T10:00:00 Update 0.2.3 to 0.2.4 in C:\App.')
-        if ((Get-BackupVersion) -ne '0.2.3') { throw 'Legacy recovery failed.' }
+        # A newer registry value cannot make an old uninstaller safe to restore.
+        $state.Version = $SetupVersion
+        $saved = Join-Path $old 'app.exe'
+        [IO.File]::WriteAllText($saved, 'legacy')
+        foreach ($source in 'log','marker') {
+            if ($source -eq 'marker') { [IO.File]::WriteAllText((Join-Path $old 'previous-version'), '0.2.4') }
+            $message = ''
+            try { Restore-PreviousFiles } catch { $message = "$_" }
+            if ($message -notmatch '备份.*卸载' -or $state.Version -ne $SetupVersion -or
+                [IO.File]::ReadAllText($saved) -ne 'legacy') { throw 'Legacy restore was not blocked.' }
+        }
         [IO.File]::WriteAllText((Join-Path $old 'previous-version'), 'invalid')
         $message = ''
         try { Restore-PreviousFiles } catch { $message = "$_" }

@@ -194,10 +194,21 @@ fn is_busy(ui: &Ui) -> bool {
     ui.data(|d| d.get_temp(Id::new("busy")).unwrap_or_default())
 }
 
-pub fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
+fn auto_id(ui: &mut Ui) -> Id {
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
-    let sense = if enabled {
+    id
+}
+
+pub fn hit(ui: &mut Ui, r: Rect, enabled: bool) -> Response {
+    let id = auto_id(ui);
+    hit_with_id(ui, id, r, enabled)
+}
+
+pub fn hit_with_id(ui: &Ui, id: Id, r: Rect, enabled: bool) -> Response {
+    // egui can activate a focused button with Enter even when its entire
+    // interaction rectangle is clipped, e.g. an expanded group's header.
+    let sense = if enabled && ui.is_rect_visible(r) {
         Sense::click()
     } else {
         Sense::hover()
@@ -224,8 +235,21 @@ pub enum Kind {
 }
 
 pub fn button(ui: &mut Ui, r: Rect, label: &str, glyph: &str, kind: Kind, on: bool) -> Response {
+    let id = auto_id(ui);
+    button_with_id(ui, id, r, label, glyph, kind, on)
+}
+
+pub fn button_with_id(
+    ui: &Ui,
+    id: Id,
+    r: Rect,
+    label: &str,
+    glyph: &str,
+    kind: Kind,
+    on: bool,
+) -> Response {
     let c = Colors::new(ui.visuals().dark_mode);
-    let response = hit(ui, r, on);
+    let response = hit_with_id(ui, id, r, on);
     let hovered = on && (response.hovered() || response.has_focus());
     // Pointing at an unavailable button marks it clearly as blocked.
     let denied = !on && response.hovered() && !is_busy(ui);

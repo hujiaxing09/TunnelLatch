@@ -64,6 +64,11 @@ Function .onInit
             MessageBox MB_ICONSTOP "已有安装的登记信息不完整，请先备份配置并卸载旧版本。" /SD IDOK
             Abort
         ${EndIf}
+        ${VersionCompare} "$Installed" "0.2.5" $1
+        ${If} $1 == 2
+            MessageBox MB_ICONSTOP "版本 $Installed 不支持原地更新。$\r$\n$\r$\n请先备份安装目录中的 policy.toml 和日志，退出受保护的应用和 TunnelLatch 托盘界面。完成旧版卸载后，再运行此安装包。" /SD IDOK
+            Abort
+        ${EndIf}
         StrCpy $ExpectedVersion $Installed
         ${VersionCompare} "$Installed" "${VERSION}" $1
         ${If} $1 == 1

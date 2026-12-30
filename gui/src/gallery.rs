@@ -404,6 +404,101 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     assert!(panel.expanded_families.is_empty());
 }
 
+fn scroll_list(ctx: &Context, panel: &mut Panel, delta: f32) {
+    frame(
+        ctx,
+        panel,
+        vec![
+            Event::PointerMoved(pos2(500., 500.)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., delta),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..24 {
+        frame(ctx, panel, vec![]);
+    }
+}
+
+#[test]
+fn scrolling_never_retargets_a_protection_button() {
+    // Same file names, different directories. Scroll past the first row
+    // while the third stays visible, then activate the focused control.
+    for children in [false, true] {
+        for index in [0, 2] {
+            let ctx = Context::default();
+            style::fonts(&ctx).unwrap();
+            let mut panel = fixture();
+            let paths: Vec<_> = (0..24).map(|i| format!(r"C:\App{i}\tool.exe")).collect();
+            let s = panel.report.policy.as_mut().unwrap();
+            s.paths = paths.clone();
+            let action = if children {
+                let root = r"C:\Main.exe".to_owned();
+                s.paths.insert(0, root.clone());
+                s.families
+                    .as_mut()
+                    .unwrap()
+                    .insert(root.clone(), paths.clone());
+                panel.expanded_families.insert(root);
+                "remove-child"
+            } else {
+                "remove"
+            };
+            let id = view::protection_id(&paths[index], action);
+            frame(&ctx, &mut panel, vec![]);
+            let original = ctx.read_response(id).unwrap();
+            original.request_focus();
+            scroll_list(&ctx, &mut panel, if children { -560. } else { -500. });
+            assert!(
+                ctx.read_response(view::protection_id(&paths[0], action))
+                    .is_none()
+            );
+            if index == 2 {
+                let moved = ctx.read_response(id).unwrap();
+                assert!(moved.has_focus() && moved.rect.top() < original.rect.top() - 450.);
+            }
+            frame(
+                &ctx,
+                &mut panel,
+                vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert!(panel.next.is_none() && panel.page == Page::Home);
+            if index == 0 {
+                assert!(panel.dialog.is_none());
+            } else {
+                assert!(
+                    matches!(panel.dialog, Some(Dialog::Confirm(_, _, Action::Edit(cmd)))
+                    if cmd == format!("remove-path {}", paths[index]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_header_of_an_expanded_group_cannot_receive_enter() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = multiple_families();
+    let root = panel.report.policy.as_ref().unwrap().paths[0].clone();
+    let id = view::protection_id(&root, "remove");
+    panel.expanded_families.insert(root);
+    frame(&ctx, &mut panel, vec![]);
+    ctx.read_response(id).unwrap().request_focus();
+    scroll_list(&ctx, &mut panel, -500.);
+    let hidden = ctx.read_response(id).unwrap();
+    assert!(!hidden.interact_rect.is_positive());
+    assert!(!hidden.has_focus() && !hidden.sense.senses_click());
+}
+
 #[test]
 fn protection_center_confirms_one_child_or_the_exact_group() {
     let root = r"C:\Apps\Browser\Browser.exe";
