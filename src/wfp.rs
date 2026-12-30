@@ -1297,7 +1297,10 @@ mod tests {
         let image = |path: &str| {
             let file = root.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+            // Another spelling can be the same file, still in use after a run.
+            if !file.exists() {
+                fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+            }
             file.to_str().unwrap().to_owned()
         };
         let old = image(r"Ünï 更新\app-1.0\Long Näme Tool.exe");
