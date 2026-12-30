@@ -3,6 +3,7 @@ use tunnellatch::{network, pipe, policy, wfp};
 
 const USAGE: &str = "TunnelLatch 标准版。支持独立 TUN 和全隧道 TAP-Windows，不支持纯系统代理。\n\
 tlctl doctor | interfaces | route <GUID> <IP> | id <EXE> | status | select <GUID> [auto|IPv4] | add <EXE> | remove <编号> | enable | disable\n\
+tlctl package-id <EXE> | add-package 或 replace-package <确认的包族名> <EXE>  包括所有用户、当前及未来版本中具有该包身份的全部进程，不含包外进程。普通 EXE 换路径不受保护。\n\
 tlctl loopback <strict|compatible|端口[,端口]> <EXE>    本机回环访问，默认 strict";
 
 fn main() -> Result<()> {
@@ -45,7 +46,19 @@ fn main() -> Result<()> {
         }
         ["id", path] => {
             let a = policy::App::resolve(path)?;
-            println!("{}  App ID {} bytes", a.path, a.id().len());
+            if let wfp::Subject::Path(id) = a.id() {
+                println!("{}  App ID {} bytes", a.path, id.len());
+            }
+        }
+        ["package-id", path] => {
+            let pfn = tunnellatch::package::resolve(path)?;
+            wfp::inspect_package().context("无法验证本机 WFP 包身份支持")?;
+            println!(
+                "包族名 {pfn}。选择整包会覆盖所有用户及未来版本中具有该身份的进程，不含包外组件。"
+            );
+        }
+        ["add-package" | "replace-package", _, _] => {
+            print!("{}", pipe::request(&args.join(" "))?)
         }
         ["status" | "enable" | "disable" | "snapshot"]
         | ["select" | "add" | "remove", _]

@@ -765,8 +765,10 @@ fn enter_never_confirms_danger_even_with_the_button_focused() {
         send(key, false, false);
         (panel.next.is_some(), panel.dialog.is_some())
     };
-    let cases: [(&dyn Fn() -> Dialog, bool); 6] = [
+    let cases: [(&dyn Fn() -> Dialog, bool); 8] = [
         (&|| edit("disable".into()), true),
+        (&|| edit(format!("add-package example {path}")), true),
+        (&|| edit(format!("replace-package example {path}")), true),
         (&|| edit(format!("remove-path {path}")), true),
         (
             &|| edit(format!("remove-family {path}|C:\\child.exe")),

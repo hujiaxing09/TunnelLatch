@@ -7,6 +7,7 @@ pub struct Picker {
     pub query: String,
     pub(super) error: String,
     pub(super) focus: bool,
+    pub(super) package: bool,
 }
 
 impl Picker {
@@ -44,10 +45,11 @@ impl Picker {
         let mut found = false;
         for app in self.apps.iter().filter(|a| a.matches(&query)) {
             found = true;
-            let added = policy
-                .paths
-                .iter()
-                .any(|path| path.to_lowercase() == app.path.to_lowercase());
+            let added = !self.package
+                && policy
+                    .paths
+                    .iter()
+                    .any(|path| path.to_lowercase() == app.path.to_lowercase());
             let r = rect(ui, 66.);
             if !ui.is_rect_visible(r) {
                 continue;
@@ -127,6 +129,39 @@ impl Picker {
 }
 
 impl Panel {
+    fn plan_package(&mut self, path: &str) {
+        let Some(policy) = &self.report.policy else {
+            return;
+        };
+        match tunnellatch::package::resolve(path) {
+            Err(e) => self.message(format!("未添加跨版本规则。{e:#}"), true),
+            Ok(pfn) => {
+                if policy.contains(&format!("msix:{pfn}")) {
+                    self.message("该包已在列表中".into(), false);
+                    return;
+                }
+                let replace = policy.contains(path);
+                let change = if replace {
+                    "将替换此路径的单独规则，整包回环重置为严格。"
+                } else {
+                    "整包回环默认为严格。"
+                };
+                let op = if replace {
+                    "replace-package"
+                } else {
+                    "add-package"
+                };
+                self.dialog = Some(Dialog::Confirm(
+                    "确认按整个 MSIX 包保护？".into(),
+                    format!(
+                        "{pfn}\n\n范围扩大到所有用户、同包其他应用及未来版本中携带此包身份的进程。换包、无包身份的更新器和外部子程序不在范围内。\n\n{change}请退出原有实例后再启动。"
+                    ),
+                    Action::Edit(format!("{op} {pfn} {path}")),
+                ));
+            }
+        }
+    }
+
     pub(super) fn plan_app(&mut self, path: &str) {
         let Some(policy) = self.report.policy.as_ref() else {
             return;
@@ -140,7 +175,7 @@ impl Panel {
             self.dialog = Some(Dialog::Confirm(
                 "添加此 EXE？".into(),
                 format!(
-                    "{path}\n\n此路径的所有实例共用规则。若程序正在运行，将先阻断，旧实例全部退出后再授权。其他 EXE 需单独加入。"
+                    "{path}\n\n仅覆盖此路径，更新换路径后不受保护。若程序正在运行，将先阻断，旧实例全部退出后再授权。其他 EXE 需单独加入。"
                 ),
                 job,
             ));
@@ -253,10 +288,18 @@ impl Panel {
                 .auto_shrink([false, false])
                 .show(ui, |ui| picker.rows(&mut self.icons, ui, c, policy))
                 .inner;
+            ui.checkbox(
+                &mut picker.package,
+                "跨版本保护整个 MSIX 包（实验性，所有用户及同包应用）",
+            );
             ui.label(
-                RichText::new("按 EXE 路径保护所有实例。其他子程序可在「进程监控」里手动加入。")
-                    .size(13.)
-                    .color(c.dim),
+                RichText::new(if picker.package {
+                    "仅匹配同一包身份。普通 Win32 和包外进程不支持跨版本保护。"
+                } else {
+                    "默认仅保护精确 EXE 路径。更新换路径后，新版本不受此规则保护。"
+                })
+                .size(13.)
+                .color(c.dim),
             );
         });
         if file
@@ -268,7 +311,11 @@ impl Panel {
             chosen = Some(path.display().to_string());
         }
         if let Some(path) = chosen {
-            self.plan_app(&path);
+            if picker.package {
+                self.plan_package(&path);
+            } else {
+                self.plan_app(&path);
+            }
             ctx.request_repaint();
         } else if !close && !modal.should_close() {
             self.picker = Some(picker);
@@ -277,4 +324,17 @@ impl Panel {
             self.prune_icons();
         }
     }
+}
+
+#[test]
+fn unsupported_package_never_falls_back_to_path() {
+    let mut panel = Panel::default();
+    panel.report.policy = Some(policy::Snapshot::default());
+    let exe = std::env::current_exe().unwrap();
+    panel.plan_package(exe.to_str().unwrap());
+    assert!(panel.next.is_none());
+    assert!(
+        matches!(panel.dialog,Some(Dialog::Details(ref text)) if text.contains("不支持跨版本保护"))
+    );
+    assert!(!Picker::default().package);
 }

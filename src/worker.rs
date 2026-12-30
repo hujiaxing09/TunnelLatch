@@ -108,7 +108,7 @@ impl<T> Gate<T> {
 /// Loopback permits follow the policy only. Network and power events, which
 /// close the gate above, must not interrupt local connections.
 struct Local<T> {
-    lease: Option<(Vec<Vec<u8>>, Scopes, T)>,
+    lease: Option<(Vec<wfp::Subject>, Scopes, T)>,
     issue: String,
 }
 type Scopes = Vec<(usize, Loopback)>;
@@ -127,7 +127,12 @@ impl<T> Local<T> {
             tracing::info!(%reason, "本机回环授权已撤销");
         }
     }
-    fn sync(&mut self, ids: &[Vec<u8>], scopes: Scopes, issue: impl FnOnce(&Scopes) -> Result<T>) {
+    fn sync(
+        &mut self,
+        ids: &[wfp::Subject],
+        scopes: Scopes,
+        issue: impl FnOnce(&Scopes) -> Result<T>,
+    ) {
         if self
             .lease
             .as_ref()
@@ -517,6 +522,7 @@ impl Worker {
                             snapshot.loopback_granted = self.local.get().is_some();
                             snapshot.loopback_issue.clone_from(&self.local.issue);
                             if let Some(path) = path {
+                                ensure!(!path.starts_with("msix:"), "包级规则不对应单个可启动文件");
                                 ensure!(
                                     snapshot.paths.iter().any(|p| p == path),
                                     "程序不在保护列表"
@@ -620,7 +626,7 @@ mod tests {
         let count = Cell::new(0);
         let issued = Cell::new(0);
         let mut local = Local::closed();
-        let ids = vec![vec![1], vec![2]];
+        let ids = vec![wfp::Subject::Path(vec![1]), wfp::Subject::Path(vec![2])];
         let scopes = vec![(0, Loopback::Compatible)];
         let issue = |_: &Scopes| {
             issued.set(issued.get() + 1);
@@ -635,7 +641,11 @@ mod tests {
         // The exact identities and ports must match, never only their number.
         local.sync(&ids, vec![(1, Loopback::Compatible)], issue);
         assert_eq!((issued.get(), count.get()), (2, 1));
-        local.sync(&[vec![1], vec![3]], vec![(1, Loopback::Compatible)], issue);
+        local.sync(
+            &[wfp::Subject::Path(vec![1]), wfp::Subject::Path(vec![3])],
+            vec![(1, Loopback::Compatible)],
+            issue,
+        );
         assert_eq!((issued.get(), count.get()), (3, 2));
         local.sync(&ids, scopes.clone(), |_| bail!("no condition"));
         assert!(local.get().is_none() && local.issue.contains("no condition"));
@@ -743,7 +753,12 @@ mod tests {
              [[apps]]\npath = 'C:\\3.exe'\nid = [3, 0, 0, 0]\n",
         )
         .unwrap();
-        worker.installed.ids = vec![vec![1], vec![2], vec![3], vec![9]];
+        worker.installed.ids = vec![
+            wfp::Subject::Path(vec![1]),
+            wfp::Subject::Path(vec![2]),
+            wfp::Subject::Path(vec![3]),
+            wfp::Subject::Path(vec![9]),
+        ];
         assert_eq!(worker.withheld(&config), [3]);
         worker.waiting = vec![0];
         worker.installed.unconfirmed = vec![1];

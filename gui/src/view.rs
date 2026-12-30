@@ -70,18 +70,20 @@ fn subtitle(r: &Report) -> String {
     let Some(s) = &r.policy else {
         return r.error.clone();
     };
+    if !s.unconfirmed.is_empty() {
+        return format!(
+            "{} 条路径身份未确认。换路径后的版本未受保护。{}",
+            s.unconfirmed.len(),
+            s.identity_issue
+        );
+    }
     if !s.waiting.is_empty() {
         return format!(
-            "{} 个 EXE 仅阻断。请完全退出，等待授权后重启相关应用",
+            "{} 条规则等待旧实例退出。请完全退出，等待授权后重启相关应用",
             s.waiting.len()
         );
     }
     match r.status() {
-        Status::Active if !s.unconfirmed.is_empty() => format!(
-            "{} 个 EXE 仅阻断，其他应用不受影响。{}",
-            s.unconfirmed.len(),
-            s.identity_issue
-        ),
         Status::Active => {
             let local = s
                 .loopback
@@ -89,13 +91,19 @@ fn subtitle(r: &Report) -> String {
                 .flatten()
                 .filter(|mode| !mode.is_strict())
                 .count();
-            let mut text = format!(
-                "{} 个应用已配置，共 {} 个 EXE 仅允许通过指定网卡联网",
-                s.roots().count(),
-                s.paths.len()
-            );
+            let packages = s
+                .paths
+                .iter()
+                .filter(|p| p.starts_with(tunnellatch::package::PREFIX))
+                .count();
+            let paths = s.paths.len() - packages;
+            let mut text = match (paths, packages) {
+                (0, n) => format!("{n} 条整包规则，仅覆盖携带相同包身份的进程"),
+                (n, 0) => format!("{n} 条精确路径规则。换路径后的版本不受保护"),
+                (n, m) => format!("{n} 条精确路径规则，{m} 条整包规则。仅整包规则跨版本生效"),
+            };
             if local > 0 {
-                text.push_str(&format!("，其中 {local} 个可访问本机回环"));
+                text.push_str(&format!("。{local} 条配置了回环许可"));
             }
             text
         }
@@ -111,7 +119,9 @@ pub(super) fn tile(icons: &mut app_icon::Icons, p: &Painter, pos: Pos2, path: &s
     if !p.clip_rect().intersects(r) {
         return;
     }
-    if let Some(id) = icons.get(p.ctx(), path) {
+    if !path.starts_with(tunnellatch::package::PREFIX)
+        && let Some(id) = icons.get(p.ctx(), path)
+    {
         p.image(id, r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), WHITE);
         return;
     }
@@ -596,6 +606,7 @@ impl Panel {
             if !ui.is_rect_visible(r.expand(12.)) && !self.expanded_families.contains(path) {
                 continue;
             }
+            let family = path.strip_prefix(tunnellatch::package::PREFIX);
             let members = s.members(path).filter(|m| !m.is_empty());
             let right = r.right_center();
             let p = ui.painter();
@@ -611,16 +622,21 @@ impl Panel {
             line(
                 p,
                 area.translate(vec2(0., -11.)),
-                name(path),
+                family.unwrap_or_else(|| name(path)),
                 15.,
                 c.fg,
                 true,
             );
             let note = loopback_note(s, path);
-            let detail = if note.is_empty() {
-                path.clone()
+            let scope = if family.is_some() {
+                "跨版本 · 整个 MSIX 包（所有用户）".to_owned()
             } else {
-                format!("{note}  ·  {path}")
+                format!("精确路径 · {path}")
+            };
+            let detail = if note.is_empty() {
+                scope
+            } else {
+                format!("{note}  ·  {scope}")
             };
             line(
                 p,
@@ -632,8 +648,12 @@ impl Panel {
             );
             let running = self.report.running(path);
             let waiting = s.group_waiting(path);
-            let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
-            if hit_with_id(ui, protection_id(path, "details"), area, true)
+            let hint = if family.is_some() {
+                format!("{path}\n仅匹配携带该包身份的进程，不覆盖包外更新器或子程序。")
+            } else {
+                format!("{path}\n仅保护此路径。点击查看进程。")
+            };
+            if hit_with_id(ui, protection_id(path, "details"), area, family.is_none())
                 .on_hover_text(hint)
                 .clicked()
             {
@@ -669,6 +689,7 @@ impl Panel {
             let (label, color) = match running {
                 _ if unconfirmed => ("需重新核对".into(), c.amber),
                 _ if waiting => ("待退出".into(), c.amber),
+                _ if family.is_some() => ("整包规则".into(), c.dim),
                 Running::Unknown => ("状态未知".into(), c.amber),
                 Running::Count(n) => (format!("{n} 个进程"), c.green),
                 Running::No => ("未运行".into(), c.dim),
@@ -701,9 +722,13 @@ impl Panel {
                 "",
                 "\u{E9D9}",
                 Kind::Ghost,
-                true,
+                family.is_none(),
             )
-            .on_hover_text("查看进程")
+            .on_hover_text(if family.is_some() {
+                "进程监控仅统计精确路径"
+            } else {
+                "查看进程"
+            })
             .clicked()
             {
                 self.page = Page::Processes;
@@ -727,9 +752,10 @@ impl Panel {
                 "启动",
                 "\u{E768}",
                 Kind::Soft,
-                active && live && !waiting && !unconfirmed,
+                family.is_none() && active && live && !waiting && !unconfirmed,
             )
             .on_hover_text(match status {
+                _ if family.is_some() => "整包规则不指定启动入口，请从开始菜单打开应用".into(),
                 _ if !live => locked.unwrap_or_default().to_owned(),
                 _ if unconfirmed => format!("暂不能启动\n{}", s.identity_issue),
                 _ if waiting => "暂不能启动\n请先退出本组的旧实例，等待授权".into(),
@@ -768,7 +794,7 @@ impl Panel {
                 self.dialog = Some(Dialog::Confirm(
                     format!("移除 {}？", name(path)),
                     format!(
-                        "将解除该程序所有实例的网络限制，保留程序和进程。移除最后一项会停用保护。\n\n{path}{extra}"
+                        "将解除该规则覆盖的所有进程的网络限制，保留程序和进程。移除最后一项会停用保护。\n\n{path}{extra}"
                     ),
                     Action::Edit(command),
                 ));
@@ -869,7 +895,7 @@ impl Panel {
         } else if !self.report.error.is_empty() {
             &self.report.error
         } else {
-            "范围外的 EXE 即使所选网卡在线也可能直连。加入后请重启相关应用和子程序，无需重复加入。"
+            "仅统计精确路径规则及其子进程，不显示整包规则。范围外的 EXE 可能直连。"
         };
         line(ui.painter(), r, msg, 14., c.dim, false);
         let known = self.report.groups.is_some();

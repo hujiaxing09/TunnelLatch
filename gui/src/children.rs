@@ -40,7 +40,7 @@ const SHARED: [&str; 22] = [
     "msedgewebview2.exe",
 ];
 const TUNNEL: [&str; 14] = [
-    "openvpn",
+    "openv",
     "wireguard",
     "tailscale",
     "zerotier",
@@ -96,7 +96,7 @@ impl Origin {
             Self::App => "主程序目录",
             Self::Elsewhere => "其他目录",
             Self::Shared => "共享组件",
-            Self::Tunnel => "隧道或远程工具",
+            Self::Tunnel => "疑似隧道或远程工具",
             Self::System => "系统组件",
         }
     }
@@ -220,7 +220,7 @@ fn only_files_inside_a_dedicated_app_folder_are_preselected() {
             r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe",
             Origin::System,
         ),
-        (r"C:\Program Files\Editor\openvpn.exe", Origin::Tunnel),
+        (r"C:\Program Files\Editor\wireguard.exe", Origin::Tunnel),
         (r"D:\Tools\Clash for Windows.exe", Origin::Tunnel),
     ] {
         assert_eq!(Origin::of(root, path, r"c:\windows"), origin, "{path}");

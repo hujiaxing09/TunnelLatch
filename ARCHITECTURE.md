@@ -9,6 +9,14 @@
 - 独立 TUN 或 TAP 从虚拟接口候选中由管理员明确选定。持久身份包含接口 GUID、描述和类型，别名只用于显示。每次重新获取 LUID。重建后 GUID 变化必须重新选择。此身份无法证明隧道对端、加密状态或特定地区。不请求公网地址。仅当 IPv4 有可用单播地址、路由和强主机发送约束时才尝试授权。
 - 后台服务不改路由、不全局封网、不控制目标进程。只有用户在界面里选择并确认才会结束指定实例。其它应用没有匹配的 App ID。管理员应避免将隧道承载进程加入列表。
 
+## 可选的 MSIX 包族条件（实验性）
+
+原有配置继续按精确路径生效。新增的匹配主体为 `Subject::Package`。服务自行核对已部署包的规范目录、完整包名和包族名，并要求请求同时给出用户确认的包族名。目录只在登记和检查冲突时使用。保存时路径模式的 `id` 仍为原始字节数组，整包为字符串，`msix:<PFN>` 仅作界面与命令中的规则键。旧程序无法把新规则当作路径规则加载。
+
+- 在四个 ALE 层检查 [FWPM_CONDITION_ALE_PACKAGE_FAMILY_NAME](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-) 的字段类型为 `FWP_TOKEN_ACCESS_INFORMATION_TYPE`。匹配值为 `FWP_SECURITY_DESCRIPTOR_TYPE`，只有一条检查 `WIN://SYSAPPID` 包含指定 PFN 的条件 ACE。包名须通过字符限制和 Windows 校验。回读时用候选 PFN 重建并比对整个描述符，不接受附加放行条件。不能把 `ALE_PACKAGE_ID` 的 AppContainer SID 当作所有 MSIX 桌面应用的身份。
+- 拒绝、隧道许可和本机回环许可都使用同一主体，后两者继续叠加已有条件。事务差集和复核键同时包含主体类型、值、层和生命周期。整包规则不随旧文件消失而失效。原有的启用前实例检查对包读取进程的 `GetPackageFamilyName`，不以 EXE 名筛选。读取失败时暂缓包授权。枚举只影响旧实例退出后的授权，不参与首包拒绝。
+- 普通 Win32 的 [AppId Tagging](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/AppIdTagging/design-create-appid-tagging-policies) 依赖独立于 WFP 规则的签名和标记策略，标记缺失时没有可靠的同范围兜底。产品不部署该策略，不跟踪目录，不按发布者、通配符或文件名扩大范围。
+
 ## TAP-Windows 识别
 
 部分客户端在全局模式下提供独立 TAP 网络接口。不能凭协议名推断其他版本或客户端的网络拓扑。纯 WinINET、WinHTTP 或 SOCKS 代理没有可供本策略验证的独立下一跳。放行本机代理端口会把后续连接交给另一个进程，因此默认不添加回环许可，只由管理员按应用显式开启。

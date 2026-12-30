@@ -19,7 +19,11 @@ impl Panel {
         let width = (screen.width() - 96.).clamp(260., 580.);
         let danger = match &dialog {
             Dialog::Confirm(_, _, Action::Edit(s)) => {
-                s == "disable" || s.starts_with("remove-path ") || s.starts_with("remove-family ")
+                s == "disable"
+                    || s.starts_with("add-package ")
+                    || s.starts_with("replace-package ")
+                    || s.starts_with("remove-path ")
+                    || s.starts_with("remove-family ")
             }
             Dialog::End(_) => true,
             _ => false,

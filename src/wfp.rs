@@ -13,6 +13,21 @@ use windows::{
     core::{GUID, HSTRING, PCWSTR, PWSTR},
 };
 
+// Windows SDK fwpmu.h (not exposed by windows 0.62).
+const PACKAGE_FAMILY: GUID = GUID::from_u128(0x81bc78fb_f28d_4886_a604_6acc261f261b);
+
+/// Preserve v1's byte array exactly. A PFN is a separate type, never an App ID prefix.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Subject {
+    Path(Vec<u8>),
+    Package(String),
+}
+
+pub fn inspect_package() -> Result<()> {
+    Engine::open(false)?.package_fields()
+}
+
 const PROVIDER: GUID = GUID::from_u128(0x4036f7ef_f59d_4493_a342_933418d39b7f);
 const SUB: GUID = GUID::from_u128(0x9be95133_c05a_42df_9550_bfe4ccab4d8e);
 const OWNER: &[u8] = b"TunnelLatch/WFP/v1";
@@ -84,19 +99,19 @@ impl Rule {
 
 struct Deny {
     id: u64,
-    app: Vec<u8>,
+    app: Subject,
     layer: GUID,
     kind: Rule,
 }
 
-type Scope<'a> = (&'a [u8], GUID, Rule);
+type Scope<'a> = (&'a Subject, GUID, Rule);
 
-fn required(apps: &[Vec<u8>]) -> HashSet<Scope<'_>> {
+fn required(apps: &[Subject]) -> HashSet<Scope<'_>> {
     let mut wanted = HashSet::new();
     for app in apps {
         for layer in LAYERS {
-            wanted.insert((app.as_slice(), layer, Rule::Persistent));
-            wanted.insert((app.as_slice(), layer, Rule::Boot));
+            wanted.insert((app, layer, Rule::Persistent));
+            wanted.insert((app, layer, Rule::Boot));
         }
     }
     wanted
@@ -212,6 +227,15 @@ impl Engine {
         Ok(result)
     }
 
+    fn package_fields(&self) -> Result<()> {
+        for layer in LAYERS {
+            self.fields(
+                &layer,
+                &[(PACKAGE_FAMILY, FWP_TOKEN_ACCESS_INFORMATION_TYPE)],
+            )?;
+        }
+        Ok(())
+    }
     fn capabilities(&self) -> Result<()> {
         for key in &LAYERS {
             let n = if *key == FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
@@ -379,24 +403,12 @@ impl Engine {
                             "invalid deny shape"
                         );
                         let cond = &*f.filterCondition;
-                        ensure!(
-                            cond.fieldKey == FWPM_CONDITION_ALE_APP_ID
-                                && cond.matchType == FWP_MATCH_EQUAL
-                                && cond.conditionValue.r#type == FWP_BYTE_BLOB_TYPE,
-                            "unexpected deny scope"
-                        );
-                        let blob = cond
-                            .conditionValue
-                            .Anonymous
-                            .byteBlob
-                            .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("missing app ID"))?;
-                        ensure!(!blob.data.is_null() && blob.size > 0, "invalid deny ID");
+                        let app = read_subject(cond)?;
                         ids.push(Deny {
                             id: f.filterId,
                             kind,
                             layer,
-                            app: slice::from_raw_parts(blob.data, blob.size as usize).to_vec(),
+                            app,
                         });
                     }
                     if n < 128 {
@@ -409,12 +421,12 @@ impl Engine {
         Ok(ids)
     }
 
-    fn verify_rules(&self, apps: &[Vec<u8>], permits: Permits) -> Result<()> {
+    fn verify_rules(&self, apps: &[Subject], permits: Permits) -> Result<()> {
         ensure!(self.objects(false)? == (true, true), "缺少基础策略对象");
         check_denies(apps, &self.inventory_with(permits)?)
     }
 
-    fn add(&self, app: &[u8], layer: GUID, kind: Rule) -> Result<u64> {
+    fn add(&self, app: &Subject, layer: GUID, kind: Rule) -> Result<u64> {
         filter(app, layer, kind, |rule| unsafe {
             let mut id = 0;
             check(
@@ -426,7 +438,7 @@ impl Engine {
     }
 }
 
-fn check_denies(apps: &[Vec<u8>], rules: &[Deny]) -> Result<()> {
+fn check_denies(apps: &[Subject], rules: &[Deny]) -> Result<()> {
     let mut missing = required(apps);
     ensure!(
         rules.iter().all(|r| missing.remove(&r.scope())) && missing.is_empty(),
@@ -435,17 +447,40 @@ fn check_denies(apps: &[Vec<u8>], rules: &[Deny]) -> Result<()> {
     Ok(())
 }
 
+// Only called for conditions returned by BFE, with the backing allocation alive.
+unsafe fn read_subject(cond: &FWPM_FILTER_CONDITION0) -> Result<Subject> {
+    ensure!(cond.matchType == FWP_MATCH_EQUAL, "unexpected match type");
+    let cv = &cond.conditionValue;
+    let (raw, package) = unsafe {
+        match (cond.fieldKey, cv.r#type) {
+            (FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE) => (cv.Anonymous.byteBlob, false),
+            (PACKAGE_FAMILY, FWP_SECURITY_DESCRIPTOR_TYPE) => (cv.Anonymous.sd, true),
+            _ => bail!("unexpected deny scope"),
+        }
+    };
+    let blob = unsafe { raw.as_ref() }.ok_or_else(|| anyhow::anyhow!("missing identity"))?;
+    ensure!(
+        !blob.data.is_null() && (1..=65536).contains(&blob.size),
+        "invalid identity"
+    );
+    let bytes = unsafe { slice::from_raw_parts(blob.data, blob.size as usize) };
+    if package {
+        Ok(Subject::Package(unsafe {
+            crate::package::read_descriptor(bytes)?
+        }))
+    } else {
+        Ok(Subject::Path(bytes.to_vec()))
+    }
+}
+
 // BFE copies the buffers before FwpmFilterAdd0 returns. Never return the raw filter.
 fn filter<T>(
-    app: &[u8],
+    app: &Subject,
     layer: GUID,
     kind: Rule,
     submit: impl FnOnce(&FWPM_FILTER0) -> Result<T>,
 ) -> Result<T> {
-    ensure!(
-        !app.is_empty() && LAYERS.contains(&layer),
-        "invalid app or layer"
-    );
+    ensure!(LAYERS.contains(&layer), "invalid app or layer");
     let connect = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4;
     let (flags, label) = match kind {
         Rule::Persistent => (FWPM_FILTER_FLAG_PERSISTENT, "TunnelLatch deny\0"),
@@ -462,6 +497,15 @@ fn filter<T>(
             (FWPM_FILTER_FLAGS::default(), "TunnelLatch loopback\0")
         }
     };
+    let sd;
+    let (app, package) = match app {
+        Subject::Path(bytes) => (bytes, false),
+        Subject::Package(pfn) => {
+            sd = crate::package::descriptor(pfn)?;
+            (&sd, true)
+        }
+    };
+    ensure!(!app.is_empty(), "empty subject");
     let mut blob = FWP_BYTE_BLOB {
         size: app.len().try_into()?,
         data: app.as_ptr().cast_mut(),
@@ -491,13 +535,21 @@ fn filter<T>(
             },
         })
     };
-    require(
-        FWPM_CONDITION_ALE_APP_ID,
-        FWP_BYTE_BLOB_TYPE,
-        FWP_CONDITION_VALUE0_0 {
-            byteBlob: &mut blob,
-        },
-    );
+    if package {
+        require(
+            PACKAGE_FAMILY,
+            FWP_SECURITY_DESCRIPTOR_TYPE,
+            FWP_CONDITION_VALUE0_0 { sd: &mut blob },
+        );
+    } else {
+        require(
+            FWPM_CONDITION_ALE_APP_ID,
+            FWP_BYTE_BLOB_TYPE,
+            FWP_CONDITION_VALUE0_0 {
+                byteBlob: &mut blob,
+            },
+        );
+    }
     match kind {
         Rule::Persistent | Rule::Boot => {}
         Rule::Permit(grant) => {
@@ -619,13 +671,16 @@ pub fn cleanup() -> Result<()> {
     replace_base(&[])
 }
 
-pub fn replace_base(apps: &[Vec<u8>]) -> Result<()> {
+pub fn replace_base(apps: &[Subject]) -> Result<()> {
     replace_base_keeping(apps, Permits::new())
 }
 
 /// Only the listed live permits are tolerated. Anything else aborts the edit.
-pub(crate) fn replace_base_keeping(apps: &[Vec<u8>], permits: Permits) -> Result<()> {
+pub(crate) fn replace_base_keeping(apps: &[Subject], permits: Permits) -> Result<()> {
     let e = Engine::open(false)?;
+    if apps.iter().any(|s| matches!(s, Subject::Package(_))) {
+        e.package_fields()?;
+    }
     e.transaction(0, || {
         let (provider, sub) = e.objects(!apps.is_empty())?;
         let rules = if provider {
@@ -675,7 +730,7 @@ impl Lease {
         &self.permits
     }
     /// `others` are the permits of every other live lease.
-    pub(crate) fn audit(&self, apps: &[Vec<u8>], others: &Permits) -> Result<()> {
+    pub(crate) fn audit(&self, apps: &[Subject], others: &Permits) -> Result<()> {
         self.session.transaction(FWPM_TXN_READ_ONLY, || {
             let mut permits = self.permits.clone();
             permits.extend(others);
@@ -684,7 +739,7 @@ impl Lease {
     }
 }
 pub(crate) fn authorize(
-    apps: &[Vec<u8>],
+    apps: &[Subject],
     waiting: &[usize],
     grant: Grant,
     others: &Permits,
@@ -716,7 +771,7 @@ pub(crate) fn authorize(
 
 /// A separate session, so interface changes never touch loopback permits.
 pub(crate) fn authorize_loopback(
-    apps: &[Vec<u8>],
+    apps: &[Subject],
     scopes: &[(usize, Loopback)],
     others: &Permits,
 ) -> Result<Lease> {
@@ -750,13 +805,58 @@ pub(crate) fn authorize_loopback(
 mod tests {
     use super::*;
     #[test]
+    fn family_matches_only_its_own_descriptor_across_all_lifetimes() -> Result<()> {
+        let app = Subject::Package("Example.Editor_0000000000000".into());
+        let other = Subject::Package("Example.EditorExtra_0000000000000".into());
+        let grant = Grant {
+            luid: 123,
+            source: Some("192.0.2.1".parse()?),
+        };
+        for layer in LAYERS {
+            for kind in [
+                Rule::Boot,
+                Rule::Persistent,
+                Rule::Permit(grant),
+                Rule::Loopback(Some(8080)),
+            ] {
+                let allowed = match kind {
+                    Rule::Boot | Rule::Persistent => true,
+                    Rule::Permit(_) => layer == LAYERS[0],
+                    Rule::Loopback(_) => layer == LAYERS[0] || layer == LAYERS[2],
+                };
+                let result = filter(&app, layer, kind, |rule| unsafe {
+                    assert!(allowed);
+                    let fields = slice::from_raw_parts(
+                        rule.filterCondition,
+                        rule.numFilterConditions as usize,
+                    );
+                    assert_eq!(fields[0].fieldKey, PACKAGE_FAMILY);
+                    assert_eq!(read_subject(&fields[0])?, app);
+                    assert_ne!(read_subject(&fields[0])?, other);
+                    assert_eq!(
+                        fields.len(),
+                        match kind {
+                            Rule::Boot | Rule::Persistent => 1,
+                            Rule::Permit(_) => 4,
+                            Rule::Loopback(_) if layer == LAYERS[0] => 4,
+                            Rule::Loopback(_) => 5,
+                        }
+                    );
+                    Ok(())
+                });
+                assert_eq!(result.is_ok(), allowed, "{result:?}");
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn equal_filter_counts_cannot_hide_incomplete_protection() {
-        let apps = vec![vec![1, 2], vec![3, 4]];
+        let apps = vec![Subject::Path(vec![1, 2]), Subject::Path(vec![3, 4])];
         let mut rules: Vec<Deny> = required(&apps)
             .into_iter()
             .map(|(app, layer, kind)| Deny {
                 id: 0,
-                app: app.to_vec(),
+                app: app.clone(),
                 layer,
                 kind,
             })
@@ -830,7 +930,7 @@ mod tests {
             "run before installing service"
         );
         let exe = std::env::current_exe()?;
-        let ids = vec![app_id(exe.to_str().unwrap())?];
+        let ids = vec![Subject::Path(app_id(exe.to_str().unwrap())?)];
         replace_base(&ids)?;
         struct Cleanup;
         impl Drop for Cleanup {
@@ -942,7 +1042,7 @@ mod tests {
                 Rule::Permit(any),
                 Rule::Permit(fixed),
             ] {
-                let result = filter(&[1, 2], *layer, kind, |rule| unsafe {
+                let result = filter(&Subject::Path(vec![1, 2]), *layer, kind, |rule| unsafe {
                     assert_eq!(rule.subLayerKey, SUB);
                     assert_eq!(rule.providerKey.as_ref(), Some(&PROVIDER));
                     let c =
@@ -983,64 +1083,76 @@ mod tests {
         }
         assert!(
             filter(
-                &[1],
+                &Subject::Path(vec![1]),
                 LAYERS[0],
                 Rule::Permit(Grant { luid: 0, ..any }),
                 |_| Ok(())
             )
             .is_err()
         );
-        assert!(filter(&[], LAYERS[0], Rule::Persistent, |_| Ok(())).is_err());
+        assert!(
+            filter(&Subject::Path(vec![]), LAYERS[0], Rule::Persistent, |_| Ok(
+                ()
+            ))
+            .is_err()
+        );
     }
     #[test]
     fn loopback_permits_require_the_real_loopback_range() {
         for layer in LAYERS {
             for port in [None, Some(8080), Some(0)] {
                 let connect = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-                let result = filter(&[1, 2], layer, Rule::Loopback(port), |rule| unsafe {
-                    assert_eq!(rule.action.r#type, FWP_ACTION_PERMIT);
-                    assert_eq!(rule.flags.0, 0);
-                    assert_eq!(rule.weight.Anonymous.uint8, 14);
-                    let c =
-                        slice::from_raw_parts(rule.filterCondition, rule.numFilterConditions as _);
-                    let keys: HashSet<_> = c.iter().map(|v| v.fieldKey).collect();
-                    assert_eq!(keys.len(), c.len(), "repeated fields are ORed by WFP");
-                    let mut expected = vec![
-                        FWPM_CONDITION_ALE_APP_ID,
-                        FWPM_CONDITION_FLAGS,
-                        FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    ];
-                    if !connect {
-                        expected.push(FWPM_CONDITION_IP_LOCAL_ADDRESS);
-                    }
-                    if port.is_some() {
-                        expected.push(if connect {
-                            FWPM_CONDITION_IP_REMOTE_PORT
-                        } else {
-                            FWPM_CONDITION_IP_LOCAL_PORT
-                        });
-                    }
-                    assert_eq!(c.iter().map(|v| v.fieldKey).collect::<Vec<_>>(), expected);
-                    for v in c {
-                        let value = &v.conditionValue;
-                        if v.fieldKey == FWPM_CONDITION_FLAGS {
-                            assert_eq!(v.matchType, FWP_MATCH_FLAGS_ALL_SET);
-                            assert_eq!(value.r#type, FWP_UINT32);
-                            assert_eq!(value.Anonymous.uint32, FWP_CONDITION_FLAG_IS_LOOPBACK);
-                            continue;
+                let result = filter(
+                    &Subject::Path(vec![1, 2]),
+                    layer,
+                    Rule::Loopback(port),
+                    |rule| unsafe {
+                        assert_eq!(rule.action.r#type, FWP_ACTION_PERMIT);
+                        assert_eq!(rule.flags.0, 0);
+                        assert_eq!(rule.weight.Anonymous.uint8, 14);
+                        let c = slice::from_raw_parts(
+                            rule.filterCondition,
+                            rule.numFilterConditions as _,
+                        );
+                        let keys: HashSet<_> = c.iter().map(|v| v.fieldKey).collect();
+                        assert_eq!(keys.len(), c.len(), "repeated fields are ORed by WFP");
+                        let mut expected = vec![
+                            FWPM_CONDITION_ALE_APP_ID,
+                            FWPM_CONDITION_FLAGS,
+                            FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        ];
+                        if !connect {
+                            expected.push(FWPM_CONDITION_IP_LOCAL_ADDRESS);
                         }
-                        assert_eq!(v.matchType, FWP_MATCH_EQUAL);
-                        if value.r#type == FWP_V4_ADDR_MASK {
-                            let range = &*value.Anonymous.v4AddrMask;
-                            assert_eq!((range.addr, range.mask), (0x7f000000, 0xff000000));
-                        } else if value.r#type == FWP_UINT16 {
-                            assert_eq!(Some(value.Anonymous.uint16), port);
-                        } else {
-                            assert_eq!(value.r#type, FWP_BYTE_BLOB_TYPE);
+                        if port.is_some() {
+                            expected.push(if connect {
+                                FWPM_CONDITION_IP_REMOTE_PORT
+                            } else {
+                                FWPM_CONDITION_IP_LOCAL_PORT
+                            });
                         }
-                    }
-                    Ok(())
-                });
+                        assert_eq!(c.iter().map(|v| v.fieldKey).collect::<Vec<_>>(), expected);
+                        for v in c {
+                            let value = &v.conditionValue;
+                            if v.fieldKey == FWPM_CONDITION_FLAGS {
+                                assert_eq!(v.matchType, FWP_MATCH_FLAGS_ALL_SET);
+                                assert_eq!(value.r#type, FWP_UINT32);
+                                assert_eq!(value.Anonymous.uint32, FWP_CONDITION_FLAG_IS_LOOPBACK);
+                                continue;
+                            }
+                            assert_eq!(v.matchType, FWP_MATCH_EQUAL);
+                            if value.r#type == FWP_V4_ADDR_MASK {
+                                let range = &*value.Anonymous.v4AddrMask;
+                                assert_eq!((range.addr, range.mask), (0x7f000000, 0xff000000));
+                            } else if value.r#type == FWP_UINT16 {
+                                assert_eq!(Some(value.Anonymous.uint16), port);
+                            } else {
+                                assert_eq!(value.r#type, FWP_BYTE_BLOB_TYPE);
+                            }
+                        }
+                        Ok(())
+                    },
+                );
                 assert_eq!(
                     result.is_ok(),
                     port != Some(0) && (connect || layer == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)

@@ -116,6 +116,14 @@ impl Report {
             {
                 "部分程序需要处理"
             }
+            Status::Blocked
+                if self
+                    .policy
+                    .as_ref()
+                    .is_some_and(|s| !s.unconfirmed.is_empty()) =>
+            {
+                "路径需要核对"
+            }
             Status::Blocked => "仅保留阻断",
             Status::Active => "保护已开启",
         }
@@ -219,6 +227,7 @@ impl Action {
         };
         match command {
             "add" => "添加",
+            "add-package" | "replace-package" => "确认整包",
             "remove-path" | "remove-family" => "移除",
             "select" => "切换",
             "loopback" => "保存",
@@ -236,6 +245,9 @@ impl Action {
                 pipe::request(cmd)?;
                 Ok(match op {
                     "add" => format!("已添加 {}", process::name(arg)),
+                    "add-package" | "replace-package" => {
+                        "已登记整包规则，请核对授权状态。包外进程不在范围内。".into()
+                    }
                     "remove-path" => format!("已移除 {}", process::name(arg)),
                     "remove-family" => format!(
                         "已移除 {} 及其子程序",

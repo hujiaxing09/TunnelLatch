@@ -129,15 +129,56 @@ pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
     Ok(entries)
 }
 
+// A package can have any number of differently named EXEs. Check the token
+// once per process for all selected families, never for installing new denies.
+fn older_packages(entries: &[(u32, u32, String)]) -> Result<HashMap<String, u64>> {
+    let mut oldest = HashMap::<String, u64>::new();
+    for &(pid, _, _) in entries {
+        if pid == 0 || pid == 4 {
+            continue;
+        }
+        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) => Handle(h),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => continue,
+            Err(e) => anyhow::bail!("无法确认进程 {pid} 的包身份，暂不授权。{e}"),
+        };
+        if let Some(family) = crate::package::process_family(handle.0)? {
+            let (_, created) = identity(handle.0)?;
+            let time = oldest.entry(family.to_ascii_lowercase()).or_insert(created);
+            *time = (*time).min(created);
+        }
+    }
+    Ok(oldest)
+}
+
 // A pre-existing socket cannot be made safe retroactively. Withhold the
 // entire image's permit until every instance predating its deny has exited.
 pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Vec<usize>> {
     let entries = snapshot()?;
     let mut pending = Vec::new();
+    let mut packages = None;
     for (i, app) in apps.iter().enumerate() {
         let Some(since) = app.blocked_at else {
             continue;
         };
+        if let Some(pfn) = app.family() {
+            if since != 0 {
+                let times = packages.get_or_insert_with(|| older_packages(&entries));
+                let blocked = match times {
+                    Ok(map) => map
+                        .get(&pfn.to_ascii_lowercase())
+                        .is_some_and(|time| *time <= since),
+                    Err(e) => {
+                        tracing::warn!(error=%e, "无法排除旧实例，整包保持阻断");
+                        true
+                    }
+                };
+                if blocked {
+                    pending.push(i);
+                }
+            }
+            continue;
+        }
         let key = app.path.to_lowercase();
         for (pid, _, exe) in &entries {
             if name(&key) != exe {

@@ -1,9 +1,9 @@
 use crate::{
     loopback::Loopback,
     network::{self, Identity},
-    pipe,
+    package, pipe,
     process::Families,
-    wfp,
+    wfp::{self, Subject},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use windows::{Win32::Storage::FileSystem::*, core::HSTRING};
 pub struct App {
     pub path: String,
     // Retain the exact BFE identity even if an update temporarily removes the executable.
-    id: Vec<u8>,
+    id: Subject,
     // FILETIME sampled after the first deny commit, never before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_at: Option<u64>,
@@ -46,8 +46,14 @@ fn local(path: &str) -> Result<()> {
 }
 
 impl App {
-    pub fn id(&self) -> &[u8] {
+    pub fn id(&self) -> &Subject {
         &self.id
+    }
+    pub fn family(&self) -> Option<&str> {
+        match &self.id {
+            Subject::Package(pfn) => Some(pfn),
+            _ => None,
+        }
     }
 
     pub fn resolve(path: &str) -> Result<Self> {
@@ -57,7 +63,7 @@ impl App {
         let resolved = full.to_str().context("文件名不是有效的 Unicode")?;
         let path = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
         local(path)?;
-        let id = wfp::app_id(path)?;
+        let id = Subject::Path(wfp::app_id(path)?);
         Ok(Self {
             path: path.to_owned(),
             id,
@@ -227,7 +233,7 @@ impl Snapshot {
 #[derive(Default)]
 pub struct Base {
     /// Saved identities in app order, then any newly resolved ones.
-    pub ids: Vec<Vec<u8>>,
+    pub ids: Vec<Subject>,
     pub issue: Option<String>,
     /// Apps without a permit: an unconfirmed image and its whole group.
     /// Unrelated applications keep their authorization.
@@ -270,12 +276,36 @@ impl Config {
             );
         }
         for (i, app) in self.apps.iter().enumerate() {
+            match &app.id {
+                Subject::Path(id) => ensure!(
+                    !app.path.starts_with(package::PREFIX)
+                        && (4..=65536).contains(&id.len())
+                        && id.ends_with(&[0, 0])
+                        && id.len() % 2 == 0,
+                    "无效的 App ID"
+                ),
+                Subject::Package(pfn) => {
+                    package::validate(pfn)?;
+                    ensure!(
+                        app.path.strip_prefix(package::PREFIX) == Some(pfn),
+                        "包身份与登记不一致"
+                    );
+                    for other in &self.apps {
+                        if let Subject::Path(_) = &other.id {
+                            ensure!(
+                                !package::folder(&other.path)
+                                    .and_then(package::from_folder)
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(pfn)),
+                                "同一包不能同时配置路径规则与包规则，请选择原路径确认转换"
+                            );
+                        }
+                    }
+                }
+            }
             ensure!(
-                app.id.len() >= 4
-                    && app.id.len() <= 65536
-                    && app.id.ends_with(&[0, 0])
-                    && app.id.len() % 2 == 0
-                    && !self.apps[..i].iter().any(|other| other.id == app.id),
+                !self.apps[..i]
+                    .iter()
+                    .any(|other| other.id == app.id || other.path.eq_ignore_ascii_case(&app.path)),
                 "无效或重复的 App ID"
             );
         }
@@ -283,7 +313,9 @@ impl Config {
         for (root, members) in &self.families {
             for path in std::iter::once(root).chain(members) {
                 ensure!(
-                    assigned.insert(path) && self.apps.iter().any(|a| a.path == *path),
+                    !path.starts_with(package::PREFIX)
+                        && assigned.insert(path)
+                        && self.apps.iter().any(|a| a.path == *path),
                     "应用分组无效"
                 );
             }
@@ -306,7 +338,7 @@ impl Config {
         });
         self != other && *self == copy
     }
-    pub(crate) fn ids(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn ids(&self) -> Vec<Subject> {
         self.apps.iter().map(|app| app.id.clone()).collect()
     }
     pub fn base(&self) -> Base {
@@ -316,6 +348,10 @@ impl Config {
         }
         base.ids = self.ids();
         for (index, app) in self.apps.iter().enumerate() {
+            // A PFN stays valid across removal of every old image.
+            if app.family().is_some() {
+                continue;
+            }
             // Cover both device paths after a volume remap, but never follow a
             // redirected path into another program or grant an unconfirmed ID.
             let problem = match App::resolve(&app.path) {
@@ -330,7 +366,7 @@ impl Config {
                     )
                 }
                 Ok(_) => format!("{} 路径已重定向，新目标不在保护范围", app.path),
-                Err(e) => format!("程序身份未确认，仅保留已知身份的拒绝。{e:#}"),
+                Err(e) => format!("仅保留原路径阻断，换路径后的版本未受保护。{e:#}"),
             };
             base.issue.get_or_insert(problem);
             base.unconfirmed.push(index);
@@ -354,8 +390,52 @@ impl Config {
         let mut new = self.clone();
         let (op, arg) = command.split_once(' ').unwrap_or((command, ""));
         match (op, arg) {
-            ("enable", "") => new.enabled = true,
+            ("enable", "") => {
+                if self.apps.iter().any(|app| app.family().is_some()) {
+                    wfp::inspect_package().context("当前系统不支持所需的 WFP 包身份条件")?;
+                }
+                new.enabled = true
+            }
             ("disable", "") => new.enabled = false,
+            ("add-package" | "replace-package", arg) => {
+                let (confirmed, path) = arg
+                    .split_once(' ')
+                    .context("请明确确认整包的包族名和 EXE 路径")?;
+                let pfn = package::resolve(path)?;
+                ensure!(
+                    confirmed.eq_ignore_ascii_case(&pfn),
+                    "包身份已变化，请重新核对并确认范围"
+                );
+                wfp::inspect_package().context("当前系统不支持所需的 WFP 包身份条件")?;
+                if op == "replace-package" {
+                    let index = self
+                        .apps
+                        .iter()
+                        .position(|a| a.path.eq_ignore_ascii_case(path))
+                        .context("原路径已变更，请重新确认")?;
+                    ensure!(
+                        !self
+                            .families
+                            .iter()
+                            .any(|(root, m)| root == &self.apps[index].path
+                                || m.contains(&self.apps[index].path)),
+                        "此路径属于应用分组，不能自动替换"
+                    );
+                    let current = App::resolve(path)?;
+                    ensure!(
+                        current.id == self.apps[index].id,
+                        "原路径身份已变化，请重新核对"
+                    );
+                    new.apps.remove(index);
+                }
+                new.apps.push(App {
+                    path: format!("{}{pfn}", package::PREFIX),
+                    id: Subject::Package(pfn),
+                    blocked_at: None,
+                    loopback: Loopback::Strict,
+                });
+                new.check_size()?;
+            }
             ("add" | "add-many" | "add-children", _) => {
                 let mut request = AddRequest::parse(command)?;
                 self.snapshot(false, "").check_add(&mut request)?;
@@ -539,9 +619,9 @@ fn save(dir: &Path, config: &Config) -> Result<()> {
 // The caller has already revoked all permits. A failure here is fatal to this
 // worker. A new worker reconciles the last atomically published configuration.
 fn transition(
-    before: &[Vec<u8>],
-    after: &[Vec<u8>],
-    mut set: impl FnMut(&[Vec<u8>]) -> Result<()>,
+    before: &[Subject],
+    after: &[Subject],
+    mut set: impl FnMut(&[Subject]) -> Result<()>,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut union = before.to_vec();
@@ -559,7 +639,7 @@ fn transition(
     }
     Ok(())
 }
-pub(crate) fn commit(dir: &Path, before: &[Vec<u8>], new: &mut Config, base: &Base) -> Result<()> {
+pub(crate) fn commit(dir: &Path, before: &[Subject], new: &mut Config, base: &Base) -> Result<()> {
     transition(before, &base.ids, wfp::replace_base, || {
         if new.enabled {
             let now = crate::process::now();
@@ -588,7 +668,7 @@ mod tests {
             }),
             apps: vec![App {
                 path: format!(r"C:\{n}.exe"),
-                id: vec![n, 0, 0, 0],
+                id: Subject::Path(vec![n, 0, 0, 0]),
                 blocked_at: None,
                 loopback: Loopback::Strict,
             }],
@@ -601,6 +681,52 @@ mod tests {
         assert!(decoded.standard && decoded.families.unwrap().is_empty());
         assert!(state.contains(r"C:\1.exe") && !state.contains(r"C:\helper.exe"));
     }
+    fn package_config() -> Config {
+        let mut c = fixture(1);
+        let pfn = "Example.Editor_0000000000000";
+        c.apps[0].id = Subject::Package(pfn.into());
+        c.apps[0].path = format!("msix:{pfn}");
+        c
+    }
+
+    #[test]
+    fn package_identity_survives_missing_images_and_coexists_with_v1_paths() -> Result<()> {
+        let mut c = package_config();
+        c.validate()?;
+        assert!(c.base().unconfirmed.is_empty());
+        let mut old = fixture(1);
+        let text = toml::to_string(&old)?;
+        assert!(text.contains("id = [1, 0, 0, 0]"));
+        old.apps[0].path = r"C:\Other\Editor.exe".into();
+        c.apps.extend(old.apps);
+        let c = c.edit(&format!("loopback 4321 {}", c.apps[0].path))?;
+        let copy: Config = toml::from_str(&toml::to_string(&c)?)?;
+        copy.validate()?;
+        assert_eq!(copy, c);
+        assert_eq!(copy.base().unconfirmed, [1]);
+        assert_eq!(copy.edit("remove 1")?.apps, [c.apps[1].clone()]);
+        Ok(())
+    }
+
+    #[test]
+    fn package_rejects_ambiguous_or_injected_scopes() {
+        let mut c = package_config();
+        c.apps.extend(fixture(2).apps);
+        c.apps[1].path =
+            r"C:\Program Files\WindowsApps\Example.Editor_9.0.0.0_x64__0000000000000\Other.exe"
+                .into();
+        assert!(c.validate().is_err());
+        c.apps.pop();
+        c.apps[0].path = r"C:\test.exe".into();
+        assert!(c.validate().is_err());
+        for pfn in ["", "abc", "name_12345", "a\"))", "a\0b", "*_0000000000000"] {
+            assert!(package::descriptor(pfn).is_err());
+        }
+        let exe = std::env::current_exe().unwrap();
+        let cmd = format!("add-package Example.Editor_0000000000000 {}", exe.display());
+        assert!(fixture(1).edit(&cmd).is_err());
+    }
+
     #[test]
     fn loopback_is_strict_by_default_and_set_per_image() {
         let mut c = fixture(1);
@@ -648,7 +774,7 @@ mod tests {
         full.apps = (0..MAX_APPS)
             .map(|n| App {
                 path: format!(r"C:\{}\{n}.exe", "a".repeat(370)),
-                id: vec![n as u8, 1, 0, 0],
+                id: Subject::Path(vec![n as u8, 1, 0, 0]),
                 blocked_at: None,
                 loopback: Loopback::Strict,
             })
@@ -679,7 +805,7 @@ mod tests {
     #[test]
     fn crash_at_each_commit_boundary() {
         for fail in 0..=3 {
-            let (old, new) = (vec![vec![1]], vec![vec![2]]);
+            let (old, new) = (vec![Subject::Path(vec![1])], vec![Subject::Path(vec![2])]);
             let active = RefCell::new(old.clone());
             let desired = RefCell::new(old.clone());
             let mut stage = 0;
