@@ -26,8 +26,11 @@ try {
         $copy = Join-Path $work (Split-Path -Leaf $exe)
         # After a run, Windows can keep the file in use for a while.
         if (!(Test-Path -LiteralPath $copy)) { Copy-Item -LiteralPath $exe -Destination $copy }
-        # The folders of the calling administrator are closed to this user.
-        [IO.File]::WriteAllText("$work\run.cmd", "@set TEMP=$work`r`n@set TMP=$work`r`n@`"$copy`" $list > `"$work\out.txt`" 2>&1`r`n@exit /b %ERRORLEVEL%`r`n")
+        # The folders of the calling administrator are closed to this user. Tests
+        # name theirs by PID, which Windows can use again in the next run.
+        $temp = Join-Path $work ([guid]::NewGuid())
+        New-Item -ItemType Directory $temp | Out-Null
+        [IO.File]::WriteAllText("$work\run.cmd", "@set TEMP=$temp`r`n@set TMP=$temp`r`n@`"$copy`" $list > `"$work\out.txt`" 2>&1`r`n@exit /b %ERRORLEVEL%`r`n")
         $p = Start-Process "$env:SystemRoot\System32\cmd.exe" "/d /c $work\run.cmd" -Credential $credential -LoadUserProfile -WorkingDirectory $work -WindowStyle Hidden -PassThru
         $null = $p.Handle
         $p.WaitForExit()
