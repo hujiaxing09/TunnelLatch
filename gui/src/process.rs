@@ -138,8 +138,11 @@ pub fn desktop() -> Result<IShellDispatch2> {
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
         let empty = VARIANT::default();
-        let desktop =
-            windows.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)?;
+        // During the first sign-in, Windows shows setup pages and no desktop.
+        let desktop = windows
+            .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)
+            .ok()
+            .context("没有找到当前用户的桌面，请先登录并完成 Windows 的首次设置")?;
         let provider: IServiceProvider = desktop.cast()?;
         let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser)?;
         let view: IDispatch = browser

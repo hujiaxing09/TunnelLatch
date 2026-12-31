@@ -756,7 +756,6 @@ impl Panel {
             {
                 loopback = Some(path.clone());
             }
-            let package = scope.is_some_and(|s| scope::package(path).as_deref() == Some(s));
             if button_with_id(
                 ui,
                 protection_id(path, "launch"),
@@ -764,10 +763,9 @@ impl Panel {
                 "启动",
                 "\u{E768}",
                 Kind::Soft,
-                active && live && !waiting && !unconfirmed && !package,
+                active && live && !waiting && !unconfirmed,
             )
             .on_hover_text(match status {
-                _ if package => "MSIX 应用由系统启动，请从开始菜单打开".into(),
                 _ if !live => locked.unwrap_or_default().to_owned(),
                 _ if unconfirmed => format!("暂不能启动\n{}", s.identity_issue),
                 _ if waiting => format!(

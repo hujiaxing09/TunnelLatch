@@ -1,5 +1,5 @@
 use crate::{
-    process,
+    package, process,
     tasks::{self, Target},
 };
 use anyhow::{Context, Result, ensure};
@@ -274,8 +274,12 @@ impl Action {
             Self::Launch(path) => {
                 let state = pipe::request(&format!("prepare {path}"))?;
                 let state: Snapshot = toml::from_str(&state)?;
-                let image = current_image(&state, path)?;
-                process::launch(&image).context("资源管理器未能启动程序")?;
+                if package::is(path) {
+                    package::launch(path, &state)?;
+                } else {
+                    let image = current_image(&state, path)?;
+                    process::launch(&image).context("资源管理器未能启动程序")?;
+                }
                 Ok(format!("已请求启动 {}", process::name(path)))
             }
             Self::End(target) => {
@@ -426,6 +430,68 @@ mod tests {
         std::fs::write(&old, "").unwrap();
         assert_eq!(current_image(&state, &old).unwrap(), old);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Lab scripts say what to start, and what has to run then or why not.
+    #[test]
+    #[ignore = "disposable Windows desktop only, see lab/TestPackage.ps1"]
+    fn isolated_launch_like_the_button() -> Result<()> {
+        let get = |name: &str| std::env::var(name).unwrap_or_default();
+        let path = get("TL_TEST_LAUNCH");
+        ensure!(!path.is_empty(), "test not enabled");
+        let (starts, refused, scope) = (
+            get("TL_TEST_STARTS"),
+            get("TL_TEST_REFUSED"),
+            get("TL_TEST_SCOPE"),
+        );
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        let scope = scope.trim_end_matches('*');
+        let result = if scope.is_empty() {
+            Action::Launch(path.clone()).apply()
+        } else {
+            let state = Snapshot {
+                paths: vec![path.clone()],
+                scopes: vec![scope.trim_matches('-').into()],
+                ..Default::default()
+            };
+            package::launch(&path, &state).map(|()| String::new())
+        };
+        println!("{result:?}");
+        if !refused.is_empty() {
+            let e = format!("{:#}", result.err().context("it was started")?);
+            let reason = match refused.as_str() {
+                "permit" => "未获得该程序的联网授权",
+                "waiting" => "旧实例",
+                "scope" => "不在保护范围内",
+                "entries" => "多个入口",
+                "missing" => "没有安装此应用包",
+                _ => anyhow::bail!("unknown reason {refused}"),
+            };
+            ensure!(e.contains(reason), "another reason");
+            ensure!(!package::is(&path) || scope.is_empty() || e.contains("开始菜单"));
+            return Ok(());
+        }
+        result?;
+        for _ in 0..100 {
+            thread::sleep(Duration::from_millis(100));
+            let rows = process::list(std::slice::from_ref(&starts), &[])?.rows;
+            if let Some(p) = rows.into_iter().find(|p| p.protected) {
+                let identity = package::identity(p.pid);
+                println!("{p:?} {identity:?}");
+                ensure!(package::same_user_as_the_desktop(p.pid)?);
+                let state = Snapshot {
+                    paths: vec![starts.clone()],
+                    ..Default::default()
+                };
+                let target = Target {
+                    process: p,
+                    service: None,
+                };
+                println!("{}", tasks::end(&target, &state)?);
+                ensure!(identity.is_some() == package::is(&path), "package identity");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("{starts} is not running")
     }
     #[test]
     fn unreadable_processes_are_never_reported_as_stopped() {

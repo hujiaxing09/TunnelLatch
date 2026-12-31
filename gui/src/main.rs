@@ -9,6 +9,7 @@ mod dialogs;
 mod hero;
 mod loopback;
 mod monitor;
+mod package;
 mod picker;
 mod process;
 mod style;
