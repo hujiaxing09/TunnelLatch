@@ -22,9 +22,8 @@ pub struct Edit {
 }
 
 impl Edit {
-    /// None if the service or the location only allows an exact path.
+    /// None if the location only allows an exact path.
     pub fn new(policy: &policy::Snapshot, path: &str) -> Option<Self> {
-        policy.scopes.as_ref()?;
         let mut scopes = scope::choices(path);
         let listed = policy.paths.iter().any(|p| p == path);
         let saved = policy.scope_of(path);
@@ -191,8 +190,6 @@ impl Edit {
 fn recommends_the_folder_and_only_submits_a_change() {
     let path = r"D:\Apps\Editor\app-1.0\Editor.exe";
     let mut policy = policy::Snapshot::default();
-    assert!(Edit::new(&policy, path).is_none(), "an old service");
-    policy.scopes = Some(vec![]);
     assert!(Edit::new(&policy, r"D:\Editor.exe").is_none());
     let mut edit = Edit::new(&policy, path).unwrap();
     let command = |edit: &Edit| match edit.job() {
@@ -206,20 +203,20 @@ fn recommends_the_folder_and_only_submits_a_change() {
 
     // An existing exact rule opens with the recommendation, not its old state.
     policy.paths = vec![path.into(), r"D:\Apps\Editor\tool.exe".into()];
-    policy.scopes = Some(vec![String::new(); 2]);
+    policy.scopes = vec![String::new(); 2];
     let mut edit = Edit::new(&policy, path).unwrap();
     assert_eq!((command(&edit), edit.verb()), (wanted, "保存"));
     edit.pick = edit.scopes.len();
     assert!(edit.job().is_err());
 
     // A wider folder never takes over loopback access without saying so.
-    policy.loopback = Some(vec!["8080".parse().unwrap(), Default::default()]);
+    policy.loopback = vec!["8080".parse().unwrap(), Default::default()];
     let mut edit = Edit::new(&policy, path).unwrap();
     assert!(edit.resets_loopback());
     edit.pick = edit.scopes.len();
     assert!(!edit.resets_loopback());
 
-    policy.scopes = Some(vec![r"D:\Apps\Editor\".into(), String::new()]);
+    policy.scopes = vec![r"D:\Apps\Editor\".into(), String::new()];
     assert!(!Edit::new(&policy, path).unwrap().resets_loopback());
     let mut edit = Edit::new(&policy, path).unwrap();
     assert!(edit.job().is_err());

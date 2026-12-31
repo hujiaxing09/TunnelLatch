@@ -15,10 +15,6 @@ pub fn submit(command: &str, mut send: impl FnMut(&str) -> Result<String>) -> Re
         return Ok("程序已在保护列表中，无需重复加入".into());
     }
     if let Some(parent) = request.parent {
-        ensure!(
-            before.standard && before.families.is_some(),
-            "当前服务不支持子程序分组，请更新标准版服务"
-        );
         send(&format!(
             "add-children {parent}|{}",
             request.paths.join("|")
@@ -37,13 +33,9 @@ pub fn submit(command: &str, mut send: impl FnMut(&str) -> Result<String>) -> Re
         if let Some(parent) = request.parent {
             ensure!(
                 state.contains(parent)
-                    && state
-                        .families
+                    && state.families.values().any(|members| members
                         .iter()
-                        .flat_map(|f| f.values())
-                        .any(|members| members
-                            .iter()
-                            .any(|p| tunnellatch::wfp::lower(p) == tunnellatch::wfp::lower(path))),
+                        .any(|p| tunnellatch::wfp::lower(p) == tunnellatch::wfp::lower(path))),
                 "未能核对子程序分组，请刷新并检查保护列表"
             );
         }

@@ -61,9 +61,6 @@ fn fixture() -> Panel {
                 )),
                 unreadable: Vec::new(),
                 policy: Some(Snapshot {
-                    families: Some(Default::default()),
-                    batch_add: true,
-                    standard: true,
                     enabled: true,
                     granted: true,
                     interface: Some(adapter.identity.clone()),
@@ -137,7 +134,13 @@ fn click_a_filtered_process_adds_its_path() {
     frame(&ctx, &mut panel, vec![Event::Text("谷歌".into())]);
     assert_eq!(panel.picker.as_ref().unwrap().query, "谷歌");
     click(&ctx, &mut panel, pos2(700., 252.));
-    assert!(matches!(panel.next,Some(Action::Edit(ref cmd)) if cmd==&format!("add {chrome}")));
+    let Some(Dialog::Coverage(edit)) = &panel.dialog else {
+        panic!("no choice of what to protect");
+    };
+    let folder = chrome.strip_suffix("chrome.exe").unwrap();
+    assert!(
+        matches!(edit.job(), Ok(Action::Edit(cmd)) if cmd == format!("cover {folder}|{chrome}"))
+    );
 }
 
 fn frame(ctx: &Context, panel: &mut Panel, events: Vec<Event>) {
@@ -231,7 +234,8 @@ fn bulk_add_lists_every_image_and_submits_only_the_checked_ones() {
     let mut panel = fixture();
     let policy = panel.report.policy.as_mut().unwrap();
     policy.enabled = false;
-    let root = r"C:\Apps\Editor\editor.exe";
+    // Its folder is shared, so there is nothing to choose.
+    let root = r"C:\Program Files\editor.exe";
     panel.plan_app(root);
     assert!(matches!(panel.next.take(), Some(Action::Edit(cmd)) if cmd == format!("add {root}")));
     let ctx = Context::default();
@@ -282,15 +286,10 @@ fn loopback_dialog_saves_the_chosen_mode_for_one_image() {
     let ctx = Context::default();
     style::fonts(&ctx).unwrap();
     let mut panel = grouped_fixture();
-    // A 0.2.1 service reports no modes. Do not offer an edit it would reject.
-    frame(&ctx, &mut panel, vec![]);
     let button = pos2(1048. - 171., 475.);
-    click(&ctx, &mut panel, button);
-    assert!(matches!(&panel.dialog, Some(Dialog::Details(s)) if s.contains("更新")));
-    panel.dialog = None;
     let policy = panel.report.policy.as_mut().unwrap();
     let root = policy.paths[0].clone();
-    policy.loopback = Some(vec![Default::default(); policy.paths.len()]);
+    policy.loopback = vec![Default::default(); policy.paths.len()];
     for _ in 0..3 {
         frame(&ctx, &mut panel, vec![]);
     }
@@ -329,11 +328,7 @@ fn grouped_fixture() -> Panel {
     let policy = panel.report.policy.as_mut().unwrap();
     policy.paths.swap(0, 2);
     policy.paths.push(child.clone());
-    policy
-        .families
-        .as_mut()
-        .unwrap()
-        .insert(group.main.path.clone(), vec![child]);
+    policy.families.insert(group.main.path.clone(), vec![child]);
     panel
 }
 
@@ -341,12 +336,7 @@ fn multiple_families() -> Panel {
     let mut panel = grouped_fixture();
     let s = panel.report.policy.as_mut().unwrap();
     for (i, count) in [(0, 5), (1, 2)] {
-        let children = s
-            .families
-            .as_mut()
-            .unwrap()
-            .entry(s.paths[i].clone())
-            .or_default();
+        let children = s.families.entry(s.paths[i].clone()).or_default();
         for n in 0..count {
             let path = format!(r"C:\Tools\App{i}\bin{n}\helper.exe");
             s.paths.push(path.clone());
@@ -389,12 +379,7 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     let s = report.policy.as_mut().unwrap();
     let child = r"C:\Added\helper.exe".to_owned();
     s.paths.push(child.clone());
-    s.families
-        .as_mut()
-        .unwrap()
-        .get_mut(&paths[1])
-        .unwrap()
-        .push(child);
+    s.families.get_mut(&paths[1]).unwrap().push(child);
     panel.receive(
         Update {
             report,
@@ -438,10 +423,7 @@ fn scrolling_never_retargets_a_protection_button() {
             let action = if children {
                 let root = r"C:\Main.exe".to_owned();
                 s.paths.insert(0, root.clone());
-                s.families
-                    .as_mut()
-                    .unwrap()
-                    .insert(root.clone(), paths.clone());
+                s.families.insert(root.clone(), paths.clone());
                 panel.expanded_families.insert(root);
                 "remove-child"
             } else {
@@ -713,7 +695,7 @@ fn enter_confirms_only_harmless_dialogs_and_f5_refreshes() {
     };
     panel.plan_app(r"C:\Apps\Editor\editor.exe");
     assert!(
-        matches!(press(&mut panel, Key::Enter), Some(Action::Edit(cmd)) if cmd.starts_with("add "))
+        matches!(press(&mut panel, Key::Enter), Some(Action::Edit(cmd)) if cmd.starts_with("cover "))
     );
     assert!(panel.dialog.is_none());
     let main = panel.report.groups.as_ref().unwrap()[0].main.clone();
@@ -859,7 +841,7 @@ fn a_posted_wakeup_reaches_the_handler_without_a_window_frame() {
 #[test]
 fn adding_while_enabled_confirms_only_the_chosen_image() {
     let mut panel = fixture();
-    let root = r"C:\Apps\Editor\editor.exe";
+    let root = r"C:\Program Files\editor.exe";
     panel.plan_app(root);
     assert!(
         matches!(panel.dialog, Some(Dialog::Confirm(_, _, Action::Edit(cmd))) if cmd == format!("add {root}"))
@@ -963,12 +945,7 @@ impl eframe::App for Gallery {
                 }
                 3 => self.0.dialog = Some(Dialog::Source(self.0.adapters[0].clone())),
                 4 => self.0.page = Page::Settings,
-                5 => {
-                    self.0.report.policy = Some(Snapshot {
-                        standard: true,
-                        ..Default::default()
-                    })
-                }
+                5 => self.0.report.policy = Some(Snapshot::default()),
                 6 => self.0.dialog = Some(Dialog::Adapter),
                 7 => {
                     self.0.report = Report {
@@ -1045,7 +1022,7 @@ impl eframe::App for Gallery {
                     let mut modes = vec![Default::default(); s.paths.len()];
                     modes[0] = "8080,9000".parse().unwrap();
                     modes[1] = "compatible".parse().unwrap();
-                    s.loopback = Some(modes);
+                    s.loopback = modes;
                     s.loopback_granted = true;
                     if self.1 == 13 {
                         let path = s.paths[0].clone();

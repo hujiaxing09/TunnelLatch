@@ -366,11 +366,7 @@ mod tests {
                 assert!(!child_proc.protected);
                 let updated = config.edit(&format!("add-children {parent}|{path}"))?;
                 let state = updated.snapshot(false, "");
-                let groups = monitor(
-                    list(&state.paths, &[])?.rows,
-                    state.families.as_ref().unwrap(),
-                    &[],
-                );
+                let groups = monitor(list(&state.paths, &[])?.rows, &state.families, &[]);
                 ensure!(
                     groups.len() == 1
                         && groups[0]

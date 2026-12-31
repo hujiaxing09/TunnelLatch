@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use tunnellatch::{network, pipe, policy, wfp};
 
-const USAGE: &str = "TunnelLatch 标准版。支持独立 TUN 和全隧道 TAP-Windows，不支持纯系统代理。\n\
+const USAGE: &str = "TunnelLatch 命令行工具。支持独立 TUN 和全隧道 TAP-Windows，不支持纯系统代理。\n\
 tlctl doctor | interfaces | route <GUID> <IP> | id <EXE> | status | select <GUID> [auto|IPv4] | add <EXE> | scopes <EXE> | cover <目录前缀> <EXE> | remove <编号> | enable | disable\n\
 tlctl scopes 列出可保护的安装目录，cover 按其中一项保护整个目录，程序更新后仍然有效。\n\
 tlctl loopback <strict|compatible|端口[,端口]> <EXE>    本机回环访问，默认 strict";

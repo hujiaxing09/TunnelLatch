@@ -462,8 +462,7 @@ impl Worker {
         self.sync_loopback(&gate, &config);
         self.check_network(&mut gate, &config);
         ready()?;
-        let mode = "标准模式";
-        tracing::info!(mode, "服务就绪");
+        tracing::info!("服务就绪");
         const INTERVAL: Duration = Duration::from_secs(45);
         let mut next = Instant::now() + INTERVAL;
         let mut retry = Instant::now();
@@ -600,7 +599,7 @@ impl Worker {
                     if !self.local.issue.is_empty() {
                         summary.push_str(&format!("本机回环保持阻断  {}\n", self.local.issue));
                     }
-                    let _ = reply.send(Ok(format!("{mode}  {state}  {reason}\n{summary}")));
+                    let _ = reply.send(Ok(format!("{state}  {reason}\n{summary}")));
                 }
             }
         }

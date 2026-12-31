@@ -156,9 +156,6 @@ impl Panel {
         };
         self.dialog = Some(match coverage::Edit::new(policy, path) {
             Some(edit) => Dialog::Coverage(edit),
-            None if policy.scopes.is_none() => {
-                Dialog::Details("当前服务不支持保护安装目录，请更新标准版服务。".into())
-            }
             None => Dialog::Details(format!(
                 "{path}\n\n此程序所在的目录由多个程序共用，只能按精确路径保护。更新到其他目录后需要重新添加。"
             )),
@@ -172,9 +169,6 @@ impl Panel {
         let Some(parent) = policy.roots().find(|p| tunnellatch::wfp::lower(p) == root) else {
             return Err("主程序已移除，请刷新后重试");
         };
-        if policy.families.is_none() {
-            return Err("当前服务不支持子程序分组，请更新标准版服务");
-        }
         Ok(Action::Batch(format!("add-children {parent}|{paths}")))
     }
 
@@ -189,12 +183,9 @@ impl Panel {
         let Some(policy) = self.report.policy.as_ref() else {
             return;
         };
-        let Some(mode) = policy.loopback_of(path) else {
-            self.message("当前服务不支持本机回环设置，请更新标准版服务".into(), true);
-            return;
-        };
+        let mode = policy.loopback_of(path).cloned().unwrap_or_default();
         let children = policy.members(path).cloned().unwrap_or_default();
-        let mut edit = loopback::Edit::new(path, children, mode);
+        let mut edit = loopback::Edit::new(path, children, &mode);
         edit.scope = policy.scope_of(path).map(str::to_owned);
         self.dialog = Some(Dialog::Loopback(edit));
     }

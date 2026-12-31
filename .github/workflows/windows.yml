@@ -90,7 +90,7 @@ jobs:
               $status = & "$env:ProgramFiles\TunnelLatch\tlctl.exe" status | Out-String
               if ($LASTEXITCODE -or $status -notmatch 'curl\.exe') { throw "Service lost its list after ${step}: $status" }
               $entry = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch
-              if ($entry.DisplayVersion -eq '1.0.0') { throw 'Version was not updated' }
+              if ($entry.DisplayVersion -eq '1.0.0' -or $entry.DisplayName -ne 'TunnelLatch') { throw 'Registration was not updated' }
           }
           Copy-Item "$env:ProgramFiles\TunnelLatch\Uninstall.exe" "$env:TEMP\tl-uninstall.exe"
           Run "$env:TEMP\tl-uninstall.exe" "/S _?=$env:ProgramFiles\TunnelLatch"

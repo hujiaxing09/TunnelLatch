@@ -87,12 +87,7 @@ fn subtitle(r: &Report) -> String {
     }
     match r.status() {
         Status::Active => {
-            let local = s
-                .loopback
-                .iter()
-                .flatten()
-                .filter(|mode| !mode.is_strict())
-                .count();
+            let local = s.loopback.iter().filter(|mode| !mode.is_strict()).count();
             let mut text = format!("{} 个应用仅允许通过指定网卡联网", s.roots().count());
             let exact = (0..s.paths.len())
                 .filter(|&i| s.scope_at(i).is_none())
@@ -252,7 +247,7 @@ impl Panel {
                 let area = Rect::from_min_max(a + vec2(19., -10.), pos2(r.right(), a.y + 10.));
                 line(p, area, self.report.label(), 13., color, true);
                 let mode = if self.report.policy.is_some() {
-                    concat!("标准模式  ·  v", env!("CARGO_PKG_VERSION"))
+                    concat!("服务已连接  ·  v", env!("CARGO_PKG_VERSION"))
                 } else {
                     concat!("服务未连接  ·  v", env!("CARGO_PKG_VERSION"))
                 };
@@ -416,7 +411,7 @@ impl Panel {
                     self.next = Some(Action::Refresh);
                 } else {
                     self.dialog = Some(Dialog::Details(
-                        "请运行 TunnelLatch 标准版安装程序。标准模式使用 Windows 自带的网络过滤功能，无需另装驱动。若已安装界面预览版，请先卸载。".into(),
+                        "请运行 TunnelLatch 安装程序，安装后台服务。TunnelLatch 使用 Windows 自带的网络过滤功能，无需另装驱动。".into(),
                     ));
                 }
             } else if s.enabled {

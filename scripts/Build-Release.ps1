@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[a-zA-Z0-9_.-]+\.zip$')]
-    [string] $ArchiveName = 'TunnelLatch-Standard-win-x64.zip',
+    [string] $ArchiveName = 'TunnelLatch-win-x64.zip',
     [switch] $ZipOnly,
     [switch] $SkipAdapterProbe,
     # For a release: fail at once if the integration tests cannot run.

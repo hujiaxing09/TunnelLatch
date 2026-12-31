@@ -124,20 +124,6 @@ function Remove-InstallJunction([string] $Path, [string] $Target) {
     }
 }
 
-# Only reuse a stopped orphan from the original PoC. The WFP preflight
-# below must also succeed before any registration is changed.
-function Test-OrphanedPoc($Service, $Task, [string] $ShortcutTarget, [string] $DefaultDir) {
-    $oldUi = Join-Path $DefaultDir 'TunnelLatch.exe'
-    if (!$Service -or $Service.State -ne 'Stopped' -or $Service.DisplayName -ne 'TunnelLatch (PoC)' -or
-        $Service.PathName -ne ('"' + (Join-Path $DefaultDir 'tlservice.exe') + '"') -or
-        $Service.StartName -ne 'LocalSystem' -or $Service.StartMode -ne 'Auto' -or
-        $Service.ServiceType -ne 'Own Process' -or (Test-Path -LiteralPath $DefaultDir)) { return $false }
-    if ($ShortcutTarget -and $ShortcutTarget -ne $oldUi) { return $false }
-    if ($Task -and (@($Task.Actions).Count -ne 1 -or $Task.Actions.Execute -ne $oldUi -or
-        $Task.Actions.Arguments -ne '--tray' -or $Task.State -eq 'Running')) { return $false }
-    return $true
-}
-
 function Stop-TunnelService {
     # Disabled also cancels a restart that SCM has already scheduled.
     Set-Service -Name TunnelLatch -StartupType Disabled
@@ -232,11 +218,7 @@ function Get-UpdateFolder($Entry, [string] $ImagePath, [string] $Version) {
     if ($ImagePath -ne ('"' + (Join-Path $path 'tlservice.exe') + '"')) {
         throw '服务路径与安装记录不符，请核对并卸载旧版后重试。'
     }
-    foreach ($name in 'uninstall.state','driver-build.json') {
-        if (Test-Path -LiteralPath (Join-Path $path $name)) {
-            throw "检测到旧版残留 $name，请先完成卸载。"
-        }
-    }
+    if (Test-Path -LiteralPath (Join-Path $path 'uninstall.state')) { throw '上次卸载没有完成，请先完成卸载。' }
     if (!(Test-Path -LiteralPath (Join-Path $path 'policy.toml') -PathType Leaf)) {
         throw '配置文件缺失，请先检查备份，再卸载旧版。'
     }
@@ -256,7 +238,7 @@ function Stop-Interface([string] $Path, [string] $Quit) {
     $running = { @(Get-Process -Name TunnelLatch,tlprobe,tlctl,tlrecover -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -in $images }) }
     if (!(& $running)) { return }
-    # Versions from 0.2.4 quit on request and remove their tray icon.
+    # It quits on request and removes its tray icon.
     try { Start-Process -FilePath $Quit -ArgumentList '--quit' -Wait } catch { Write-Warning "$_" }
     for ($i = 0; $i -lt 10 -and (& $running); $i++) { Start-Sleep -Milliseconds 300 }
     & $running | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -271,13 +253,13 @@ function Set-DesktopAccess([string] $Path, [string[]] $Names) {
     }
 }
 
-function Register-LoginTask([string] $Path, [bool] $Enabled, [bool] $Replace) {
+function Register-LoginTask([string] $Path, [bool] $Enabled) {
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute (Join-Path $Path 'TunnelLatch.exe') -Argument '--tray' -WorkingDirectory $Path
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -Disable:(!$Enabled) -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -Force:$Replace -TaskName 'TunnelLatch UI' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+    Register-ScheduledTask -TaskName 'TunnelLatch UI' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
 }
 
 function Save-Shortcut([string] $Path) {
@@ -285,14 +267,6 @@ function Save-Shortcut([string] $Path) {
     $shortcut.TargetPath = Join-Path $Path 'TunnelLatch.exe'
     $shortcut.WorkingDirectory = $Path
     $shortcut.Save()
-}
-
-function Set-TunnelLatchImage([string] $ImagePath, [string] $DisplayName) {
-    $change = Invoke-CimMethod -InputObject $oldService -MethodName Change -Arguments @{
-        PathName = $ImagePath
-        DisplayName = $DisplayName
-    }
-    if ($change.ReturnValue -ne 0) { throw "更新服务失败，错误码 $($change.ReturnValue)" }
 }
 
 # Publish a complete backup header before moving the first live file. A crash
@@ -313,14 +287,7 @@ function New-UpdateBackup([string] $Version) {
 function Get-BackupVersion {
     $value = $null
     $marker = Join-Path $old 'previous-version'
-    if (Test-Path -LiteralPath $marker -PathType Leaf) {
-        $value = [IO.File]::ReadAllText($marker)
-    } else {
-        # 0.2.4 recorded the source only in its protected install log.
-        $line = Select-String -ErrorAction SilentlyContinue -LiteralPath $installLog -Pattern '^\S+ Update ([0-9.]+) to [0-9.]+ in ' |
-            Select-Object -Last 1
-        if ($line) { $value = $line.Matches[0].Groups[1].Value }
-    }
+    if (Test-Path -LiteralPath $marker -PathType Leaf) { $value = [IO.File]::ReadAllText($marker) }
     $parsed = $null
     if (!$value -or ![version]::TryParse($value, [ref]$parsed) -or $parsed -gt [version]$SetupVersion) {
         throw "无法确认中断前的版本。已保留备份，请核对 $old 和 $installLog，勿删除备份。"
@@ -333,6 +300,7 @@ function Set-RegisteredVersion([string] $Version) {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($arp.Substring('HKLM:\'.Length), $true)
     if (!$key) { throw '找不到卸载登记项，无法保存版本号。请保留备份并检查安装状态。' }
     try {
+        $key.SetValue('DisplayName', 'TunnelLatch')
         $key.SetValue('DisplayVersion', $Version)
         $key.Flush()
     } finally { $key.Dispose() }
@@ -384,8 +352,7 @@ try {
     if (!$CheckOnly -and !$CheckPathOnly -and !$elevated) {
         throw '请以管理员身份重新运行安装包。'
     }
-    $defaultDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TunnelLatch'
-    if (!$InstallDir) { $InstallDir = $defaultDir }
+    if (!$InstallDir) { $InstallDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TunnelLatch' }
     $arp = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch'
     $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch'
     # The setup program updates an installation of its own in place. The folder
@@ -413,22 +380,9 @@ try {
     $link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'TunnelLatch.lnk'
     $oldService = Get-CimInstance -ClassName Win32_Service -Filter "Name='TunnelLatch'"
     $oldTask = Get-ScheduledTask -TaskName 'TunnelLatch UI' -TaskPath '\' -ErrorAction SilentlyContinue
-    $oldLink = $null
-    $oldTarget = ''
-    if (Test-Path -LiteralPath $link) {
-        $oldTarget = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
-        if (!$oldTarget -or ((Get-Item -LiteralPath $link).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw '开始菜单快捷方式异常，请检查 TunnelLatch.lnk 后重试。'
-        }
-        $oldLink = [IO.File]::ReadAllBytes($link)
-    }
-    $repair = Test-OrphanedPoc $oldService $oldTask $oldTarget $defaultDir
-    if (!$entry -and ((Test-Path -LiteralPath $arp) -or (!$repair -and ($oldService -or $oldTask -or $oldLink)))) {
-        throw '检测到旧版服务、启动任务或快捷方式，请先用旧版卸载程序完成卸载。'
-    }
-    $sys = Join-Path $env:SystemRoot 'System32\drivers\TunnelLatchTree.sys'
-    if ((Test-Path -LiteralPath $sys) -or (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatchTree')) {
-        throw '检测到旧版 TunnelLatchTree 驱动，请先检查并卸载旧版。'
+    $oldLink = Test-Path -LiteralPath $link
+    if (!$entry -and ((Test-Path -LiteralPath $arp) -or $oldService -or $oldTask -or $oldLink)) {
+        throw '检测到已有的 TunnelLatch 服务、启动任务或快捷方式，请先完成卸载。'
     }
     if ([Environment]::OSVersion.Version.Build -lt 19041) { throw '需要 Windows 10 2004 或更新版本。' }
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'binaries.json') -Raw | ConvertFrom-Json
@@ -460,7 +414,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw '检测到残留的网络过滤策略或权限不足。请先用旧版卸载程序清理，再以管理员身份重试。未做更改。' }
     }
     if ($CheckOnly) {
-        Write-Output "Package, path and policy checks passed. Location: $location. Runtime: $folder. Repair orphaned PoC: $repair. No changes made."
+        Write-Output "Package, path and policy checks passed. Location: $location. Runtime: $folder. No changes made."
         return
     }
 
@@ -529,13 +483,6 @@ try {
                 if (Test-Path -LiteralPath $target -PathType Leaf) { Move-InstallFile $target (Join-Path $old $name) }
                 Move-InstallFile (Join-Path $new $name) $target
             }
-            # Versions before 0.2.2 do not mark the Windows session. Without the
-            # mark the service would forget instances that still have to exit.
-            $session = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey(
-                'SYSTEM\CurrentControlSet\Services\TunnelLatch\BootSession',
-                [Microsoft.Win32.RegistryKeyPermissionCheck]::Default,
-                [Microsoft.Win32.RegistryOptions]::Volatile)
-            if ($session) { $session.Dispose() }
             Start-Service -Name TunnelLatch
             & (Join-Path $folder 'tlctl.exe') status
             if ($LASTEXITCODE -ne 0) { throw '服务启动后未通过状态检查，请检查 BFE 服务和系统事件日志。' }
@@ -556,7 +503,7 @@ try {
         try {
             foreach ($path in $new,$done) { if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) } }
             if (!$oldLink) { Save-Shortcut $folder }
-            if (!$oldTask) { Register-LoginTask $folder ([bool]$AutoStart) $false }
+            if (!$oldTask) { Register-LoginTask $folder ([bool]$AutoStart) }
         } catch { Write-Warning "The update is complete, but one item needs attention. $_" }
         Add-Content -LiteralPath $installLog -Encoding UTF8 -ErrorAction SilentlyContinue -Value "$(Get-Date -Format o) Update complete."
         Write-Output "Updated $from to $SetupVersion in $folder. Configuration, logs and startup setting kept."
@@ -603,7 +550,7 @@ try {
         }
         New-Item -ItemType Directory -Path $logDir | Out-Null
         $installLog = Join-Path $logDir 'install.log'
-        Set-Content -LiteralPath $installLog -Encoding UTF8 -Value "$(Get-Date -Format o) Install $SetupVersion in $folder. Location: $location. Repair PoC: $repair"
+        Set-Content -LiteralPath $installLog -Encoding UTF8 -Value "$(Get-Date -Format o) Install $SetupVersion in $folder. Location: $location."
         foreach ($file in $files) {
             $target = Join-Path $folder $file
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $target
@@ -634,7 +581,7 @@ try {
             # the uninstaller stays available in Windows Settings.
             Add-Undo '卸载登记项' { if (Test-Path -LiteralPath $arp) { Remove-Item -LiteralPath $arp } }
             New-Item -Path $arp | Out-Null
-            Set-ItemProperty -LiteralPath $arp -Name DisplayName -Value 'TunnelLatch (Standard)'
+            Set-ItemProperty -LiteralPath $arp -Name DisplayName -Value 'TunnelLatch'
             Set-ItemProperty -LiteralPath $arp -Name DisplayVersion -Value $SetupVersion
             Set-ItemProperty -LiteralPath $arp -Name DisplayIcon -Value $ui
             Set-ItemProperty -LiteralPath $arp -Name InstallLocation -Value $location
@@ -651,23 +598,13 @@ try {
             # tools if unexpected policy is present instead of erasing it.
             & $ctl check-clean
             if ($LASTEXITCODE) { throw '无法确认网络过滤策略已清理。' }
-            if ($repair) {
-                # Recovery settings may remain. They have no effect on a service
-                # whose executable is missing.
-                Set-TunnelLatchImage $oldService.PathName $oldService.DisplayName
-                Set-Service -Name TunnelLatch -StartupType Automatic
-            } elseif ($service) {
+            if ($service) {
                 & $sc delete TunnelLatch
                 # Not installed, or already marked for deletion.
                 if ($LASTEXITCODE -notin 0,1060,1072) { throw '无法删除服务，请检查系统服务状态。' }
             }
         }
-        if ($repair) {
-            Write-Output 'Repairing orphaned TunnelLatch (PoC) registration.'
-            Set-TunnelLatchImage $image 'TunnelLatch'
-        } else {
-            New-Service -Name TunnelLatch -BinaryPathName $image -DisplayName 'TunnelLatch' -StartupType Automatic -DependsOn 'BFE' | Out-Null
-        }
+        New-Service -Name TunnelLatch -BinaryPathName $image -DisplayName 'TunnelLatch' -StartupType Automatic -DependsOn 'BFE' | Out-Null
         if ((Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TunnelLatch' -Name ImagePath) -ne $image) {
             throw '注册后的服务路径异常，已停止安装。'
         }
@@ -677,8 +614,7 @@ try {
         # Only after a good start, so a broken install is not restarted by SCM.
         Set-ServiceRecovery
         Add-Undo '开始菜单快捷方式' {
-            if ($oldLink) { [IO.File]::WriteAllBytes($link, $oldLink) }
-            elseif (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
+            if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link }
         }
         Save-Shortcut $folder
         if ($SetupVersion -and $location -ne $folder) {
@@ -691,7 +627,7 @@ try {
             }
         }
         Add-Content -LiteralPath $installLog -Encoding UTF8 -Value "$(Get-Date -Format o) Service started. Registering login task."
-        Register-LoginTask $folder ([bool]$AutoStart) ([bool]$oldTask)
+        Register-LoginTask $folder ([bool]$AutoStart)
     } catch {
         $failure = $_
         $problems = @(Invoke-Rollback $undo)

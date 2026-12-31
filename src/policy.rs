@@ -114,38 +114,29 @@ pub struct Config {
     pub families: Families,
 }
 
+/// The interface and the service are installed together. A snapshot of another
+/// version lacks a field and is refused as a whole.
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct Snapshot {
-    #[serde(default)]
-    pub standard: bool,
-    #[serde(default)]
-    pub batch_add: bool,
-    pub families: Option<Families>,
+    pub families: Families,
     pub enabled: bool,
     pub granted: bool,
     pub reason: String,
     pub source: Option<Ipv4Addr>,
     pub paths: Vec<String>,
     /// Indices into paths. These EXEs have denies but no permit.
-    #[serde(default)]
     pub waiting: Vec<usize>,
     /// Indices into paths. Withheld until the image is found or re-added.
-    #[serde(default)]
     pub unconfirmed: Vec<usize>,
-    #[serde(default)]
     pub identity_issue: String,
     /// Who holds up `waiting`, and what to do about it.
-    #[serde(default)]
     pub waiting_note: String,
-    /// One entry per path, empty for an exact path. None comes from a service
-    /// that cannot follow updates.
-    pub scopes: Option<Vec<String>>,
-    /// One mode per entry in paths. None comes from a service without support.
-    pub loopback: Option<Vec<Loopback>>,
+    /// One entry per path, empty for an exact path.
+    pub scopes: Vec<String>,
+    /// One mode per entry in paths.
+    pub loopback: Vec<Loopback>,
     /// Loopback permits are committed. Unrelated to the selected interface.
-    #[serde(default)]
     pub loopback_granted: bool,
-    #[serde(default)]
     pub loopback_issue: String,
     pub interface: Option<Identity>,
 }
@@ -194,19 +185,15 @@ impl<'a> AddRequest<'a> {
 
 impl Snapshot {
     pub fn members(&self, root: &str) -> Option<&Vec<String>> {
-        self.families.as_ref()?.get(root)
+        self.families.get(root)
     }
     pub fn roots(&self) -> impl Iterator<Item = &String> {
-        self.paths.iter().filter(|p| {
-            !self
-                .families
-                .iter()
-                .flat_map(|f| f.values())
-                .any(|v| v.contains(p))
-        })
+        self.paths
+            .iter()
+            .filter(|p| !self.families.values().any(|v| v.contains(p)))
     }
     pub fn scope_at(&self, index: usize) -> Option<&str> {
-        let scope = self.scopes.as_ref()?.get(index)?;
+        let scope = self.scopes.get(index)?;
         (!scope.is_empty()).then_some(scope)
     }
     pub fn scope_of(&self, path: &str) -> Option<&str> {
@@ -242,7 +229,7 @@ impl Snapshot {
     }
     pub fn loopback_of(&self, path: &str) -> Option<&Loopback> {
         let i = self.paths.iter().position(|p| p == path)?;
-        self.loopback.as_ref()?.get(i)
+        self.loopback.get(i)
     }
     pub fn group_waiting(&self, path: &str) -> bool {
         self.waiting_for(path)
@@ -274,7 +261,7 @@ impl Snapshot {
         let size = self
             .paths
             .iter()
-            .chain(self.scopes.iter().flatten())
+            .chain(&self.scopes)
             .map(|p| p.len())
             .sum::<usize>()
             + request.paths.iter().map(|p| p.len()).sum::<usize>();
@@ -299,9 +286,7 @@ pub struct Base {
 impl Config {
     pub fn snapshot(&self, granted: bool, reason: &str) -> Snapshot {
         Snapshot {
-            standard: true,
-            batch_add: true,
-            families: Some(self.families.clone()),
+            families: self.families.clone(),
             enabled: self.enabled,
             granted,
             reason: reason.into(),
@@ -311,13 +296,12 @@ impl Config {
             unconfirmed: Vec::new(),
             identity_issue: String::new(),
             waiting_note: String::new(),
-            scopes: Some(
-                self.apps
-                    .iter()
-                    .map(|a| a.scope.clone().unwrap_or_default())
-                    .collect(),
-            ),
-            loopback: Some(self.apps.iter().map(|a| a.loopback.clone()).collect()),
+            scopes: self
+                .apps
+                .iter()
+                .map(|a| a.scope.clone().unwrap_or_default())
+                .collect(),
+            loopback: self.apps.iter().map(|a| a.loopback.clone()).collect(),
             loopback_granted: false,
             loopback_issue: String::new(),
             interface: self.interface.clone(),
@@ -763,10 +747,13 @@ mod tests {
         }
     }
     #[test]
-    fn standard_snapshot_only_lists_selected_paths() {
+    fn snapshot_only_lists_selected_paths() {
         let state = fixture(1).snapshot(true, "test");
-        let decoded: Snapshot = toml::from_str(&toml::to_string(&state).unwrap()).unwrap();
-        assert!(decoded.standard && decoded.families.unwrap().is_empty());
+        let text = toml::to_string(&state).unwrap();
+        assert_eq!(toml::from_str::<Snapshot>(&text).unwrap(), state);
+        // The service of another version does not report everything.
+        let old: Vec<_> = text.lines().filter(|l| !l.starts_with("scopes")).collect();
+        assert!(toml::from_str::<Snapshot>(&old.join("\n")).is_err());
         assert!(state.contains(r"C:\1.exe") && !state.contains(r"C:\helper.exe"));
     }
     #[test]
@@ -837,10 +824,10 @@ mod tests {
         assert!(full.edit(&format!("loopback {ports} {paths}")).is_err());
     }
     #[test]
-    fn service_rejects_legacy_discovery_commands() {
+    fn unknown_commands_are_refused() {
         let mut config = fixture(1);
         config.apps[0].path = r"C:\Apps\Editor\editor.exe".into();
-        for op in ["follow", "add-auto"] {
+        for op in ["follow", "covers"] {
             let command = format!("{op} {}", config.apps[0].path);
             assert_eq!(config.edit(&command).unwrap_err().to_string(), "无效命令");
         }

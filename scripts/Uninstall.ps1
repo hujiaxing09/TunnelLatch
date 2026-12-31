@@ -104,9 +104,6 @@ try {
     if (Get-Process -Name TunnelLatch,tlprobe -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $ui,(Join-Path $folder 'tlprobe.exe') }) {
         throw '请从托盘退出 TunnelLatch 并关闭 tlprobe 后重新卸载。'
     }
-    if (Test-Path -LiteralPath (Join-Path $folder 'driver-build.json')) {
-        throw '请使用旧版自带的卸载程序。'
-    }
     $service = Get-Service -Name TunnelLatch -ErrorAction SilentlyContinue
     if ($service) {
         $service.Dispose()

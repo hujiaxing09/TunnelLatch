@@ -171,9 +171,8 @@ impl Report {
                 report.installed,
                 "请运行 TunnelLatch 安装程序以安装后台服务"
             );
-            let snapshot: Snapshot =
-                toml::from_str(&pipe::request("snapshot")?).context("请确认界面与服务版本一致")?;
-            ensure!(snapshot.standard, "请安装配套的标准版后台服务");
+            let snapshot: Snapshot = toml::from_str(&pipe::request("snapshot")?)
+                .context("界面与后台服务的版本不一致，请重新运行安装程序")?;
             if let Some(old) = cached
                 && old.error.is_empty()
                 && old.groups.is_some()
@@ -191,7 +190,7 @@ impl Report {
             }
             let trees = snapshot.trees();
             let listing = process::list(&snapshot.paths, &trees);
-            let families = snapshot.families.clone().unwrap_or_default();
+            let families = snapshot.families.clone();
             report.policy = Some(snapshot);
             let listing = listing.context("进程列表读取失败，运行状态未知")?;
             report.groups = Some(process::monitor(listing.rows, &families, &trees));
@@ -390,14 +389,14 @@ mod tests {
         let old = dir.join("1.0").join("tool.exe").display().to_string();
         let mut state = Snapshot {
             paths: vec![old.clone()],
-            scopes: Some(vec![format!("{}\\", dir.display())]),
+            scopes: vec![format!("{}\\", dir.display())],
             ..Default::default()
         };
         assert_eq!(
             current_image(&state, &old).unwrap(),
             new.display().to_string()
         );
-        state.scopes = Some(vec![String::new()]);
+        state.scopes = vec![String::new()];
         assert!(current_image(&state, &old).is_err());
         std::fs::write(&old, "").unwrap();
         assert_eq!(current_image(&state, &old).unwrap(), old);
@@ -409,7 +408,7 @@ mod tests {
         let mut r = Report {
             policy: Some(Snapshot {
                 paths: vec![root.into(), r"D:\Helper.exe".into()],
-                families: Some([(root.into(), vec![r"D:\Helper.exe".into()])].into()),
+                families: [(root.into(), vec![r"D:\Helper.exe".into()])].into(),
                 ..Default::default()
             }),
             ..Default::default()
