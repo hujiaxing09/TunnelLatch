@@ -342,6 +342,17 @@ mod tests {
         assert_eq!(groups[1].others[0].pid, 5);
     }
 
+    /// Windows can keep the file of a program in use for a moment after its end.
+    fn remove(delete: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+        for _ in 0..50 {
+            if delete().is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        delete()
+    }
+
     #[test]
     fn helper_becomes_a_group_member_only_after_manual_add() -> Result<()> {
         use tunnellatch::policy::Config;
@@ -381,8 +392,9 @@ mod tests {
             child.wait()?;
             check
         })();
-        std::fs::remove_file(&helper)?;
-        result
+        let removed = remove(|| std::fs::remove_file(&helper));
+        result?;
+        removed.context("test program is still in use")
     }
 
     #[test]
@@ -512,13 +524,7 @@ mod tests {
             }
             result
         })();
-        // Windows can keep the file in use for a moment after the end.
-        for _ in 0..50 {
-            if std::fs::remove_dir_all(&dir).is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let _ = remove(|| std::fs::remove_dir_all(&dir));
         result
     }
     #[test]
