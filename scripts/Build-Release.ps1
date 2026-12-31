@@ -43,6 +43,8 @@ try {
     if ($admin) {
         cargo test --locked --lib -- --ignored --nocapture elevated_
         if ($LASTEXITCODE) { throw 'Integration tests failed.' }
+        cargo test --locked -p tunnellatch-gui -- --ignored --nocapture elevated_
+        if ($LASTEXITCODE) { throw 'Integration tests failed.' }
     }
     cargo build --release --workspace --locked --target $target
     if ($LASTEXITCODE) { throw 'Build failed.' }

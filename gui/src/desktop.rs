@@ -11,7 +11,7 @@ use windows::{
         Foundation::*,
         System::{
             Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime,
-            TaskScheduler::*, Threading::*, Variant::VARIANT,
+            TaskScheduler::*, Threading::*, Time::*, Variant::VARIANT,
         },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -58,6 +58,23 @@ pub fn exposed(frame: &eframe::Frame, ctx: &egui::Context) -> bool {
 pub fn clock() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// A process creation time as the clock of this computer showed it.
+pub fn local_time(created: u64) -> Option<String> {
+    let time = FILETIME {
+        dwLowDateTime: created as u32,
+        dwHighDateTime: (created >> 32) as u32,
+    };
+    let (mut utc, mut t) = Default::default();
+    unsafe {
+        FileTimeToSystemTime(&time, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut t).ok()?;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    ))
 }
 
 /// The log file spans days, unlike the list in the window.

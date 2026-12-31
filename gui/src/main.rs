@@ -8,9 +8,11 @@ mod desktop;
 mod dialogs;
 mod hero;
 mod loopback;
+mod monitor;
 mod picker;
 mod process;
 mod style;
+mod tasks;
 mod view;
 
 use control::{Action, Report, Status, Tone, Update};
@@ -39,7 +41,8 @@ enum Dialog {
     Adapter,
     Source(Adapter),
     Confirm(String, String, Action),
-    End(process::Process),
+    End(tasks::Target),
+    Process(tasks::Target),
     Children(children::Children),
     Loopback(loopback::Edit),
     Coverage(coverage::Edit),
@@ -55,6 +58,9 @@ struct Panel {
     expanded_families: std::collections::HashSet<String>,
     picker: Option<picker::Picker>,
     page: Page,
+    /// Search text and order of the process monitor.
+    query: String,
+    sort: monitor::Sort,
     report: Report,
     busy: bool,
     dark: bool,

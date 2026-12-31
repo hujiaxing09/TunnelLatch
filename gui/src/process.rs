@@ -132,48 +132,9 @@ fn running_with_windows(visible: &HashSet<u32>) -> Result<Vec<RunningApp>> {
     })))
 }
 
-pub fn terminate(p: &Process) -> Result<()> {
-    ensure!(
-        p.protected && p.pid != std::process::id(),
-        "只可结束列表中其他程序的实例"
-    );
-    let mut session = 0;
-    let mut current = 0;
-    unsafe {
-        ProcessIdToSessionId(std::process::id(), &mut current)?;
-        ProcessIdToSessionId(p.pid, &mut session)?;
-        ensure!(
-            current != 0 && current == session,
-            "只能结束当前桌面会话的进程"
-        );
-        let h = Handle(
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-                false,
-                p.pid,
-            )
-            .context("进程已退出或没有结束权限")?,
-        );
-        let (path, created) = identity(h.0)?;
-        ensure!(
-            created == p.created && path == p.path,
-            "进程已更换，请重新选择"
-        );
-        let mut critical = Default::default();
-        IsProcessCritical(h.0, &mut critical)?;
-        ensure!(!critical.as_bool(), "不能结束系统关键进程");
-        TerminateProcess(h.0, 1)?;
-    }
-    Ok(())
-}
-
-// Delegate to the interactive desktop. Do not pass the controller's elevated
-// token to an executable selected by the user.
-pub fn launch(path: &str) -> Result<()> {
-    let folder = Path::new(path)
-        .parent()
-        .and_then(Path::to_str)
-        .context("程序目录无效")?;
+/// The shell of the interactive desktop. What it starts belongs to the user who
+/// is signed in there and does not get the elevated token of the controller.
+pub fn desktop() -> Result<IShellDispatch2> {
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
         let empty = VARIANT::default();
@@ -185,16 +146,44 @@ pub fn launch(path: &str) -> Result<()> {
             .QueryActiveShellView()?
             .GetItemObject(SVGIO_BACKGROUND)?;
         let folder_view: IShellFolderViewDual = view.cast()?;
-        let shell: IShellDispatch2 = folder_view.Application()?.cast()?;
+        Ok(folder_view.Application()?.cast()?)
+    }
+}
+
+/// `folder` is the working directory of the new process.
+pub fn open(shell: &IShellDispatch2, file: &str, arguments: &str, folder: &str) -> Result<()> {
+    let value = |text: &str| {
+        if text.is_empty() {
+            VARIANT::default()
+        } else {
+            VARIANT::from(text)
+        }
+    };
+    unsafe {
         shell.ShellExecute(
-            &BSTR::from(path),
-            &empty,
-            &VARIANT::from(folder),
+            &BSTR::from(file),
+            &value(arguments),
+            &value(folder),
             &VARIANT::from("open"),
             &VARIANT::from(1i32),
         )?;
     }
     Ok(())
+}
+
+pub fn launch(path: &str) -> Result<()> {
+    let folder = Path::new(path)
+        .parent()
+        .and_then(Path::to_str)
+        .context("程序目录无效")?;
+    open(&desktop()?, path, "", folder)
+}
+
+/// Shows the file in its folder.
+pub fn locate(path: &str) -> Result<()> {
+    ensure!(Path::new(path).is_file(), "文件已不在原位置");
+    let explorer = format!(r"{}\explorer.exe", windows_root());
+    open(&desktop()?, &explorer, &format!("/select,\"{path}\""), "")
 }
 
 #[cfg(test)]
@@ -342,6 +331,18 @@ mod tests {
         assert_eq!(groups[1].others[0].pid, 5);
     }
 
+    fn end(p: &Process, listed: &str) -> Result<String> {
+        let target = crate::tasks::Target {
+            process: p.clone(),
+            service: None,
+        };
+        let policy = tunnellatch::policy::Snapshot {
+            paths: vec![listed.into()],
+            ..Default::default()
+        };
+        crate::tasks::end(&target, &policy)
+    }
+
     /// Windows can keep the file of a program in use for a moment after its end.
     fn remove(delete: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
         for _ in 0..50 {
@@ -416,8 +417,9 @@ mod tests {
                 rows.iter()
                     .any(|p| p.pid == std::process::id() && p.protected)
             );
+            let end = |p: &Process| end(p, &path);
             assert!(
-                terminate(&Process {
+                end(&Process {
                     created: proc.created + 1,
                     ..proc.clone()
                 })
@@ -430,7 +432,7 @@ mod tests {
                     .iter()
                     .any(|p| p.pid == child.id())
             );
-            terminate(proc)?;
+            end(proc)?;
             Ok(())
         })();
         if result.is_err() {
@@ -491,7 +493,7 @@ mod tests {
                 ensure!(shown.protected && shown.path == path, "{shown:?}");
                 let apps = running_with_windows(&HashSet::from([child.id()]))?;
                 ensure!(apps.iter().any(|a| a.path == path), "{apps:?}");
-                terminate(shown)?;
+                end(shown, &path)?;
                 // Another program gets the whole 8.3 path of the second one.
                 let other = root.join(r"Long Folder Zeta\Long Program Zeta.exe");
                 match std::fs::rename(&folder, root.join("Backup")) {
@@ -514,7 +516,7 @@ mod tests {
                 );
                 let apps = running_with_windows(&HashSet::from([second.id()]))?;
                 ensure!(apps.iter().all(|a| a.path != other), "{apps:?}");
-                ensure!(terminate(stale).is_err(), "ended without being certain");
+                ensure!(end(stale, &path).is_err(), "ended without being certain");
                 ensure!(second.try_wait()?.is_none());
                 Ok(())
             })();
@@ -557,7 +559,7 @@ mod tests {
                 .into_iter()
                 .find(|p| p.protected)
             {
-                terminate(&probe)?;
+                end(&probe, target)?;
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 std::fs::remove_file(&file)?;
                 return Ok(());

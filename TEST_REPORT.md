@@ -57,6 +57,23 @@ GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2
 - 把 1.0.0 添加的规则改为整个安装目录，确认旧实例退出后恢复联网，目录内的子程序规则已合并，本机回环访问已重置为严格。
 - 更新后点击 **启动**，应打开新版本。应用包应提示从开始菜单打开。
 
+## 进程与服务管理
+
+GitHub Actions 用测试程序自身创建临时服务和进程，自动执行以下检查。也可在一次性的测试机上，把环境变量 `TL_TEST_SERVICES` 设为 `1`，以管理员身份运行 `cargo test --locked -p tunnellatch-gui -- --ignored --nocapture isolated_services`。
+
+- 以 LocalSystem、LocalService 和 NetworkService 运行的独立服务都能显示，并正常停止。启动类型不变，其他服务不受影响。
+- 服务在会话 0 启动的范围外子进程可以单独结束，服务继续运行。服务停止后留下的子进程无法追溯归属，不能结束。
+- PID、创建时间、路径、归属或服务有一项与确认时不一致，就不做任何更改。
+- 共享进程不能结束，只剩一个服务时也一样。依赖它的服务正在运行时不停止，并列出名称。
+- 服务不接受停止请求、停止较慢、一直不停止，或权限设置不允许管理员停止时，都有对应的提示，不会强制结束。
+- 本机所有系统进程和 Windows 自带的服务都不提供结束或停止（只读检查，也包含在 `Build-Release.ps1` 的集成测试中）。
+- 已安装的 TunnelLatch 服务不能从界面停止。
+
+以下仍需在实机上检查。
+
+- 登录两个 Windows 账户，都运行同一个受保护的应用。另一个账户的进程应提示切换用户，不能结束。
+- 用搜索、排序、右键菜单、Delete 和 Alt+E 操作列表，刷新和重新排序后，确认窗口中的 PID 与所选的行一致。
+
 ## 本机回环
 
 在隔离主机上安装服务前，以管理员身份运行 `cargo test --locked --lib -- --ignored --test-threads=1 isolated_bfe_deny isolated_loopback`，需设置 `TL_TEST_DENY_ONLY` 为 `1`。带在线网卡的用例见[实验室说明](lab/README.md)。

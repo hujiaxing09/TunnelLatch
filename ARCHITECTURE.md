@@ -7,7 +7,7 @@
 - Windows 服务在 LocalSystem 下持有策略。客户端只提交操作，服务从系统读取接口身份并生成规则。只信任本机管理员、SYSTEM、BFE、内核、隧道驱动与安装目录。普通用户不得写配置或修改授权。
 - 保护单位是 WFP 的 ALE App ID。对本地固定磁盘上的 EXE 解析规范路径，按路径覆盖所有实例。不同路径的副本、子程序、系统 DNS Client、代理服务代发流量及共享宿主都需单独评估。V1 不支持纯系统代理、应用容器或依赖入站监听的服务。默认拒绝应用回环，可减少本地代理转发。需要时可按应用放行，见「本机回环」。
 - 独立 TUN 或 TAP 从虚拟接口候选中由管理员明确选定。持久身份包含接口 GUID、描述和类型，别名只用于显示。每次重新获取 LUID。重建后 GUID 变化必须重新选择。此身份无法证明隧道对端、加密状态或特定地区。不请求公网地址。仅当 IPv4 有可用单播地址、路由和强主机发送约束时才尝试授权。
-- 后台服务不改路由、不全局封网、不控制目标进程。只有用户在界面里选择并确认才会结束指定实例。其它应用没有匹配的 App ID。管理员应避免将隧道承载进程加入列表。
+- 后台服务不改路由、不全局封网、不控制目标进程。只有用户在界面里选择并确认，才会结束指定实例或请求停止指定服务，由界面进程执行，后台服务没有这类接口。其它应用没有匹配的 App ID。管理员应避免将隧道承载进程加入列表。
 
 ## 覆盖更新的目录范围
 
@@ -143,9 +143,35 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 - 一键加入先打开确认列表。列表在打开时固定，之后出现的进程不会自动进入。主程序目录内的程序默认勾选，其他目录、共享运行环境、系统组件和隧道工具默认不勾选。分类只依据路径和文件名，仅作提示，服务不参与判断。Program Files、桌面、下载等公共目录不视为主程序目录。
 - `loopback 模式 路径[|路径…]` 设置一个或多个已登记 EXE 的回环模式，整批提交。快照的 `loopback` 与 `paths` 按索引对应。
 - `remove-path` 可单独移除子程序。`remove-family` 传入主程序和确认过的全部子程序路径，成员发生变化时拒绝操作。按编号或路径只移除主程序时，保留其余路径为独立项。批量命令用 Win32 文件名不允许的 `|` 分隔路径，上限 48 KiB，普通命令上限 8192 字节。配置最多 128 个 EXE，添加时同时校验序列化后的快照长度。
-- 启动前通过 `prepare` 复查应用和当前授权，交给[资源管理器](https://devblogs.microsoft.com/oldnewthing/20131118-00/?p=2643/)启动，服务没有执行程序的接口。复查与创建进程不是原子操作。监控根据路径及父子 PID 与创建时间查找可见的子进程。监控按已配置的完整路径折叠，优先显示同路径中没有同路径父进程、且创建最早的实例。未纳入的子进程归最近的已配置祖先进程，共享子程序的实例按运行中的主程序分组，独立启动或主程序退出后回到保存的分组，独立登记的其他 EXE 单独成组。分组不改变保护范围。已退出父进程、瞬时进程、访问受限进程可能缺失。用户确认结束时重新核对路径、创建时间、会话与关键进程标志，使用同一进程句柄执行 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)。
+- 启动前通过 `prepare` 复查应用和当前授权，交给[资源管理器](https://devblogs.microsoft.com/oldnewthing/20131118-00/?p=2643/)启动，服务没有执行程序的接口。复查与创建进程不是原子操作。监控根据路径及父子 PID 与创建时间查找可见的子进程。监控按已配置的完整路径折叠，优先显示同路径中没有同路径父进程、且创建最早的实例。未纳入的子进程归最近的已配置祖先进程，共享子程序的实例按运行中的主程序分组，独立启动或主程序退出后回到保存的分组，独立登记的其他 EXE 单独成组。分组不改变保护范围。已退出父进程、瞬时进程、访问受限进程可能缺失。结束进程和停止服务见「进程与服务管理」。
 - 后台服务随系统启动。安装器与发布版界面声明 `requireAdministrator`。安装向导和界面共用安装账户的 `TunnelLatch UI` 登录任务，默认禁用，开启后以最高权限执行 `TunnelLatch.exe --tray`。界面主题和关闭偏好存放在当前账户的 `HKCU\Software\TunnelLatch`。
 - 策略中的可选 `source` 只接受所选网卡拥有的本机 IPv4。固定时检查地址仍然可用，并在 CONNECT_V4 许可上增加 [FWPM_CONDITION_IP_LOCAL_ADDRESS](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-) 的 UINT32 等值约束。跟随时保留两个接口条件，不固定源地址。两种模式均不会为程序改写路由或主动绑定套接字。网卡有多个 IPv4 时，跟随模式的界面显示首个候选地址，实际源地址由 Windows 选择。
+
+### 进程与服务管理
+
+进程监控只显示已登记的应用和它们启动的进程，不列出电脑上的其他程序。每 4 秒随完整核对读取 CPU、专用内存、会话和承载的服务。列表只是提示，用户确认后全部重新核对。逻辑在 `gui/src/tasks.rs`。
+
+1. 向后台服务重新取得保护列表。打开进程并一直持有句柄，在此期间 Windows 不会把这个 PID 分给别的进程。核对创建时间和完整路径与用户看到的一致。
+2. 重新枚举进程，确认它在保护范围内，或能沿父子关系追溯到在保护范围内的进程。父进程的创建时间必须早于子进程。经过资源管理器、`svchost.exe` 等系统进程的关系不算，它们会启动任何程序。父进程已退出、无法追溯的进程不能结束。
+3. 从[服务管理器](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw)读取每个进程承载的服务。没有服务的是普通进程，只结束这一个实例。
+4. 恰好承载一个服务，且服务类型为独占进程时，用 [ControlService](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-controlservice) 请求正常停止。界面和用户确认时显示的服务必须一致，不会把停止服务变成结束进程，也不会反过来。
+
+| 情况 | 处理 |
+| --- | --- |
+| [关键进程](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocesscritical)、Windows 目录中的系统进程、Windows 自带程序承载的服务 | 拒绝 |
+| TunnelLatch 界面自身和后台服务 | 拒绝 |
+| 共享进程（服务类型为共享，或承载多个服务），即使当前只剩一个服务 | 拒绝，列出服务名 |
+| 由服务管理器启动，但当前没有对应的运行中服务 | 拒绝，等待服务完成启动或停止 |
+| 其他已登录用户桌面中的进程 | 拒绝，提示切换用户 |
+| 服务列表、会话、关键进程标志中任何一项读取失败 | 拒绝 |
+| 有正在运行的服务依赖它 | 不做更改，列出这些服务 |
+| 服务不接受停止请求，或正在切换状态 | 不做更改 |
+| 服务 20 秒内没有停止 | 说明仍在停止，不强制结束 |
+| 服务停止后又被其他程序或恢复设置启动 | 说明新的 PID，不再次停止 |
+
+停止后核对服务状态和原进程是否退出，再报告结果。不修改启动类型、恢复设置和依赖关系。等待服务停止时使用单独的线程，保护状态照常刷新。
+
+界面以管理员身份运行，但会话 0 中系统账户的进程默认不允许管理员结束。只在直接打开被拒绝、且进程位于会话 0 时，为当前线程临时启用 [SeDebugPrivilege](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants)，打开后立即恢复，与任务管理器的做法相同。仍被拒绝时说明权限不足，可能的原因是进程受 Windows 或安全软件保护，或服务自身的权限设置。停止服务不使用这项权限。
 
 ## 参考实现与许可
 
@@ -156,6 +182,7 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 - [simplewall](https://github.com/henrypp/simplewall/blob/6847c5ce15d7f53d5c17414edcb145a345f32325/src/wfp.c)（GPLv3 系列）持久策略与双栈层选择。[wfp-lock](https://github.com/fmuecke/wfp-lock/blob/d4af20d86896f270684e33d1a81fc17c2283dce6/src/wfp_lock.cpp)（GPL-3.0-or-later）对象归属检查和独立流量测试。
 - bazhin 的 src/block.rs（Apache-2.0，提交 1e9eb457557206e0717134fc18a45ecc8324565a）App ID 与集合协调。这里使用持续拒绝和系统事件。
 - [windows-rs](https://github.com/microsoft/windows-rs/blob/11519b97d9a1700ce93f93ac538d5f2e70fa4a57/crates/libs/windows/src/Windows/Win32/NetworkManagement/WindowsFilteringPlatform/mod.rs)（MIT 或 Apache-2.0）生成绑定及指针生命周期。实际依赖以 Cargo.lock 为准。
+- [Argus](https://github.com/Ray-lea/Argus)（AGPL-3.0）进程监控的交互方式，包括按应用和启动关系查看、搜索、按占用排序、详情、快捷键，以及在同一列表中管理进程和服务。只参考公开的功能介绍，没有阅读或使用它的代码和素材。
 
 ## Microsoft 依据
 

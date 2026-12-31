@@ -1,6 +1,7 @@
 //! Opt-in visual regression fixtures. Never opens the pipe or touches policy.
 use super::*;
 use process::Process;
+use tasks::{Detail, Service, Target, key};
 use tunnellatch::{network::Identity, policy::Snapshot};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
@@ -28,37 +29,52 @@ fn fixture() -> Panel {
         close_to_tray: true,
         ..Default::default()
     };
+    let groups = process::monitor(
+        [
+            (3024, paths[0].clone(), true),
+            (6088, paths[0].clone(), true),
+            (8012, paths[2].clone(), true),
+            (8120, paths[3].clone(), true),
+            (8121, paths[3].clone(), true),
+            (8122, paths[3].clone(), true),
+            (9042, r"D:\Shared Tools\Renderer.exe".into(), false),
+        ]
+        .into_iter()
+        .map(|(pid, path, protected)| Process {
+            pid,
+            parent: match pid {
+                8121 | 8122 => 8120,
+                9042 => 8012,
+                _ => 1220,
+            },
+            created: 0,
+            path,
+            protected,
+        })
+        .collect(),
+        &process::Families::new(),
+        &[],
+    );
+    let details = groups
+        .iter()
+        .flat_map(|g| std::iter::once(&g.main).chain(&g.others))
+        .map(|p| {
+            let detail = Detail {
+                session: Some(1),
+                cpu: Some(p.pid as f32 % 7. / 2.),
+                memory: Some(u64::from(p.pid) << 14),
+                ..Default::default()
+            };
+            (key(p), detail)
+        })
+        .collect();
     p.receive(
         Update {
             reply: None,
             report: Report {
                 installed: true,
-                groups: Some(process::monitor(
-                    [
-                        (3024, paths[0].clone(), true),
-                        (6088, paths[0].clone(), true),
-                        (8012, paths[2].clone(), true),
-                        (8120, paths[3].clone(), true),
-                        (8121, paths[3].clone(), true),
-                        (8122, paths[3].clone(), true),
-                        (9042, r"D:\Shared Tools\Renderer.exe".into(), false),
-                    ]
-                    .into_iter()
-                    .map(|(pid, path, protected)| Process {
-                        pid,
-                        parent: match pid {
-                            8121 | 8122 => 8120,
-                            9042 => 8012,
-                            _ => 1220,
-                        },
-                        created: 0,
-                        path,
-                        protected,
-                    })
-                    .collect(),
-                    &process::Families::new(),
-                    &[],
-                )),
+                groups: Some(groups),
+                details,
                 unreadable: Vec::new(),
                 policy: Some(Snapshot {
                     enabled: true,
@@ -74,6 +90,47 @@ fn fixture() -> Panel {
         None,
     );
     p
+}
+
+fn only(process: Process) -> Target {
+    Target {
+        process,
+        service: None,
+    }
+}
+
+/// egui can still answer with the positions of the frame before the last one.
+fn settle(ctx: &Context, panel: &mut Panel) {
+    for _ in 0..2 {
+        frame(ctx, panel, vec![]);
+    }
+}
+
+/// Clicks a control of one row of the process monitor, wherever it is now.
+fn click_row(ctx: &Context, panel: &mut Panel, p: &Process, part: &str) {
+    settle(ctx, panel);
+    let shown = ctx.read_response(monitor::row_id(p, part));
+    let shown = shown.expect("not on the screen");
+    click(ctx, panel, shown.rect.center());
+}
+
+fn key_press(ctx: &Context, panel: &mut Panel, key: Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        let event = Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+            events: vec![event],
+            modifiers,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| panel.draw(ctx));
+    }
 }
 
 #[test]
@@ -222,11 +279,13 @@ fn short_dialog_can_grow_and_fit_after_resize() {
     let id = Id::new(("loopback", &edit.path));
     measure(Dialog::Loopback(edit), id, size);
     // The whole path stays readable without squeezing the dialog.
-    let mut main = fixture().report.groups.unwrap().remove(0).main;
-    let id = Id::new(("end", main.pid));
+    let mut main = only(fixture().report.groups.unwrap().remove(0).main);
+    let id = Id::new(("end", main.process.pid));
     let short = measure(Dialog::End(main.clone()), id, size);
-    main.path = format!(r"C:\{}\tool.exe", "VeryLongFolderName".repeat(10));
-    assert!(measure(Dialog::End(main), id, size) > short + 20.);
+    main.process.path = format!(r"C:\{}\tool.exe", "VeryLongFolderName".repeat(10));
+    assert!(measure(Dialog::End(main.clone()), id, size) > short + 20.);
+    let id = Id::new(("process", main.process.pid));
+    measure(Dialog::Process(main), id, size);
 }
 
 #[test]
@@ -250,7 +309,8 @@ fn bulk_add_lists_every_image_and_submits_only_the_checked_ones() {
     helper.pid += 1;
     helper.path = r"C:\Other\Renderer.exe".into();
     group.others.push(helper);
-    click(&ctx, &mut panel, pos2(879., 170.));
+    let main = panel.report.groups.as_ref().unwrap()[0].main.clone();
+    click_row(&ctx, &mut panel, &main, "join-all");
     // The first click only opens the list. Foreign folders start unchecked.
     assert!(panel.next.is_none());
     let Some(Dialog::Children(list)) = &mut panel.dialog else {
@@ -699,7 +759,7 @@ fn enter_confirms_only_harmless_dialogs_and_f5_refreshes() {
     );
     assert!(panel.dialog.is_none());
     let main = panel.report.groups.as_ref().unwrap()[0].main.clone();
-    panel.dialog = Some(Dialog::End(main));
+    panel.dialog = Some(Dialog::End(only(main)));
     assert!(press(&mut panel, Key::Enter).is_none());
     assert!(press(&mut panel, Key::F5).is_none());
     assert!(panel.dialog.is_some());
@@ -713,7 +773,7 @@ fn enter_confirms_only_harmless_dialogs_and_f5_refreshes() {
 #[test]
 fn enter_never_confirms_danger_even_with_the_button_focused() {
     let path = r"C:\Apps\Browser\Browser.exe";
-    let main = fixture().report.groups.unwrap().remove(0).main;
+    let main = only(fixture().report.groups.unwrap().remove(0).main);
     let edit =
         |command: String| Dialog::Confirm("title".into(), "text".into(), Action::Edit(command));
     // Open a dialog, walk to the button with Tab and press one key on it.
@@ -856,8 +916,9 @@ fn process_groups_expand_independently_and_actions_target_one_row() {
     panel.page = Page::Processes;
     frame(&ctx, &mut panel, vec![]);
     assert!(panel.expanded.is_empty());
-    let row = pos2(380., 170.);
-    click(&ctx, &mut panel, row);
+    let groups = panel.report.groups.clone().unwrap();
+    let (main, child) = (&groups[0].main, &groups[0].others[0]);
+    click_row(&ctx, &mut panel, main, "row");
     assert_eq!(panel.expanded.len(), 1);
     assert!(panel.expanded.contains(r"c:\apps\browser\browser.exe"));
     panel.receive(
@@ -868,17 +929,115 @@ fn process_groups_expand_independently_and_actions_target_one_row() {
         None,
     );
     assert_eq!(panel.expanded.len(), 1);
-    click(&ctx, &mut panel, pos2(980., 244.));
+    click_row(&ctx, &mut panel, child, "join");
     assert!(matches!(
         panel.next.take(),
         Some(Action::Batch(cmd)) if cmd == r"add-children C:\Apps\Browser\Browser.exe|D:\Shared Tools\Renderer.exe"
     ));
     frame(&ctx, &mut panel, vec![]);
-    click(&ctx, &mut panel, row);
+    // A program outside the rules is still part of the application.
+    click_row(&ctx, &mut panel, child, "end");
+    assert!(matches!(panel.dialog.take(), Some(Dialog::End(t)) if t.process.pid == 9042));
+    click_row(&ctx, &mut panel, main, "row");
     assert!(panel.expanded.is_empty());
-    click(&ctx, &mut panel, pos2(980., 170.));
-    assert!(matches!(panel.dialog, Some(Dialog::End(ref p)) if p.pid == 8012));
+    click_row(&ctx, &mut panel, main, "end");
+    assert!(matches!(panel.dialog, Some(Dialog::End(ref t)) if t.process.pid == 8012));
     assert!(panel.next.is_none());
+}
+
+#[test]
+fn a_service_is_stopped_and_what_must_stay_cannot_be_ended() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    panel.page = Page::Processes;
+    let groups = panel.report.groups.clone().unwrap();
+    let (service, shared) = (&groups[1].main, &groups[2].main);
+    let details = &mut panel.report.details;
+    let agent = Service {
+        name: "VendorAgent".into(),
+        title: "远程维护代理".into(),
+        own: true,
+    };
+    details.get_mut(&key(service)).unwrap().services = vec![agent.clone()];
+    details.get_mut(&key(shared)).unwrap().refusal = Some("多个服务共用".into());
+    settle(&ctx, &mut panel);
+    let keys = [(Key::Delete, Modifiers::NONE), (Key::E, Modifiers::ALT)];
+    for by_key in [None, Some(keys[0]), Some(keys[1])] {
+        for (p, allowed) in [(service, true), (shared, false)] {
+            match by_key {
+                None => click_row(&ctx, &mut panel, p, "end"),
+                Some((key, modifiers)) => {
+                    let row = ctx.read_response(monitor::row_id(p, "row")).unwrap();
+                    row.request_focus();
+                    key_press(&ctx, &mut panel, key, modifiers);
+                }
+            }
+            let dialog = panel.dialog.take();
+            assert_eq!(dialog.is_some(), allowed, "{by_key:?}");
+            if let Some(dialog) = dialog {
+                let wanted = Target {
+                    process: p.clone(),
+                    service: Some(agent.clone()),
+                };
+                let Dialog::End(target) = dialog else {
+                    panic!("another dialog");
+                };
+                assert_eq!(Action::End(target.clone()).verb(), "停止服务");
+                assert_eq!(target, wanted);
+            } else if by_key.is_some() {
+                assert_eq!(panel.notice.take().unwrap().1, "多个服务共用");
+            }
+            settle(&ctx, &mut panel);
+        }
+    }
+    // Nothing is known about a process that was not checked.
+    panel.report.details.clear();
+    click_row(&ctx, &mut panel, service, "end");
+    assert!(panel.dialog.is_none() && panel.next.is_none());
+}
+
+#[test]
+fn searching_and_sorting_keep_every_button_with_its_process() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    panel.page = Page::Processes;
+    let groups = panel.report.groups.clone().unwrap();
+    let find = |pid: u32| {
+        let mut all = groups
+            .iter()
+            .flat_map(|g| std::iter::once(&g.main).chain(&g.others));
+        all.find(|p| p.pid == pid).unwrap().clone()
+    };
+    let top = |ctx: &Context, p: &Process| {
+        let shown = ctx.read_response(monitor::row_id(p, "row"));
+        shown.map(|r| r.rect.top())
+    };
+    settle(&ctx, &mut panel);
+    let (browser, probe) = (find(8012), find(3024));
+    assert!(top(&ctx, &browser) < top(&ctx, &probe));
+    for (label, first, second) in [("内存", 8120, 8012), ("名称", 8012, 8120)] {
+        let title = ctx
+            .read_response(Id::new(("monitor-sort", label)))
+            .unwrap()
+            .rect;
+        click(&ctx, &mut panel, title.center());
+        settle(&ctx, &mut panel);
+        assert!(
+            top(&ctx, &find(first)) < top(&ctx, &find(second)),
+            "{label}"
+        );
+    }
+    // A hidden child is found, together with the application it belongs to.
+    key_press(&ctx, &mut panel, Key::F, Modifiers::COMMAND);
+    frame(&ctx, &mut panel, vec![Event::Text("renderer".into())]);
+    settle(&ctx, &mut panel);
+    assert_eq!(panel.query, "renderer");
+    assert!(top(&ctx, &browser).is_some() && top(&ctx, &probe).is_none());
+    assert!(panel.expanded.is_empty());
+    click_row(&ctx, &mut panel, &find(9042), "end");
+    assert!(matches!(panel.dialog, Some(Dialog::End(ref t)) if t.process.pid == 9042));
 }
 
 #[test]
@@ -1040,7 +1199,7 @@ impl eframe::App for Gallery {
                 16 => {
                     self.0.page = Page::Processes;
                     let main = self.0.report.groups.as_ref().unwrap()[0].main.clone();
-                    self.0.dialog = Some(Dialog::End(main));
+                    self.0.dialog = Some(Dialog::End(only(main)));
                 }
                 _ => {}
             }

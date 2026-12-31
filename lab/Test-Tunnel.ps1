@@ -216,6 +216,9 @@ try {
     }
     foreach ($case in $cases) { $case.Old.Kill(); $case.Old.WaitForExit() }
     Wait-Tunnel $cases.Main 'permit once the old instances have exited'
+    $env:TL_TEST_SERVICES = '1'
+    cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture tasks::tests::isolated_own_service_cannot_be_stopped | Out-Host
+    Check ($LASTEXITCODE -eq 0) 'the interface refuses to stop its own service'
 
     Write-Host 'Without the tunnel'
     foreach ($i in 1..3) {

@@ -1,4 +1,7 @@
-use crate::process::{self, Process};
+use crate::{
+    process,
+    tasks::{self, Target},
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::Context as Gui;
 use std::{
@@ -27,6 +30,8 @@ pub struct Report {
     /// None means the process list could not be read, not that it is empty.
     pub groups: Option<Vec<process::ProcessGroup>>,
     pub unreadable: Vec<String>,
+    /// Usage and rights of the processes in `groups`.
+    pub details: tasks::Details,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -163,7 +168,7 @@ impl Report {
         self.error.push_str(&error);
     }
 
-    fn read(cached: Option<&Self>) -> Self {
+    fn read(cached: Option<&Self>, meter: &mut tasks::Meter) -> Self {
         let mut report = Self::default();
         let result = (|| -> Result<()> {
             report.installed = pipe::service_status()?.is_some();
@@ -185,6 +190,7 @@ impl Report {
             {
                 report.groups.clone_from(&old.groups);
                 report.unreadable.clone_from(&old.unreadable);
+                report.details.clone_from(&old.details);
                 report.policy = Some(snapshot);
                 return Ok(());
             }
@@ -193,7 +199,9 @@ impl Report {
             let families = snapshot.families.clone();
             report.policy = Some(snapshot);
             let listing = listing.context("进程列表读取失败，运行状态未知")?;
-            report.groups = Some(process::monitor(listing.rows, &families, &trees));
+            let groups = process::monitor(listing.rows, &families, &trees);
+            report.details = meter.read(&groups);
+            report.groups = Some(groups);
             report.unreadable = listing.unreadable;
             Ok(())
         })();
@@ -213,7 +221,11 @@ pub enum Action {
     Edit(String),
     Batch(String),
     Launch(String),
-    End(Process),
+    End(Target),
+    /// Show a file in its folder.
+    Locate(String),
+    /// The result of an action that ran beside the others.
+    Done(Result<String, String>),
     Refresh,
     Network,
 }
@@ -223,6 +235,7 @@ impl Action {
     pub fn verb(&self) -> &'static str {
         let command = match self {
             Self::Edit(command) => command.split(' ').next().unwrap_or_default(),
+            Self::End(target) if target.service.is_some() => "stop",
             Self::End(_) => "end",
             _ => "",
         };
@@ -233,6 +246,7 @@ impl Action {
             "loopback" => "保存",
             "disable" => "停用保护",
             "end" => "结束进程",
+            "stop" => "停止服务",
             _ => "确认",
         }
     }
@@ -264,16 +278,15 @@ impl Action {
                 process::launch(&image).context("资源管理器未能启动程序")?;
                 Ok(format!("已请求启动 {}", process::name(path)))
             }
-            Self::End(p) => {
+            Self::End(target) => {
                 let now: Snapshot = toml::from_str(&pipe::request("snapshot")?)?;
-                ensure!(now.contains(&p.path), "该程序已不在保护列表");
-                process::terminate(p)?;
-                Ok(format!(
-                    "已请求结束 {} · PID {}",
-                    process::name(&p.path),
-                    p.pid
-                ))
+                tasks::end(target, &now)
             }
+            Self::Locate(path) => {
+                process::locate(path).context("无法打开文件位置")?;
+                Ok(String::new())
+            }
+            Self::Done(result) => result.clone().map_err(anyhow::Error::msg),
             Self::Refresh | Self::Network => Ok(String::new()),
         }
     }
@@ -311,6 +324,7 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
     let (commands, jobs) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let wake = commands.clone();
+    let back = commands.clone();
     thread::spawn(move || {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let pending = Arc::new(AtomicBool::new(false));
@@ -318,6 +332,7 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
         let _watch = network::Watch::start(move || network_changed(&flag, &wake));
         let mut previous = None;
         let mut next_full = Instant::now();
+        let mut meter = tasks::Meter::default();
         loop {
             let mut job = jobs.recv_timeout(next_full.saturating_duration_since(Instant::now()));
             if matches!(job, Ok(Action::Network)) {
@@ -327,16 +342,26 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
                 pending.store(false, Ordering::Relaxed);
             }
             let reply = match job {
+                // A service can take a while to stop. The status has to stay
+                // current meanwhile, so the answer comes as another job.
+                Ok(action @ Action::End(_)) => {
+                    let back = back.clone();
+                    thread::spawn(move || {
+                        let result = action.apply().map_err(|e| format!("{e:#}"));
+                        let _ = back.send(Action::Done(result));
+                    });
+                    None
+                }
                 Ok(action) => Some(action.apply()),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let report = if reply.is_some() || Instant::now() >= next_full {
-                let report = Report::read(None);
+                let report = Report::read(None, &mut meter);
                 next_full = Instant::now() + Duration::from_secs(4);
                 report
             } else {
-                Report::read(previous.as_ref())
+                Report::read(previous.as_ref(), &mut meter)
             };
             if reply.is_some() || previous.as_ref() != Some(&report) {
                 previous = Some(report.clone());
