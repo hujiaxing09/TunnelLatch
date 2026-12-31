@@ -453,11 +453,15 @@ mod tests {
             let source = windows::core::HSTRING::from(path.as_str());
             let n = unsafe { GetShortPathNameW(&source, Some(&mut buf)) } as usize;
             let alias = String::from_utf16(&buf[..n])?;
-            if !alias.to_uppercase().ends_with(r"\LONGPR~1.EXE") {
+            if !alias.to_uppercase().ends_with(r"\LONGFO~1\LONGPR~1.EXE") {
                 // A disk can be set up without such names. CI has to have them.
                 ensure!(std::env::var_os("CI").is_none(), "no short names: {alias}");
                 return Ok(());
             }
+            // Other programs are busy in the folders above, whose short names
+            // are not the matter here.
+            let above = root.to_str().unwrap().trim_start_matches(r"\\?\");
+            let alias = format!(r"{above}\LONGFO~1\LONGPR~1.EXE");
             std::thread::sleep(std::time::Duration::from_millis(100));
             let start = || {
                 std::process::Command::new(&alias)

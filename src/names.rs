@@ -4,8 +4,12 @@
 //! the disk shows that the name has not changed hands since it started.
 
 use crate::{process::Handle, wfp::lower};
-use std::collections::HashMap;
-use windows::{Win32::Storage::FileSystem::*, core::HSTRING};
+use std::{collections::HashMap, sync::OnceLock};
+use windows::{
+    Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS},
+    Win32::{Foundation::*, Storage::FileSystem::*, System::Threading::*},
+    core::HSTRING,
+};
 
 /// Process times are precise, file times can be one tick (15.6 ms) behind.
 const TICK: u64 = 200_000;
@@ -13,10 +17,19 @@ const TICK: u64 = 200_000;
 #[derive(Clone, Debug)]
 pub(crate) struct Found {
     pub name: String,
-    /// The name has meant the same file or folder at least since this time.
-    pub since: u64,
-    /// The same, provided that it is the file the process was started from.
+    /// The folder has given or taken away no name at least since this time.
+    pub folder: u64,
+    /// This file or folder itself has got or lost no name since this time. The
+    /// times of a copy can be those of the original.
     pub own: u64,
+}
+
+/// Whether a path leads to the very file a process runs from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Image {
+    Same,
+    Other,
+    Unknown,
 }
 
 /// A path without its volume. `root` is the volume with a final `\`.
@@ -46,66 +59,130 @@ impl<'a> Names<'a> {
     }
 
     /// The present long name of every part, and whether it is also the one a
-    /// process of this age was started with. Below a folder that may have been
-    /// exchanged, nothing is known. `tracked` tells whether Windows still
-    /// reports the last name for the file of the process.
+    /// process of this age was started with. `image` tells whether a path leads
+    /// to the file of the process.
+    ///
+    /// From the volume down, a name is certain as long as no folder has given
+    /// or taken away a name since. The times of the parts themselves only count
+    /// if the path still leads to the file of the process: Then that is no copy
+    /// with old times. If it has not been moved, neither has its folder been
+    /// exchanged, and so on upwards.
     pub fn resolve(
-        &mut self,
+        &self,
         root: &str,
         parts: &[&str],
         created: Option<u64>,
-        tracked: impl FnOnce() -> bool,
+        image: impl Fn(&str) -> Image,
     ) -> Vec<Option<(String, bool)>> {
-        let taken = self.taken;
         let older = |time: u64| {
-            created.is_some_and(|start| time.saturating_add(TICK) <= start && start <= taken)
+            created.is_some_and(|start| time.saturating_add(TICK) <= start && start <= self.taken)
         };
-        let mut same = true;
-        let mut names: Vec<_> = (1..=parts.len())
-            .map(|n| {
-                let found = self.get(root, &parts[..n]);
-                same &= found.is_some_and(|f| older(f.since) || n == parts.len() && older(f.own));
-                found.map(|f| (f.name.clone(), same))
-            })
-            .collect();
-        // Something could have been exchanged after its own name was read and
-        // before those below it. Then it is no longer as old by now. The file
-        // of the process has to be asked for last.
-        let certain = names.iter().flatten().filter(|(_, same)| *same).count();
-        let mut moved = false;
-        for n in 1..=certain {
-            let found = (self.find)(root, &parts[..n]);
-            if !found.as_ref().is_some_and(|f| older(f.since)) {
-                moved = n == parts.len() && found.is_some_and(|f| older(f.own));
-                if !moved {
-                    names
-                        .iter_mut()
-                        .flatten()
-                        .for_each(|(_, same)| *same = false);
+        let look = || -> Vec<_> {
+            (1..=parts.len())
+                .map(|n| (self.find)(root, &parts[..n]))
+                .collect()
+        };
+        let path = format!("{root}{}", parts.join("\\"));
+        // Something can be exchanged while the parts are read one by one. The
+        // names count only if everything is still as old afterwards.
+        let before = image(&path);
+        let first = look();
+        let second = look();
+        let after = image(&path);
+        let same = before == Image::Same && after == Image::Same;
+        let other = before == Image::Other || after == Image::Other;
+
+        let folder = |found: &Option<Found>| found.as_ref().is_some_and(|f| older(f.folder));
+        let own = |found: &Option<Found>| found.as_ref().is_some_and(|f| older(f.own));
+        let down = second.iter().take_while(|found| folder(found)).count();
+        let up = second.iter().rev();
+        let up = up.take_while(|found| same && (folder(found) || own(found)));
+        let up = parts.len() - up.count();
+        first
+            .into_iter()
+            .zip(second)
+            .enumerate()
+            .map(|(i, (first, second))| {
+                if i >= up {
+                    return second.map(|found| (found.name, true));
                 }
-                break;
-            }
-        }
-        if moved && !tracked() {
-            names[parts.len() - 1] = names[parts.len() - 1].take().map(|(name, _)| (name, false));
-        }
-        names
+                let moved = other && i + 1 == parts.len();
+                first.map(|found| (found.name, i < down && !moved))
+            })
+            .collect()
     }
 }
 
-fn open(path: &str) -> Option<Handle> {
+/// Compares with the file that Windows keeps open for the process, wherever it
+/// is now. The call is not documented, so anything but the two known answers
+/// counts as unknown, and so does everything if it fails for our own files.
+pub(crate) fn image(pid: u32, created: u64, path: &str) -> Image {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    let works = WORKS.get_or_init(|| {
+        let own = std::env::current_exe().ok();
+        let own = own.as_deref().and_then(std::path::Path::to_str);
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let process = unsafe { GetCurrentProcess() };
+        own.is_some_and(|own| compare(process, own) == Image::Same)
+            && compare(process, &format!(r"{system}\System32\ntdll.dll")) == Image::Other
+    });
+    if !works {
+        return Image::Unknown;
+    }
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }) else {
+        return Image::Unknown;
+    };
+    let process = Handle(process);
+    if !crate::process::created(process.0).is_ok_and(|time| time == created) {
+        return Image::Unknown;
+    }
+    compare(process.0, path)
+}
+
+fn compare(process: HANDLE, path: &str) -> Image {
+    const PROCESS_IMAGE_FILE_MAPPING: PROCESSINFOCLASS = PROCESSINFOCLASS(44);
+    let access = FILE_EXECUTE | SYNCHRONIZE;
+    let Some(mut file) = open(path, access, FILE_FLAG_OPEN_REPARSE_POINT) else {
+        return Image::Unknown;
+    };
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            PROCESS_IMAGE_FILE_MAPPING,
+            (&raw mut file.0).cast(),
+            size_of::<HANDLE>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    match status {
+        STATUS_SUCCESS => Image::Same,
+        STATUS_UNSUCCESSFUL => Image::Other,
+        _ => Image::Unknown,
+    }
+}
+
+fn open(
+    path: &str,
+    access: FILE_ACCESS_RIGHTS,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> Option<Handle> {
     let file = unsafe {
         CreateFileW(
             &HSTRING::from(path),
-            FILE_READ_ATTRIBUTES.0,
+            access.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             None,
         )
     };
     file.ok().map(Handle)
+}
+
+fn look_at(path: &str) -> Option<Handle> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    open(path, FILE_READ_ATTRIBUTES, flags)
 }
 
 /// A link is never the folder a process started from, because Windows records
@@ -127,11 +204,8 @@ fn ntfs(file: &Handle) -> bool {
         && String::from_utf16_lossy(&name).trim_end_matches('\0') == "NTFS"
 }
 
-/// NTFS changes the time of a folder whenever something in it gets or loses a
-/// name, long or short. It also changes the time of the renamed file or folder,
-/// but Windows gives the copy of a file the time of the original. A file is
-/// therefore judged by its folder. A folder can speak for itself as well, so a
-/// program that writes files next to itself is no problem.
+/// NTFS changes the time of a file or folder, and that of the folder it is in,
+/// whenever it gets or loses a name, long or short.
 pub(crate) fn find(root: &str, parts: &[&str]) -> Option<Found> {
     let path = format!("{root}{}", parts.join("\\"));
     let mut data = WIN32_FIND_DATAW::default();
@@ -143,21 +217,18 @@ pub(crate) fn find(root: &str, parts: &[&str]) -> Option<Found> {
     let end = data.cFileName.iter().position(|&c| c == 0)?;
     let name = String::from_utf16(&data.cFileName[..end]).ok()?;
     let above = format!("{root}{}", parts[..parts.len() - 1].join("\\"));
-    let times = open(&path)
+    let times = look_at(&path)
         .filter(|file| !lower(root).contains(r"\device\mup\") && ntfs(file))
         .and_then(|file| info(&file))
         .map(|file| {
-            let own = file.ChangeTime as u64;
-            let above = open(&above).and_then(|folder| info(&folder));
+            let above = look_at(&above).and_then(|folder| info(&folder));
             let above = above.map_or(u64::MAX, |folder| folder.ChangeTime as u64);
-            let folder = file.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            let since = if folder { above.min(own) } else { above };
             // Whatever is younger than the process is not what it started from.
             let created = file.CreationTime as u64;
-            (since.max(created), own.max(created))
+            (above.max(created), (file.ChangeTime as u64).max(created))
         });
-    let (since, own) = times.unwrap_or((u64::MAX, u64::MAX));
-    Some(Found { name, since, own })
+    let (folder, own) = times.unwrap_or((u64::MAX, u64::MAX));
+    Some(Found { name, folder, own })
 }
 
 /// Whether Windows could have made up this alias for `long`, both lowercase.
@@ -215,15 +286,14 @@ pub(crate) fn possible(wanted: &str, tree: bool, path: &str) -> bool {
 
 /// `C:\PROGRA~1\a.exe` with the long names it had when the process started.
 /// Names that may have changed hands since stay as they are.
-/// `now` asks Windows for the path once more.
-pub(crate) fn long_path(path: &str, created: u64, now: impl Fn() -> Option<String>) -> String {
+pub(crate) fn long_path(path: &str, pid: u32, created: u64) -> String {
     let Some((drive, rest)) = path.split_once('\\') else {
         return path.to_owned();
     };
     let parts: Vec<_> = rest.split('\\').collect();
     let root = format!(r"\\?\{drive}\");
-    let tracked = || now().is_some_and(|now| now == path);
-    let found = Names::new(&find).resolve(&root, &parts, Some(created), tracked);
+    let image = |path: &str| image(pid, created, path);
+    let found = Names::new(&find).resolve(&root, &parts, Some(created), image);
     let long: Vec<_> = parts
         .iter()
         .zip(&found)
@@ -330,46 +400,108 @@ fn unrelated_names_are_not_possible() {
 }
 
 #[test]
-fn a_folder_that_is_exchanged_meanwhile_proves_nothing() {
-    let calls = std::cell::Cell::new(0);
+fn a_name_is_only_certain_with_proof() {
+    use Image::*;
     let created = crate::process::now() - 10_000_000;
-    let find = |_: &str, parts: &[&str]| {
-        calls.set(calls.get() + 1);
-        // The folder changes hands after it was read for the first time.
-        let since = if calls.get() > 1 && parts.len() == 1 {
-            u64::MAX
-        } else {
-            0
+    // Every part as (its folder has not changed, it has not changed itself).
+    let check = |times: &[(bool, bool)], image: Image| {
+        let time = |old: bool| if old { 0 } else { u64::MAX };
+        let find = |_: &str, parts: &[&str]| {
+            let (folder, own) = times[parts.len() - 1];
+            let (folder, own) = (time(folder), time(own));
+            let name = parts.last()?.to_uppercase();
+            Some(Found { name, folder, own })
         };
-        let name = parts.last()?.to_uppercase();
-        let own = u64::MAX;
-        Some(Found { name, since, own })
+        let parts: Vec<_> = ["a~1", "b", "c~1", "d~1"][4 - times.len()..].to_vec();
+        let found = Names::new(&find).resolve("", &parts, Some(created), |_| image);
+        let text = found.into_iter().flatten();
+        text.map(|(_, same)| if same { '+' } else { '-' })
+            .collect::<String>()
     };
-    let resolve = || Names::new(&find).resolve("", &["a~1", "b~1"], Some(created), || false);
-    let names = resolve().into_iter().flatten().collect::<Vec<_>>();
-    assert_eq!(names, [("A~1".into(), false), ("B~1".into(), false)]);
-    calls.set(i32::MIN);
-    assert!(resolve().iter().flatten().all(|(_, same)| *same));
+    let (kept, busy, new) = ((true, true), (false, true), (false, false));
+    let quiet = (true, false);
+    assert_eq!(check(&[kept; 4], Unknown), "++++");
+    // Its folder can have been given an old time as well.
+    assert_eq!(check(&[kept; 4], Other), "+++-");
+    // The times of a copy say nothing about the name.
+    for image in [Unknown, Other] {
+        assert_eq!(check(&[kept, kept, kept, busy], image), "+++-");
+        assert_eq!(check(&[kept, busy, kept, kept], image), "+---");
+    }
+    assert_eq!(check(&[kept, kept, kept, busy], Same), "++++");
+    assert_eq!(check(&[kept, busy, busy, busy], Same), "++++");
+    // Other programs write into the folder `b` and into the one above.
+    assert_eq!(check(&[quiet, new, busy, busy], Same), "+-++");
+    assert_eq!(check(&[busy, new, busy, busy], Same), "--++");
+    // The file was renamed, but has kept its 8.3 name.
+    assert_eq!(check(&[kept, kept, kept, new], Same), "+++-");
+    assert_eq!(check(&[kept, kept, new, busy], Same), "++-+");
 }
 
 #[test]
-fn a_file_only_speaks_for_itself_while_it_is_that_of_the_process() {
+fn a_folder_that_is_exchanged_meanwhile_proves_nothing() {
     let created = crate::process::now() - 10_000_000;
-    let check = |since: u64, own: u64, tracked: bool| {
-        let find = |_: &str, parts: &[&str]| {
-            let name = parts.last()?.to_uppercase();
-            let since = if parts.len() == 1 { 0 } else { since };
-            Some(Found { name, since, own })
-        };
-        let found = Names::new(&find).resolve("", &["a~1", "b~1"], Some(created), || tracked);
-        let same: Vec<_> = found.into_iter().flatten().map(|(_, same)| same).collect();
-        assert!(same[0]);
-        same[1]
+    // The folder changes hands after it was read for the first time.
+    let calls = std::cell::Cell::new(0);
+    let find = |_: &str, parts: &[&str]| {
+        calls.set(calls.get() + 1);
+        let new = calls.get() > 1 && parts.len() == 1;
+        let folder = if new { u64::MAX } else { 0 };
+        let name = parts.last()?.to_uppercase();
+        let own = u64::MAX;
+        Some(Found { name, folder, own })
     };
-    assert!(check(0, u64::MAX, false) && check(u64::MAX, 0, true));
-    // A copy has the times of the original.
-    assert!(!check(u64::MAX, 0, false));
-    assert!(!check(u64::MAX, u64::MAX, true));
+    let resolve = |image: &dyn Fn(&str) -> Image| {
+        let found = Names::new(&find).resolve("", &["a~1", "b~1"], Some(created), image);
+        found
+            .into_iter()
+            .flatten()
+            .map(|(_, same)| same)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resolve(&|_| Image::Unknown), [false, false]);
+    calls.set(i32::MIN);
+    assert_eq!(resolve(&|_| Image::Unknown), [true, true]);
+    // So does the file.
+    let asked = std::cell::Cell::new(0);
+    let moved = |_: &str| {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            Image::Same
+        } else {
+            Image::Other
+        }
+    };
+    assert_eq!(resolve(&moved), [true, false]);
+}
+
+#[test]
+fn a_copy_is_not_the_file_of_the_process() {
+    let dir = std::env::temp_dir().join(format!("tl-image-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let own = std::env::current_exe().unwrap();
+    let copy = dir.join("copy.exe");
+    std::fs::copy(&own, &copy).unwrap();
+    let created = crate::process::created(unsafe { GetCurrentProcess() }).unwrap();
+    let check = |created: u64, path: &std::path::Path| {
+        let found = image(std::process::id(), created, path.to_str().unwrap());
+        // Wine does not know the call.
+        let known = std::env::var_os("CI").is_some() || found != Image::Unknown;
+        known.then_some(found)
+    };
+    let found = [check(created, &own), check(created, &copy)];
+    let missing = image(
+        std::process::id(),
+        created,
+        dir.join("no.exe").to_str().unwrap(),
+    );
+    let reused = check(created + 1, &own);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(missing, Image::Unknown);
+    if found != [None, None] {
+        assert_eq!(found, [Some(Image::Same), Some(Image::Other)]);
+        assert_ne!(reused, Some(Image::Same));
+    }
 }
 
 /// Copying or moving a file here must never make it look as if it had always
@@ -396,7 +528,7 @@ fn a_file_that_takes_a_name_is_never_older_than_that() {
     std::fs::rename(source.join("move.exe"), target.join("move.exe")).unwrap();
     std::fs::rename(source.join("sub"), target.join("sub")).unwrap();
     for path in ["copy.exe", "move.exe", "sub"] {
-        assert!(look(path).since >= before, "{path}");
+        assert!(look(path).folder >= before, "{path}");
     }
     // Keeps every time of the file.
     if std::env::var_os("CI").is_some() {
@@ -407,7 +539,7 @@ fn a_file_that_takes_a_name_is_never_older_than_that() {
             .unwrap();
         assert_eq!(status.status.code(), Some(1), "{status:?}");
         let found = look("script.exe");
-        assert!(found.own < before && found.since >= before, "{found:?}");
+        assert!(found.own < before && found.folder >= before, "{found:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

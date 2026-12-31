@@ -59,6 +59,22 @@ jobs:
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
           .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable -WithVirtualMachine:([bool] $env:TL_TEST_VM)
+  # Downloads Wintun, which no other check needs. Its adapter has no network
+  # behind it and answers by itself.
+  tunnel:
+    name: Real TUN adapter (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          cargo build --locked --bins
+          if ($LASTEXITCODE) { exit 1 }
+          .\lab\Test-Tunnel.ps1 -Binaries target\debug -Disposable
   package:
     name: Checks and installer
     runs-on: windows-2025

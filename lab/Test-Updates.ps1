@@ -59,6 +59,19 @@ function Start-Idle([string] $exe) {
     $info.RedirectStandardOutput = $true
     [Diagnostics.Process]::Start($info)
 }
+function Get-ShortPath([string] $file) { (New-Object -ComObject Scripting.FileSystemObject).GetFile($file).ShortPath }
+function Move-Alias($case) {
+    # The program keeps its 8.3 name in another folder, and the one above does
+    # not change. A copy that brings all its old times along gets the 8.3 path,
+    # then the new version arrives.
+    $folder = $case.Folder
+    Move-Item "$folder\Long Program Name.exe" "$($case.Backup)\Long Program Name.exe"
+    robocopy "$work\Old" $folder 'Long Program Zeta.exe' /COPY:DAT | Out-Null
+    Place "$folder\Long Program Name.exe"
+    $leaf = Split-Path -Leaf $case.Alias
+    Check ((Get-ShortPath "$folder\Long Program Zeta.exe") -eq $case.Alias) "$($case.Name): the 8.3 path belongs to another program"
+    Check ((Split-Path -Leaf (Get-ShortPath "$($case.Backup)\Long Program Name.exe")) -eq $leaf) "$($case.Name): the moved file kept its 8.3 name"
+}
 function Expect([string] $exe, [string] $result, [string] $what) {
     $found = Connects $exe
     Check ($found -eq $result) "$what is $result$(if ($found -ne $result) { ", found $found" })"
@@ -70,9 +83,7 @@ $listener.Start(200)
 $target = "127.0.0.1:$($listener.LocalEndpoint.Port)"
 $old = $null
 $imitation = $null
-$short = $null
-$replaced = $null
-$twin = $null
+$cases = @()
 $package = $null
 $downloads = $null
 Add-Type -TypeDefinition @'
@@ -173,19 +184,31 @@ kind = 53
     $fake = "$app\vmmemWSL"
     Place $fake
     $imitation = Start-Idle $fake
-    Place "$app\Long Folder Name\Long Program Name.exe"
-    $files = New-Object -ComObject Scripting.FileSystemObject
-    $alias = $files.GetFile("$app\Long Folder Name\Long Program Name.exe").ShortPath
-    if (!$alias.Contains('~')) { throw "This test needs 8.3 names on $env:SystemDrive" }
-    $short = Start-Idle $alias
-    # The same for a rule that covers one program only.
-    $single = "$work\Single\Long Folder Name"
-    Place "$single\Long Program Name.exe"
-    Place "$single\Long Program Twin.exe"
-    $null = Ctl add "$single\Long Program Name.exe"
-    $singleAlias = $files.GetFile("$single\Long Program Name.exe").ShortPath
-    $replaced = Start-Idle $singleAlias
-    $twin = Start-Idle ($files.GetFile("$single\Long Program Twin.exe").ShortPath)
+    # Old instances that were started by their 8.3 path.
+    Place "$work\Old\Long Program Zeta.exe"
+    $cases = foreach ($case in @(
+            @{ Name = 'one program, moved before'; Folder = "$work\Single\Long Folder Name"; Before = $true }
+            @{ Name = 'one program, moved after'; Folder = "$work\Second\Long Folder Name"; Before = $false }
+            @{ Name = 'folder, moved before'; Folder = "$app\First\Long Folder Name"; Before = $true }
+            @{ Name = 'folder, moved after'; Folder = "$app\Long Folder Name"; Before = $false })) {
+        $backup = "$work\Backup\$($case.Name)"
+        New-Item -ItemType Directory $backup | Out-Null
+        $folder = $case.Folder
+        Place "$folder\Long Program Name.exe"
+        Place "$folder\Long Program Twin.exe"
+        $alias = Get-ShortPath "$folder\Long Program Name.exe"
+        if (!$alias.Contains('~')) { throw "This test needs 8.3 names on $env:SystemDrive" }
+        $single = !$folder.StartsWith($app)
+        if ($single) { $null = Ctl add "$folder\Long Program Name.exe" }
+        Start-Sleep -Milliseconds 100
+        [pscustomobject] @{
+            Name = $case.Name; Folder = $folder; Before = $case.Before; Single = $single; Alias = $alias; Backup = $backup
+            Old = Start-Idle $alias
+            # The status names six processes at most, so not too many can run.
+            Twin = if ($single) { Start-Idle (Get-ShortPath "$folder\Long Program Twin.exe") }
+        }
+    }
+    foreach ($case in $cases) { if ($case.Before) { Move-Alias $case } }
     $machines = @(Get-Process vmmem* | Where-Object Id -ne $imitation.Id)
     if ($WithVirtualMachine) { Check ($machines.Count -gt 0) 'a virtual machine is running' }
     $null = Ctl enable
@@ -210,32 +233,27 @@ kind = 53
     Start-Sleep 6
     $status = Ctl status
     Check ($status.Contains("vmmemwsl (PID $($imitation.Id))")) 'a program called vmmemWSL is still waited for'
-    Check ($status.Contains("(PID $($short.Id))")) 'an instance started by its 8.3 path is waited for'
-    Expect $alias blocked 'first connection by an 8.3 path'
-    # Another program gets the 8.3 names while the old instances keep running.
-    foreach ($path in $singleAlias, $alias) {
-        $folder = if ($path -eq $alias) { "$app\Long Folder Name" } else { $single }
-        Move-Item "$folder\Long Program Name.exe" "$work\$([guid]::NewGuid()).tmp"
-        Place "$folder\Long Program Zeta.exe"
-        Place "$folder\Long Program Name.exe"
-        Check ($files.GetFile("$folder\Long Program Zeta.exe").ShortPath -eq $path) 'the 8.3 name belongs to another program'
-    }
+    foreach ($case in $cases) { Check ($status.Contains("(PID $($case.Old.Id))")) "$($case.Name): the old instance is waited for" }
+    foreach ($case in $cases) { if (!$case.Before) { Expect $case.Alias blocked "$($case.Name): first connection by the 8.3 path"; Move-Alias $case } }
     foreach ($step in 'running', 'restarted') {
         # Longer than several checks of the service.
         foreach ($i in 1..3) {
             Start-Sleep 5
             $status = Ctl status
-            foreach ($p in $replaced, $short) { Check ($status.Contains("(PID $($p.Id))")) "still waits after its 8.3 name was reused, service $step" }
-            Check (!$status.Contains("(PID $($twin.Id))")) 'the program next to it is not waited for'
+            foreach ($case in $cases) {
+                Check ($status.Contains("(PID $($case.Old.Id))")) "$($case.Name): still waits, service $step"
+                if ($case.Single) { Check (!$status.Contains("(PID $($case.Twin.Id))")) "$($case.Name): the program next to it is not waited for" }
+            }
         }
         # A new service has not seen the files as they were.
         if ($step -eq 'running') { Restart-Service TunnelLatch }
     }
-    Expect "$single\Long Program Name.exe" blocked 'replaced program'
-    Expect $singleAlias open 'the program that has the 8.3 name now'
-    $twin.Kill(); $twin.WaitForExit()
+    foreach ($case in $cases) {
+        Expect "$($case.Folder)\Long Program Name.exe" blocked "$($case.Name): new version"
+        if ($case.Single) { Expect $case.Alias open "$($case.Name): the program that has the 8.3 path now" }
+    }
     foreach ($machine in $machines) { Check (!$status.Contains("(PID $($machine.Id))")) "$($machine.ProcessName) is not waited for" }
-    foreach ($p in $imitation, $short, $replaced) { $p.Kill(); $p.WaitForExit() }
+    foreach ($p in @($imitation) + @($cases | ForEach-Object { $_.Old; if ($_.Twin) { $_.Twin } })) { $p.Kill(); $p.WaitForExit() }
     # A running LocalSystem service must be able to rule out every process.
     $wait = [Diagnostics.Stopwatch]::StartNew()
     do { Start-Sleep 1; $status = Ctl status } while ($status.Contains('(PID ') -and $wait.Elapsed.TotalSeconds -lt 20)
@@ -324,7 +342,7 @@ kind = 53
     Expect "$app\app-2.0\Editor.exe" open 'EXE'
 } finally {
     if ($downloads) { [TLFolders]::Set($downloads) }
-    foreach ($p in $old, $imitation, $short, $replaced, $twin) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
+    foreach ($p in @($old, $imitation) + @($cases | ForEach-Object { $_.Old; $_.Twin })) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
     if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {
         Stop-Service TunnelLatch -ErrorAction Continue
         & "$home_\tlrecover.exe" cleanup --confirm

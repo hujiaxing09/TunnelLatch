@@ -40,6 +40,10 @@ try {
     }
     # The difference in rights is real: what needs them has to fail, not pass.
     $library = $programs | Where-Object { (Split-Path -Leaf $_) -clike 'tunnellatch-*' } | Select-Object -First 1
+    # These depend on the times of files and processes.
+    foreach ($i in 1..10) {
+        if (Run $library 'short_') { throw "Run $i of the tests with 8.3 names failed." }
+    }
     if ((Run $library '--ignored --exact policy::tests::elevated_folder_rule_with_the_real_shared_folders') -eq 0) {
         throw 'This user has more rights than a standard user.'
     }
