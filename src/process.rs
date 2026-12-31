@@ -729,7 +729,11 @@ pub(crate) struct Waiting {
 }
 
 pub(crate) fn waiting(apps: &[crate::policy::App], known: &mut Instances) -> Result<Waiting> {
-    let held = holding(apps, known)?;
+    Ok(describe(&holding(apps, known)?))
+}
+
+/// Names up to six processes of each kind.
+fn describe(held: &BTreeMap<u32, Held>) -> Waiting {
     let mut waiting: Vec<_> = held.values().flat_map(|held| held.apps.clone()).collect();
     waiting.sort_unstable();
     waiting.dedup();
@@ -757,10 +761,51 @@ pub(crate) fn waiting(apps: &[crate::policy::App], known: &mut Instances) -> Res
             "无法确认是否为旧实例，保持阻断：{unknown}。请退出，或重启电脑，重启后自动解除等待。"
         ));
     }
-    Ok(Waiting {
+    Waiting {
         apps: waiting,
         note,
-    })
+    }
+}
+
+#[test]
+fn the_text_names_six_processes_of_each_kind_and_counts_all() {
+    let text = |certain: u32, unsure: u32| {
+        let held = |exe: &str, app, certain| Held {
+            apps: vec![app],
+            exe: exe.into(),
+            certain,
+        };
+        let old = (0..certain).map(|i| (100 + i, held("main.exe", 2, true)));
+        // Their PIDs are lower, that must not take places from the others.
+        let other = (0..unsure).map(|i| (10 + i, held("other", 0, false)));
+        describe(&old.chain(other).collect())
+    };
+    let names = |exe: &str, first: u32, count: u32| {
+        let names: Vec<_> = (first..first + count)
+            .map(|pid| format!("{exe} (PID {pid})"))
+            .collect();
+        names.join("、")
+    };
+    let old =
+        |list: &str| format!("仍在运行：{list}。请全部退出，无法退出的后台服务可重启电脑解决。");
+    let unsure = |list: &str| {
+        format!("无法确认是否为旧实例，保持阻断：{list}。请退出，或重启电脑，重启后自动解除等待。")
+    };
+    let six = names("main.exe", 100, 6);
+    let none = text(0, 0);
+    assert!(none.apps.is_empty() && none.note.is_empty());
+    assert_eq!(text(1, 0).note, old("main.exe (PID 100)"));
+    assert_eq!(text(6, 0).note, old(&six));
+    assert_eq!(text(7, 0).note, old(&format!("{six} 等 7 个进程")));
+    assert_eq!(text(8, 0).apps, [2]);
+    // Each kind is counted on its own.
+    let eight = old(&format!("{six} 等 8 个进程"));
+    assert_eq!(text(8, 0).note, eight);
+    assert_eq!(text(8, 1).note, eight.clone() + &unsure("other (PID 10)"));
+    assert_eq!(text(8, 1).apps, [0, 2]);
+    let nine = unsure(&format!("{} 等 9 个进程", names("other", 10, 6)));
+    assert_eq!(text(0, 9).note, nine);
+    assert_eq!(text(8, 9).note, eight + &nine);
 }
 
 /// A process that holds up at least one rule.

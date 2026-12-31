@@ -1827,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn the_text_is_cut_short_but_no_process_is_missed() -> Result<()> {
+    fn every_old_instance_holds_the_rule_up() -> Result<()> {
         let dir = Folder::new("many");
         let main = dir.image(r"App\main.exe");
         let folder = main.path.strip_suffix("main.exe").unwrap();
@@ -1841,12 +1841,6 @@ mod tests {
         assert!(started.iter().all(|p| held.contains_key(&p.id())));
         let found = crate::process::waiting(&c.apps, &mut Default::default())?;
         assert_eq!(found.apps, [0]);
-        let named = found.note.matches("(PID ").count();
-        assert!(
-            named == 6 && found.note.contains(" 等 8 个进程"),
-            "{}",
-            found.note
-        );
         Ok(())
     }
 
