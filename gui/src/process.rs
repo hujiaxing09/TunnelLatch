@@ -347,14 +347,14 @@ mod tests {
     }
 
     /// Windows can keep the file of a program in use for a moment after its end.
-    fn remove(delete: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    fn patiently(change: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
         for _ in 0..50 {
-            if delete().is_ok() {
+            if change().is_ok() {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        delete()
+        change()
     }
 
     #[test]
@@ -396,7 +396,7 @@ mod tests {
             child.wait()?;
             check
         })();
-        let removed = remove(|| std::fs::remove_file(&helper));
+        let removed = patiently(|| std::fs::remove_file(&helper));
         result?;
         removed.context("test program is still in use")
     }
@@ -499,7 +499,7 @@ mod tests {
                 end(shown, &path)?;
                 // Another program gets the whole 8.3 path of the second one.
                 let other = root.join(r"Long Folder Zeta\Long Program Zeta.exe");
-                match std::fs::rename(&folder, root.join("Backup")) {
+                match patiently(|| std::fs::rename(&folder, root.join("Backup"))) {
                     // An x64 program that Windows for ARM runs keeps its folder.
                     Err(e) if e.raw_os_error() == Some(5) && emulated() => return Ok(()),
                     done => done?,
@@ -529,7 +529,7 @@ mod tests {
             }
             result
         })();
-        let _ = remove(|| std::fs::remove_dir_all(&dir));
+        let _ = patiently(|| std::fs::remove_dir_all(&dir));
         result
     }
     #[test]
