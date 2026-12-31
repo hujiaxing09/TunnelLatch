@@ -756,6 +756,7 @@ impl Panel {
             {
                 loopback = Some(path.clone());
             }
+            let one_version = package::is(path) && !package::follows_updates(path, s);
             if button_with_id(
                 ui,
                 protection_id(path, "launch"),
@@ -763,9 +764,10 @@ impl Panel {
                 "启动",
                 "\u{E768}",
                 Kind::Soft,
-                active && live && !waiting && !unconfirmed,
+                active && live && !waiting && !unconfirmed && !one_version,
             )
             .on_hover_text(match status {
+                _ if one_version => package::ONE_VERSION.into(),
                 _ if !live => locked.unwrap_or_default().to_owned(),
                 _ if unconfirmed => format!("暂不能启动\n{}", s.identity_issue),
                 _ if waiting => format!(

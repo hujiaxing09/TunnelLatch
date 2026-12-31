@@ -40,6 +40,16 @@ pub fn is(path: &str) -> bool {
     split(path).is_some()
 }
 
+/// Whether the rule covers every version of the package. The ID starts the one
+/// that is installed at that moment, and an update can finish after any check.
+/// A rule for one file would then not apply to what starts.
+pub fn follows_updates(path: &str, state: &Snapshot) -> bool {
+    let all = scope::package(path);
+    all.is_some() && all.as_deref() == state.scope_of(path)
+}
+
+pub const ONE_VERSION: &str = "这条规则只保护当前版本，更新后启动的新版本可能不受保护。请先把保护范围改为 MSIX 包名目录，或从开始菜单打开";
+
 /// The entry that starts this program. With several entries only an exact
 /// match counts. A single one is the application itself, even if it starts
 /// the registered program through another file.
@@ -141,8 +151,10 @@ fn resolve(path: &str, folder: &str, entries: &[Entry], state: &Snapshot) -> Res
     });
     ensure!(known && !entry.exe.is_empty(), "无法确认应用的标识");
     let exe = format!("{}\\{}", folder.trim_end_matches('\\'), entry.exe);
+    // The whole folder of this version, so that is also true for the next one.
+    let covered = scope::package(path).is_some_and(|all| scope::contains(&all, &exe));
     ensure!(
-        state.contains(&exe),
+        covered && state.contains(&exe),
         "当前版本的 {} 不在保护范围内",
         name(&exe)
     );
@@ -156,8 +168,18 @@ fn resolve(path: &str, folder: &str, entries: &[Entry], state: &Snapshot) -> Res
 
 /// Every doubt ends here, before anything was started.
 pub fn launch(path: &str, state: &Snapshot) -> Result<()> {
+    launch_after(path, state, || {})
+}
+
+/// `checked` runs between the last check and the start. A test installs an
+/// update there.
+pub fn launch_after(path: &str, state: &Snapshot, checked: impl FnOnce()) -> Result<()> {
+    ensure!(follows_updates(path, state), "{ONE_VERSION}");
     find(path, state)
-        .and_then(|(shell, id)| process::open(&shell, &format!(r"shell:AppsFolder\{id}"), "", ""))
+        .and_then(|(shell, id)| {
+            checked();
+            process::open(&shell, &format!(r"shell:AppsFolder\{id}"), "", "")
+        })
         .context("未能启动此 MSIX 应用，请从开始菜单打开")
 }
 
@@ -244,6 +266,35 @@ mod tests {
         assert_eq!(choose(&only, inner), only.first());
     }
 
+    /// The update can come after every check, so the rule has to cover the next
+    /// version already, whatever its files are called.
+    #[test]
+    fn only_a_rule_for_all_versions_may_start_by_id() {
+        let scope = r"C:\Program Files\WindowsApps\A.B_";
+        let state = |scope: &str| Snapshot {
+            paths: vec![OLD.into()],
+            scopes: vec![scope.into()],
+            ..Default::default()
+        };
+        let all = state(scope);
+        assert!(follows_updates(OLD, &all));
+        assert!(all.contains(&format!(r"{NEW}\renamed\other.exe")));
+        // The installed version is the listed one, and still it is refused.
+        let exact = state("");
+        assert!(exact.contains(OLD) && !follows_updates(OLD, &exact));
+        let mut ran = false;
+        let e = launch_after(OLD, &exact, || ran = true).unwrap_err();
+        assert!(!ran && e.to_string() == ONE_VERSION);
+        // A rule of another program says nothing about this one.
+        let other = Snapshot {
+            paths: vec![format!(r"{NEW}\bin\Main.exe")],
+            ..all
+        };
+        assert!(other.contains(OLD) && !follows_updates(OLD, &other));
+        let plain = r"C:\Apps\Editor\editor.exe";
+        assert!(!follows_updates(plain, &state(r"C:\Apps\Editor\")));
+    }
+
     #[test]
     fn the_installed_version_has_to_be_protected_and_free() {
         let scope = r"C:\Program Files\WindowsApps\A.B_";
@@ -265,12 +316,9 @@ mod tests {
         state.unconfirmed = vec![0];
         fails(&entries, &state, "尚未获得授权");
         state.unconfirmed.clear();
-        // The rule is for the old file only.
-        state.scopes = vec![String::new()];
-        fails(&entries, &state, "不在保护范围内");
-        let old = OLD.strip_suffix(r"\bin\Main.exe").unwrap();
-        assert_eq!(resolve(OLD, old, &entries, &state).unwrap(), id);
-        state.scopes = vec![scope.into()];
+        // Another disk, where the rule does not apply.
+        let moved = NEW.replace("C:", "D:");
+        assert!(resolve(OLD, &moved, &entries, &state).is_err());
         fails(&[entry("App", "")], &state, "无法确认应用的标识");
         for id in [
             "Other_0123456789abc!App",

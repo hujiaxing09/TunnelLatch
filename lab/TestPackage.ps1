@@ -52,6 +52,10 @@ function New-Package([string] $name, [string] $publisher, [int] $version, [strin
     "$source.msix"
 }
 
+# Windows can take a moment to let go of a program that has just ended, and
+# refuses the update meanwhile.
+function Update-Package([string] $file) { Add-AppxPackage -ForceApplicationShutdown $file }
+
 function Remove-TestPackages {
     Get-AppxPackage 'TunnelLatch.UpdateTest*' | Remove-AppxPackage
     foreach ($cert in $certs) {
@@ -73,11 +77,13 @@ function Wait-Desktop {
 
 # Uses the code of the launch button and ends the new process again. It asks
 # the installed service, unless a scope is given ('-' for the exact path).
-function Launch([string] $path, [string] $starts, [string] $Refused, [string] $Scope, [string] $What) {
+# $Update is a package that gets installed between the last check and the start.
+function Launch([string] $path, [string] $starts, [string] $Refused, [string] $Scope, [string] $Update, [string] $What) {
     $env:TL_TEST_LAUNCH = $path
     $env:TL_TEST_STARTS = $starts
     $env:TL_TEST_REFUSED = $Refused
     $env:TL_TEST_SCOPE = $Scope
+    $env:TL_TEST_UPDATE = $Update
     Wait-Desktop
     cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture control::tests::isolated_launch_like_the_button | Out-Host
     Check ($LASTEXITCODE -eq 0) "launch: $What"

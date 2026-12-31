@@ -453,7 +453,18 @@ mod tests {
                 scopes: vec![scope.trim_matches('-').into()],
                 ..Default::default()
             };
-            package::launch(&path, &state).map(|()| String::new())
+            // An update that finishes after the last check.
+            let update = get("TL_TEST_UPDATE");
+            let install = || {
+                if !update.is_empty() {
+                    let command = format!("Add-AppxPackage -ForceApplicationShutdown '{update}'");
+                    let done = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-Command", &command])
+                        .status();
+                    assert!(done.unwrap().success(), "the update was not installed");
+                }
+            };
+            package::launch_after(&path, &state, install).map(|()| String::new())
         };
         println!("{result:?}");
         if !refused.is_empty() {
@@ -461,7 +472,7 @@ mod tests {
             let reason = match refused.as_str() {
                 "permit" => "未获得该程序的联网授权",
                 "waiting" => "旧实例",
-                "scope" => "不在保护范围内",
+                "scope" => "只保护当前版本",
                 "entries" => "多个入口",
                 "missing" => "没有安装此应用包",
                 _ => anyhow::bail!("unknown reason {refused}"),

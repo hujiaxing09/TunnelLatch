@@ -240,7 +240,7 @@ try {
     $old.WaitForExit()
     Wait-Tunnel $alias 'package version 1 gets its permit'
     Launch $rule $rule -What 'package version 1'
-    Add-AppxPackage (New-Package $name $publisher 2 tlupdate)
+    Update-Package (New-Package $name $publisher 2 tlupdate)
     $new = "$((Get-AppxPackage $name).InstallLocation)\main.exe"
     Check ($new -ne $rule) 'the update moved the package'
     Launch $rule $new -What 'package version 2 by the rule of version 1'

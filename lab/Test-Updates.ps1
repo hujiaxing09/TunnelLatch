@@ -39,6 +39,8 @@ function Place([string] $path) {
     Copy-Item -LiteralPath $probe -Destination $path
 }
 function Connects([string] $exe) {
+    # Windows links the alias of an updated package a moment later.
+    foreach ($i in 1..60) { if (Test-Path -LiteralPath $exe) { break }; Start-Sleep -Milliseconds 250 }
     # No stderr redirection, Windows PowerShell would turn it into an error.
     $p = New-Object Diagnostics.Process
     $p.StartInfo = New-Object Diagnostics.ProcessStartInfo $exe, "--tree-probe leaf tcp $target"
@@ -282,13 +284,23 @@ kind = 53
     $rule = "$($package.InstallLocation)\main.exe"
     Launch $rule $rule -Scope $scope -What 'starts package version 1 by its registered ID'
     Launch $rule -Refused 'permit' -What 'starts nothing without a permit'
-    Add-AppxPackage (New-Package $name $publisher 2 tlupdate)
+    Update-Package (New-Package $name $publisher 2 tlupdate)
     $new = Get-AppxPackage $name
     Check ($new.InstallLocation -ne $package.InstallLocation) 'the update moved the package'
     $package = $new
     Expect $alias blocked 'first connection of package version 2'
     Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'the rule of version 1 starts version 2'
-    Launch $rule -Refused 'scope' -Scope '-' -What 'a rule for the old file only'
+    Launch $rule -Refused scope -Scope '-' -What 'a rule for the old file only'
+    # The update finishes after every check and before the start.
+    $next = New-Package $name $publisher 3 tlupdate
+    $exact = "$($package.InstallLocation)\main.exe"
+    Launch $exact -Refused scope -Scope '-' -Update $next -What 'a rule for the current file only, with an update coming'
+    Check ((Get-AppxPackage $name).PackageFullName -eq $package.PackageFullName) 'nothing was done for that rule'
+    $later = $exact -replace '_2\.0\.0\.0_', '_3.0.0.0_'
+    Launch $rule $later -Scope $scope -Update $next -What 'the rule for all versions, updated right before the start'
+    $package = Get-AppxPackage $name
+    Check ("$($package.InstallLocation)\main.exe" -eq $later -and $later -ne $exact) 'version 3 was installed meanwhile'
+    Expect $alias blocked 'version 3, which came after the checks,'
     Add-AppxPackage (New-Package "${name}2" $publisher 1 tlsimilar)
     Expect "$apps\tlsimilar.exe" open 'package whose name only starts the same'
     # The user can have one package per name and publisher, so this one coexists.
@@ -299,12 +311,12 @@ kind = 53
     Restart-Service TunnelLatch
     Expect $alias blocked 'package after a service restart'
     Write-Host (Ctl status)
-    Add-AppxPackage (New-Package $name $publisher 3 tlupdate -Twin)
+    Update-Package (New-Package $name $publisher 4 tlupdate -Twin)
     $package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
     Launch $rule -Refused 'entries' -Scope $scope -What 'two entries with the same program'
-    Add-AppxPackage (New-Package $name $publisher 4 tlupdate)
+    Update-Package (New-Package $name $publisher 5 tlupdate)
     $package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
-    Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'version 4 has one entry again'
+    Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'version 5 has one entry again'
 
     Write-Host 'Removing the protection'
     $null = Ctl disable
