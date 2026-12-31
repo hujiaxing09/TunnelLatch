@@ -45,7 +45,7 @@ fn group(entries: impl IntoIterator<Item = (String, u32, bool)>) -> Vec<RunningA
     let mut groups = HashMap::new();
     for (path, pid, visible) in entries {
         let (app, has_window) = groups
-            .entry(path.to_lowercase())
+            .entry(tunnellatch::wfp::lower(&path))
             .or_insert_with(|| (RunningApp { path, pids: vec![] }, false));
         app.pids.push(pid);
         *has_window |= visible;
@@ -261,7 +261,7 @@ mod tests {
             created: pid.into(),
             protected: pid != 5,
         });
-        let groups = monitor(rows.into(), &families);
+        let groups = monitor(rows.into(), &families, &[]);
         assert_eq!(
             groups[0].others.iter().map(|p| p.pid).collect::<Vec<_>>(),
             [3, 6]
@@ -289,7 +289,7 @@ mod tests {
             created: pid.into(),
             protected,
         });
-        let groups = monitor(rows.to_vec(), &families);
+        let groups = monitor(rows.to_vec(), &families, &[]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].main.pid, 1);
         assert_eq!(groups[0].unlisted(), 1);
@@ -301,8 +301,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(2, true), (3, true), (4, false)]
         );
-        let surviving = monitor(rows[1..].to_vec(), &families);
-        assert_eq!(surviving[0].root, parent.to_lowercase());
+        let surviving = monitor(rows[1..].to_vec(), &families, &[]);
+        assert_eq!(surviving[0].root, tunnellatch::wfp::lower(parent));
         assert_eq!(surviving[0].main.pid, 2);
         assert_eq!(surviving[0].unlisted(), 1);
     }
@@ -329,7 +329,7 @@ mod tests {
             created,
             protected,
         });
-        let groups = monitor(rows.into(), &Families::new());
+        let groups = monitor(rows.into(), &Families::new(), &[]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].main.pid, 10);
         assert_eq!(groups[0].unlisted(), 2);
@@ -340,6 +340,17 @@ mod tests {
         assert_eq!(groups[1].main.pid, 4);
         assert_eq!(groups[1].others.len(), 1);
         assert_eq!(groups[1].others[0].pid, 5);
+    }
+
+    /// Windows can keep the file of a program in use for a moment after its end.
+    fn remove(delete: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+        for _ in 0..50 {
+            if delete().is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        delete()
     }
 
     #[test]
@@ -358,7 +369,7 @@ mod tests {
                 .spawn()?;
             let check = (|| -> Result<()> {
                 let snapshot = config.snapshot(false, "");
-                let rows = list(&snapshot.paths)?.rows;
+                let rows = list(&snapshot.paths, &[])?.rows;
                 let child_proc = rows
                     .iter()
                     .find(|p| p.pid == child.id() && p.path == path)
@@ -366,7 +377,7 @@ mod tests {
                 assert!(!child_proc.protected);
                 let updated = config.edit(&format!("add-children {parent}|{path}"))?;
                 let state = updated.snapshot(false, "");
-                let groups = monitor(list(&state.paths)?.rows, state.families.as_ref().unwrap());
+                let groups = monitor(list(&state.paths, &[])?.rows, &state.families, &[]);
                 ensure!(
                     groups.len() == 1
                         && groups[0]
@@ -381,8 +392,9 @@ mod tests {
             child.wait()?;
             check
         })();
-        std::fs::remove_file(&helper)?;
-        result
+        let removed = remove(|| std::fs::remove_file(&helper));
+        result?;
+        removed.context("test program is still in use")
     }
 
     #[test]
@@ -393,7 +405,7 @@ mod tests {
             .args(["--ignored", "--exact", "process::tests::sleeper"])
             .spawn()?;
         let result = (|| {
-            let rows = list(std::slice::from_ref(&path))?.rows;
+            let rows = list(std::slice::from_ref(&path), &[])?.rows;
             let proc = rows.iter().find(|p| p.pid == child.id()).unwrap();
             assert!(
                 running_with_windows(&HashSet::from([child.id()]))?
@@ -413,7 +425,7 @@ mod tests {
             );
             assert!(child.try_wait()?.is_none());
             assert!(
-                !list(&[format!(r"C:\wrong\{}", name(&path))])?
+                !list(&[format!(r"C:\wrong\{}", name(&path))], &[])?
                     .rows
                     .iter()
                     .any(|p| p.pid == child.id())
@@ -425,6 +437,94 @@ mod tests {
             let _ = child.kill();
         }
         child.wait()?;
+        result
+    }
+    fn emulated() -> bool {
+        use windows::Win32::System::{SystemInformation::*, Threading::IsWow64Process2};
+        let (mut process, mut machine) = Default::default();
+        unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut machine)) }.is_ok()
+            && machine == IMAGE_FILE_MACHINE_ARM64
+    }
+    #[test]
+    fn a_process_started_by_a_short_path_can_be_added_and_ended() -> Result<()> {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let dir = std::env::temp_dir().join(format!("TL long folder {}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let root = std::fs::canonicalize(&dir)?;
+            let folder = root.join("Long Folder Name");
+            std::fs::create_dir(&folder)?;
+            let file = folder.join("Long Program Name.exe");
+            std::fs::copy(std::env::current_exe()?, &file)?;
+            let path = file
+                .to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .to_owned();
+            let mut buf = [0u16; 1024];
+            let source = windows::core::HSTRING::from(path.as_str());
+            let n = unsafe { GetShortPathNameW(&source, Some(&mut buf)) } as usize;
+            let alias = String::from_utf16(&buf[..n])?;
+            if !alias.to_uppercase().ends_with(r"\LONGFO~1\LONGPR~1.EXE") {
+                // A disk can be set up without such names. CI has to have them.
+                ensure!(std::env::var_os("CI").is_none(), "no short names: {alias}");
+                return Ok(());
+            }
+            // Other programs are busy in the folders above, whose short names
+            // are not the matter here.
+            let above = root.to_str().unwrap().trim_start_matches(r"\\?\");
+            let alias = format!(r"{above}\LONGFO~1\LONGPR~1.EXE");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let start = || {
+                std::process::Command::new(&alias)
+                    .args(["--ignored", "--exact", "process::tests::sleeper"])
+                    .spawn()
+            };
+            let mut child = start()?;
+            let mut second = start()?;
+            let result = (|| {
+                let rows = list(std::slice::from_ref(&path), &[])?.rows;
+                let shown = rows.iter().find(|p| p.pid == child.id());
+                let shown = shown.context("not in the process monitor")?;
+                let stale = rows.iter().find(|p| p.pid == second.id());
+                let stale = stale.context("not in the process monitor")?;
+                ensure!(shown.protected && shown.path == path, "{shown:?}");
+                let apps = running_with_windows(&HashSet::from([child.id()]))?;
+                ensure!(apps.iter().any(|a| a.path == path), "{apps:?}");
+                terminate(shown)?;
+                // Another program gets the whole 8.3 path of the second one.
+                let other = root.join(r"Long Folder Zeta\Long Program Zeta.exe");
+                match std::fs::rename(&folder, root.join("Backup")) {
+                    // An x64 program that Windows for ARM runs keeps its folder.
+                    Err(e) if e.raw_os_error() == Some(5) && emulated() => return Ok(()),
+                    done => done?,
+                }
+                std::fs::create_dir(other.parent().unwrap())?;
+                std::fs::copy(std::env::current_exe()?, &other)?;
+                let owner = std::fs::canonicalize(&alias)?;
+                ensure!(owner == other, "{owner:?}");
+                let other = other.to_str().unwrap().trim_start_matches(r"\\?\");
+                let found = list(&[path.clone(), other.to_owned()], &[])?;
+                let taken = found.rows.iter().any(|p| p.pid == second.id());
+                ensure!(!taken, "shown as another program");
+                ensure!(
+                    found
+                        .unreadable
+                        .contains(&"long program name.exe".to_owned())
+                );
+                let apps = running_with_windows(&HashSet::from([second.id()]))?;
+                ensure!(apps.iter().all(|a| a.path != other), "{apps:?}");
+                ensure!(terminate(stale).is_err(), "ended without being certain");
+                ensure!(second.try_wait()?.is_none());
+                Ok(())
+            })();
+            for process in [&mut child, &mut second] {
+                let _ = process.kill();
+                process.wait()?;
+            }
+            result
+        })();
+        let _ = remove(|| std::fs::remove_dir_all(&dir));
         result
     }
     #[test]
@@ -452,7 +552,7 @@ mod tests {
         }
         for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if let Some(probe) = list(&[target.to_owned()])?
+            if let Some(probe) = list(&[target.to_owned()], &[])?
                 .rows
                 .into_iter()
                 .find(|p| p.protected)

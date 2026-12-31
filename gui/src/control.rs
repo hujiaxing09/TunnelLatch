@@ -134,7 +134,7 @@ impl Report {
         let Some(groups) = &self.groups else {
             return Running::Unknown;
         };
-        let key = root.to_lowercase();
+        let key = tunnellatch::wfp::lower(root);
         let count = groups
             .iter()
             .find(|g| g.root == key)
@@ -147,7 +147,7 @@ impl Report {
             .chain(children.into_iter().flatten())
             .any(|path| {
                 self.unreadable
-                    .contains(&process::name(path).to_lowercase())
+                    .contains(&tunnellatch::wfp::lower(process::name(path)))
             });
         if unknown {
             Running::Unknown
@@ -171,14 +171,14 @@ impl Report {
                 report.installed,
                 "请运行 TunnelLatch 安装程序以安装后台服务"
             );
-            let snapshot: Snapshot =
-                toml::from_str(&pipe::request("snapshot")?).context("请确认界面与服务版本一致")?;
-            ensure!(snapshot.standard, "请安装配套的标准版后台服务");
+            let snapshot: Snapshot = toml::from_str(&pipe::request("snapshot")?)
+                .context("界面与后台服务的版本不一致，请重新运行安装程序")?;
             if let Some(old) = cached
                 && old.error.is_empty()
                 && old.groups.is_some()
                 && let Some(policy) = &old.policy
                 && policy.paths == snapshot.paths
+                && policy.scopes == snapshot.scopes
                 && policy.enabled == snapshot.enabled
                 && policy.families == snapshot.families
                 && policy.waiting == snapshot.waiting
@@ -188,11 +188,12 @@ impl Report {
                 report.policy = Some(snapshot);
                 return Ok(());
             }
-            let listing = process::list(&snapshot.paths);
-            let families = snapshot.families.clone().unwrap_or_default();
+            let trees = snapshot.trees();
+            let listing = process::list(&snapshot.paths, &trees);
+            let families = snapshot.families.clone();
             report.policy = Some(snapshot);
             let listing = listing.context("进程列表读取失败，运行状态未知")?;
-            report.groups = Some(process::monitor(listing.rows, &families));
+            report.groups = Some(process::monitor(listing.rows, &families, &trees));
             report.unreadable = listing.unreadable;
             Ok(())
         })();
@@ -227,7 +228,6 @@ impl Action {
         };
         match command {
             "add" => "添加",
-            "add-package" | "replace-package" => "确认整包",
             "remove-path" | "remove-family" => "移除",
             "select" => "切换",
             "loopback" => "保存",
@@ -245,9 +245,7 @@ impl Action {
                 pipe::request(cmd)?;
                 Ok(match op {
                     "add" => format!("已添加 {}", process::name(arg)),
-                    "add-package" | "replace-package" => {
-                        "已登记整包规则，请核对授权状态。包外进程不在范围内。".into()
-                    }
+                    "cover" => format!("已更新 {} 的保护范围", process::name(arg)),
                     "remove-path" => format!("已移除 {}", process::name(arg)),
                     "remove-family" => format!(
                         "已移除 {} 及其子程序",
@@ -260,8 +258,10 @@ impl Action {
                 })
             }
             Self::Launch(path) => {
-                pipe::request(&format!("prepare {path}"))?;
-                process::launch(path).context("资源管理器未能启动程序")?;
+                let state = pipe::request(&format!("prepare {path}"))?;
+                let state: Snapshot = toml::from_str(&state)?;
+                let image = current_image(&state, path)?;
+                process::launch(&image).context("资源管理器未能启动程序")?;
                 Ok(format!("已请求启动 {}", process::name(path)))
             }
             Self::End(p) => {
@@ -277,6 +277,21 @@ impl Action {
             Self::Refresh | Self::Network => Ok(String::new()),
         }
     }
+}
+
+/// An update may have replaced the registered folder. Only look below the one
+/// that the same rule covers.
+fn current_image(state: &Snapshot, path: &str) -> Result<String> {
+    if std::path::Path::new(path).is_file() {
+        return Ok(path.into());
+    }
+    let found = state
+        .scope_of(path)
+        .and_then(|scope| tunnellatch::scope::latest(scope, process::name(path)))
+        .context("程序已不在原位置，请从开始菜单启动，或重新添加")?;
+    let found = found.to_str().context("文件名不是有效的 Unicode")?;
+    ensure!(state.contains(found), "新版本不在保护范围内");
+    Ok(found.into())
 }
 
 pub struct Update {
@@ -364,12 +379,36 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Action::Network)));
     }
     #[test]
+    fn launches_the_updated_version_inside_the_same_scope_only() {
+        let dir = std::env::temp_dir().join(format!("tl-launch-{}", std::process::id()));
+        for version in ["1.0", "2.0"] {
+            std::fs::create_dir_all(dir.join(version)).unwrap();
+        }
+        let new = dir.join("2.0").join("Tool.exe");
+        std::fs::write(&new, "").unwrap();
+        let old = dir.join("1.0").join("tool.exe").display().to_string();
+        let mut state = Snapshot {
+            paths: vec![old.clone()],
+            scopes: vec![format!("{}\\", dir.display())],
+            ..Default::default()
+        };
+        assert_eq!(
+            current_image(&state, &old).unwrap(),
+            new.display().to_string()
+        );
+        state.scopes = vec![String::new()];
+        assert!(current_image(&state, &old).is_err());
+        std::fs::write(&old, "").unwrap();
+        assert_eq!(current_image(&state, &old).unwrap(), old);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn unreadable_processes_are_never_reported_as_stopped() {
         let root = r"C:\App\Main.exe";
         let mut r = Report {
             policy: Some(Snapshot {
                 paths: vec![root.into(), r"D:\Helper.exe".into()],
-                families: Some([(root.into(), vec![r"D:\Helper.exe".into()])].into()),
+                families: [(root.into(), vec![r"D:\Helper.exe".into()])].into(),
                 ..Default::default()
             }),
             ..Default::default()

@@ -3,6 +3,7 @@ mod app_icon;
 mod batch;
 mod children;
 mod control;
+mod coverage;
 mod desktop;
 mod dialogs;
 mod hero;
@@ -41,6 +42,7 @@ enum Dialog {
     End(process::Process),
     Children(children::Children),
     Loopback(loopback::Edit),
+    Coverage(coverage::Edit),
     Details(String),
 }
 #[derive(Default)]
@@ -75,10 +77,15 @@ impl Panel {
     fn prune_icons(&mut self) {
         let mut paths = std::collections::HashSet::new();
         if let Some(policy) = &self.report.policy {
-            paths.extend(policy.paths.iter().map(|p| p.to_lowercase()));
+            paths.extend(policy.paths.iter().map(|p| tunnellatch::wfp::lower(p)));
         }
         for group in self.report.groups.iter().flatten() {
-            paths.extend(group.others.iter().map(|p| p.path.to_lowercase()));
+            paths.extend(
+                group
+                    .others
+                    .iter()
+                    .map(|p| tunnellatch::wfp::lower(&p.path)),
+            );
         }
         self.icons.retain(&paths);
     }

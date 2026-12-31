@@ -31,11 +31,9 @@ def protection(ctl, probe):
         config = tomllib.loads(reply.stdout.decode("utf-8"))
         if not config["enabled"] or probe not in map(Path, config["paths"]):
             return "not_selected"
-        modes = config.get("loopback")
-        index = list(map(Path, config["paths"])).index(probe)
-        if modes and modes[index] != "strict":
-            # Services before 0.2.2 have no modes and are always strict.
-            return f"loopback_{modes[index]}"
+        mode = config["loopback"][list(map(Path, config["paths"])).index(probe)]
+        if mode != "strict":
+            return f"loopback_{mode}"
         return "selected"
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"

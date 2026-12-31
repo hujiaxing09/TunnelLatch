@@ -86,7 +86,7 @@ impl Icons {
             jobs
         });
         self.cache
-            .entry(path.to_lowercase())
+            .entry(tunnellatch::wfp::lower(path))
             .or_insert_with(|| {
                 let entry = Entry::default();
                 let _ = sender.send((path.to_owned(), ctx.clone(), entry.clone()));

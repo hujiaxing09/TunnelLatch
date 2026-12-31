@@ -16,10 +16,10 @@ InstallDir "$PROGRAMFILES64\TunnelLatch"
 !macro UseWindowsModules
     System::Call 'kernel32::SetEnvironmentVariableW(w "PSModulePath", w "$WINDIR\System32\WindowsPowerShell\v1.0\Modules")'
 !macroend
-Name "TunnelLatch 标准版 ${VERSION}"
+Name "TunnelLatch ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductName" "TunnelLatch"
-VIAddVersionKey /LANG=2052 "FileDescription" "TunnelLatch 标准版安装程序"
+VIAddVersionKey /LANG=2052 "FileDescription" "TunnelLatch 安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "TunnelLatch contributors"

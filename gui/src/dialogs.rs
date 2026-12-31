@@ -13,17 +13,14 @@ impl Panel {
             Dialog::End(p) => (Id::new(("end", p.pid)), "结束这个进程？"),
             Dialog::Children(d) => (Id::new(("children", &d.root)), "选择要加入保护的子程序"),
             Dialog::Loopback(d) => (Id::new(("loopback", &d.path)), "本机回环访问"),
+            Dialog::Coverage(d) => (Id::new(("coverage", &d.path)), "保护范围"),
         };
         let title = title.to_owned();
         let screen = ctx.content_rect();
         let width = (screen.width() - 96.).clamp(260., 580.);
         let danger = match &dialog {
             Dialog::Confirm(_, _, Action::Edit(s)) => {
-                s == "disable"
-                    || s.starts_with("add-package ")
-                    || s.starts_with("replace-package ")
-                    || s.starts_with("remove-path ")
-                    || s.starts_with("remove-family ")
+                s == "disable" || s.starts_with("remove-path ") || s.starts_with("remove-family ")
             }
             Dialog::End(_) => true,
             _ => false,
@@ -73,6 +70,7 @@ impl Panel {
                             Dialog::Source(a) => close |= self.sources(ui, c, a),
                             Dialog::Children(d) => d.show(ui, c, &mut self.icons),
                             Dialog::Loopback(d) => d.show(ui, c),
+                            Dialog::Coverage(d) => d.show(ui, c),
                             Dialog::End(p) => ending(ui, c, p),
                             Dialog::Confirm(_, msg, _) | Dialog::Details(msg) => {
                                 ui.add(
@@ -124,12 +122,19 @@ impl Panel {
                             false,
                         );
                     }
+                    Dialog::Coverage(d) => {
+                        let job = d.job();
+                        let state = job.as_ref().map_err(|e| *e);
+                        close |= self.confirm(ui, state, d.verb(), false);
+                    }
                     _ => {}
                 }
             });
         // A click beside the dialog must not throw away choices made in it.
-        let keep = matches!(dialog, Dialog::Children(_) | Dialog::Loopback(_))
-            && modal.backdrop_response.clicked();
+        let keep = matches!(
+            dialog,
+            Dialog::Children(_) | Dialog::Loopback(_) | Dialog::Coverage(_)
+        ) && modal.backdrop_response.clicked();
         let dismissed = !keep && modal.should_close();
         if !close && !dismissed && self.dialog.is_none() {
             self.dialog = Some(dialog);

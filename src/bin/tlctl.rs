@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use tunnellatch::{network, pipe, policy, wfp};
 
-const USAGE: &str = "TunnelLatch 标准版。支持独立 TUN 和全隧道 TAP-Windows，不支持纯系统代理。\n\
-tlctl doctor | interfaces | route <GUID> <IP> | id <EXE> | status | select <GUID> [auto|IPv4] | add <EXE> | remove <编号> | enable | disable\n\
-tlctl package-id <EXE> | add-package 或 replace-package <确认的包族名> <EXE>  包括所有用户、当前及未来版本中具有该包身份的全部进程，不含包外进程。普通 EXE 换路径不受保护。\n\
+const USAGE: &str = "TunnelLatch 命令行工具。支持独立 TUN 和全隧道 TAP-Windows，不支持纯系统代理。\n\
+tlctl doctor | interfaces | route <GUID> <IP> | id <EXE> | status | select <GUID> [auto|IPv4] | add <EXE> | scopes <EXE> | cover <目录前缀> <EXE> | remove <编号> | enable | disable\n\
+tlctl scopes 列出可保护的安装目录，cover 按其中一项保护整个目录，程序更新后仍然有效。\n\
 tlctl loopback <strict|compatible|端口[,端口]> <EXE>    本机回环访问，默认 strict";
 
 fn main() -> Result<()> {
@@ -46,19 +46,23 @@ fn main() -> Result<()> {
         }
         ["id", path] => {
             let a = policy::App::resolve(path)?;
-            if let wfp::Subject::Path(id) = a.id() {
-                println!("{}  App ID {} bytes", a.path, id.len());
+            println!("{}  App ID {} bytes", a.path, a.id().len());
+        }
+        ["scopes", path] => {
+            let app = policy::App::resolve(path)?;
+            let list = tunnellatch::scope::choices(&app.path);
+            if list.is_empty() {
+                println!("此程序所在目录由多个程序共用，只能按精确路径保护。");
+            }
+            for (i, scope) in list.iter().enumerate() {
+                let mark = if i == 0 { "  推荐" } else { "" };
+                println!("\"{scope}*\"{mark}");
             }
         }
-        ["package-id", path] => {
-            let pfn = tunnellatch::package::resolve(path)?;
-            wfp::inspect_package().context("无法验证本机 WFP 包身份支持")?;
-            println!(
-                "包族名 {pfn}。选择整包会覆盖所有用户及未来版本中具有该身份的进程，不含包外组件。"
-            );
-        }
-        ["add-package" | "replace-package", _, _] => {
-            print!("{}", pipe::request(&args.join(" "))?)
+        ["cover", scope, path] => {
+            // A quoted argument cannot end in a backslash, so accept `folder\*`.
+            let scope = scope.strip_suffix('*').unwrap_or(scope);
+            print!("{}", pipe::request(&format!("cover {scope}|{path}"))?)
         }
         ["status" | "enable" | "disable" | "snapshot"]
         | ["select" | "add" | "remove", _]

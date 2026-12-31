@@ -52,6 +52,31 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 
 重启验收另需隔离机和独立网关。网关先启动抓包，受控服务器持续记录，开机时自动运行专用保护探针和未保护对照，记录两者启动时刻、BFE 和服务就绪时刻。若首个探针晚于 BFE 就绪，只能验证启动后的保护。没有覆盖开机阶段的对照和抓包时，该阶段仍未验证。
 
+### 程序更新
+
+`Test-Updates.ps1` 用真实服务、EXE 和 MSIX 包检查更新后的首个连接。它会创建服务、WFP 规则和受信任的测试证书，结束时清理，只能在一次性的测试机上运行。MSIX 部分需要 Windows SDK。先从源代码根目录运行 `cargo build --locked --bins`，再在提升的终端执行以下命令。
+
+```powershell
+.\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
+```
+
+在支持 WSL 2 的测试机上，先运行 `.\lab\Start-Wsl.ps1 -Disposable` 启动一个小型虚拟机，再给上面的命令加上 `-WithVirtualMachine`，检查 `vmmemWSL` 不会延长等待。`.\lab\Test-StandardUser.ps1 -Disposable` 创建一个临时的标准用户，并以其身份运行全部单元测试。
+
+`Test-Tunnel.ps1` 用真实的 TUN 网卡检查授权何时签发。它下载 [Wintun](https://www.wintun.net/) 并核对校验和，由 `tun.py` 创建网卡并自行应答 TCP 连接，不转发任何流量。目标地址经 TUN 和物理网卡都能连通，按连接的本机地址区分走了哪条路。旧实例仍在运行时，新版本和旧实例都应被阻断，退出后经 TUN 连通。断开网卡、撤掉路由或停止服务时，未保护的对照程序走物理网卡，受保护的程序应始终被阻断。需要 Python 3.11+，同样只能在一次性的测试机上运行。
+
+```powershell
+.\lab\Test-Tunnel.ps1 -Binaries target\debug -Disposable
+```
+
+以下测试另外检查授权只在指定网卡上生效。`TL_TEST_TARGET` 须为可经默认路由访问的 IPv4 服务器，同时提供该 TCP 端口和 UDP 53 端口的 DNS 服务。
+
+```powershell
+$route = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1
+$env:TL_TEST_LUID = (Get-NetAdapter -InterfaceIndex $route.InterfaceIndex).NetLuid
+$env:TL_TEST_TARGET = '192.0.2.10:443'
+cargo test --locked --lib -- --ignored --nocapture --exact wfp::tests::isolated_tree_blocks_real_connections
+```
+
 ## 第二步，检查流量工具
 
 Python 3.11+，在 `lab` 目录操作。采集机需已有 [Npcap](https://npcap.com/guide/npcap-users-guide.html) 和抓包权限。测试依赖只用于实验室，未打入服务中。
@@ -64,7 +89,7 @@ python smoke.py ..\evidence\run-01
 
 冒烟测试不需要隧道或 TunnelLatch。它在回环地址短时启动 TCP、UDP 与 QUIC DATAGRAM 接收端，生成临时证书，同时运行默认源地址与绑定回环源地址的两组探针，分别发起新连接和持续发送，核对接收日志与六个端口的抓包。输出目录必须是新路径。回环证据禁止作为泄漏验收依据。
 
-已安装标准版时，在解压包的 lab 目录可执行 `python loop_probe.py ..\local-probe`。源码运行时另加 `--ctl ..\target\debug\tlctl.exe`。脚本只读查询两次服务快照，在 127.0.0.1 启动接收端，发起前后两次对照和两个已安装 tlprobe 实例的 TCP 连接。按源端口核对抓包里的握手。只有前后都确认已选中该路径且为严格模式时才检查是否违反回环拒绝。未知或未选中时仅报告观察值，命令正常结束也不代表保护有效。
+已安装 TunnelLatch 时，在解压包的 lab 目录可执行 `python loop_probe.py ..\local-probe`。源码运行时另加 `--ctl ..\target\debug\tlctl.exe`。脚本只读查询两次服务快照，在 127.0.0.1 启动接收端，发起前后两次对照和两个已安装 tlprobe 实例的 TCP 连接。按源端口核对抓包里的握手。只有前后都确认已选中该路径且为严格模式时才检查是否违反回环拒绝。未知或未选中时仅报告观察值，命令正常结束也不代表保护有效。
 
 ## 第三步，建立对照
 

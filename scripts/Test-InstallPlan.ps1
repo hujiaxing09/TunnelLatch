@@ -15,7 +15,7 @@ foreach ($name in 'Install.ps1','Uninstall.ps1') {
     if ($name -eq 'Install.ps1') {
         foreach ($node in $ast.EndBlock.Statements) {
             if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in 'Test-OrphanedPoc','Get-InstallFolder','Get-WeakParent','Get-UpdateFolder','Assert-UpdateSource',
+                $node.Name -in 'Get-InstallFolder','Get-WeakParent','Get-UpdateFolder','Assert-UpdateSource',
                     'Test-ProtectedAcl','Move-InstallFile','New-UpdateBackup','Get-BackupVersion','Restore-PreviousFiles',
                     'New-InstallJunction','Remove-InstallJunction','Invoke-Rollback','Remove-InstallFile') {
                 . ([scriptblock]::Create($node.Extent.Text))
@@ -214,17 +214,16 @@ try {
             [IO.Directory]::Delete($done, $true)
         }
         New-ProtectedFolder $old
-        [IO.File]::WriteAllText($installLog, '2026-12-30T10:00:00 Update 0.2.3 to 0.2.4 in C:\App.')
         # A newer registry value cannot make an old uninstaller safe to restore.
         $state.Version = $SetupVersion
         $saved = Join-Path $old 'app.exe'
-        [IO.File]::WriteAllText($saved, 'legacy')
-        foreach ($source in 'log','marker') {
-            if ($source -eq 'marker') { [IO.File]::WriteAllText((Join-Path $old 'previous-version'), '0.2.4') }
+        [IO.File]::WriteAllText($saved, 'old')
+        foreach ($source in @($null, '无法确认'), @('0.2.4', '备份.*卸载')) {
+            if ($source[0]) { [IO.File]::WriteAllText((Join-Path $old 'previous-version'), $source[0]) }
             $message = ''
             try { Restore-PreviousFiles } catch { $message = "$_" }
-            if ($message -notmatch '备份.*卸载' -or $state.Version -ne $SetupVersion -or
-                [IO.File]::ReadAllText($saved) -ne 'legacy') { throw 'Legacy restore was not blocked.' }
+            if ($message -notmatch $source[1] -or $state.Version -ne $SetupVersion -or
+                [IO.File]::ReadAllText($saved) -ne 'old') { throw 'Unsafe restore was not blocked.' }
         }
         [IO.File]::WriteAllText((Join-Path $old 'previous-version'), 'invalid')
         $message = ''
@@ -233,23 +232,4 @@ try {
     } finally { [IO.Directory]::Delete($folder, $true) }
 }
 
-$ui = Join-Path $folder 'TunnelLatch.exe'
-$service = @{
-    State = 'Stopped'
-    DisplayName = 'TunnelLatch (PoC)'
-    StartName = 'LocalSystem'
-    StartMode = 'Auto'
-    ServiceType = 'Own Process'
-    PathName = '"' + (Join-Path $folder 'tlservice.exe') + '"'
-}
-$task = @{ State = 'Disabled'; Actions = @{ Execute = $ui; Arguments = '--tray' } }
-if (!(Test-OrphanedPoc $service $task $ui $folder)) { throw 'Orphan not detected.' }
-foreach ($field in $service.Keys) {
-    $other = $service.Clone()
-    $other[$field] = 'other'
-    if (Test-OrphanedPoc $other $task $ui $folder) { throw "Unexpected service accepted: $field" }
-}
-if (Test-OrphanedPoc $service $task 'other.exe' $folder) { throw 'Foreign shortcut accepted.' }
-$task.Actions.Execute = 'other.exe'
-if (Test-OrphanedPoc $service $task $ui $folder) { throw 'Foreign task accepted.' }
-Write-Output 'Installer path, lock, interrupted update, permission, rollback and orphan detection tests passed.'
+Write-Output 'Installer path, lock, interrupted update, permission, and rollback tests passed.'

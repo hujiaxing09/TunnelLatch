@@ -232,6 +232,8 @@ pub struct Worker {
     rx: Receiver<Event>,
     installed: Base,
     waiting: Vec<usize>,
+    waiting_note: String,
+    instances: crate::process::Instances,
     local: Local<wfp::Lease>,
 }
 impl Worker {
@@ -247,6 +249,8 @@ impl Worker {
                 rx,
                 installed: Base::default(),
                 waiting: Vec::new(),
+                waiting_note: String::new(),
+                instances: Default::default(),
                 local: Local::closed(),
             },
             signals,
@@ -254,18 +258,25 @@ impl Worker {
     }
     fn check_instances(&mut self, gate: &mut Gate<wfp::Lease>, config: &Config) -> bool {
         let pending = if config.enabled {
-            crate::process::waiting(&config.apps).unwrap_or_else(|e| {
+            crate::process::waiting(&config.apps, &mut self.instances).unwrap_or_else(|e| {
                 tracing::error!(error=%e, "无法核对启用前的进程，暂不授权");
-                (0..config.apps.len()).collect()
+                crate::process::Waiting {
+                    apps: (0..config.apps.len()).collect(),
+                    note: format!("无法读取进程列表，稍后重试。{e:#}"),
+                }
             })
         } else {
-            Vec::new()
+            Default::default()
         };
-        if self.waiting == pending {
+        if self.waiting_note != pending.note {
+            tracing::info!(note = %pending.note, "旧实例核对");
+            self.waiting_note = pending.note;
+        }
+        if self.waiting == pending.apps {
             return false;
         }
         gate.revoke("待退出的程序发生变化");
-        self.waiting = pending;
+        self.waiting = pending.apps;
         true
     }
     fn refresh(&mut self, gate: &mut Gate<wfp::Lease>, config: &Config) -> Result<()> {
@@ -346,7 +357,10 @@ impl Worker {
                     if let Some(issue) = &self.installed.issue {
                         bail!("{issue}");
                     }
-                    bail!("已下发阻断，请完全退出启用前运行的程序，等待自动授权");
+                    bail!(
+                        "已下发阻断，请完全退出启用前运行的程序，等待自动授权。{}",
+                        self.waiting_note
+                    );
                 }
                 network::verify(
                     config.interface.as_ref().context("未选接口")?,
@@ -450,8 +464,7 @@ impl Worker {
         self.sync_loopback(&gate, &config);
         self.check_network(&mut gate, &config);
         ready()?;
-        let mode = "标准模式";
-        tracing::info!(mode, "服务就绪");
+        tracing::info!("服务就绪");
         const INTERVAL: Duration = Duration::from_secs(45);
         let mut next = Instant::now() + INTERVAL;
         let mut retry = Instant::now();
@@ -515,6 +528,7 @@ impl Worker {
                             };
                             let mut snapshot = config.snapshot(granted, reason);
                             snapshot.waiting.clone_from(&self.waiting);
+                            snapshot.waiting_note.clone_from(&self.waiting_note);
                             snapshot.unconfirmed.clone_from(&self.installed.unconfirmed);
                             if let Some(issue) = &self.installed.issue {
                                 snapshot.identity_issue.clone_from(issue);
@@ -522,12 +536,15 @@ impl Worker {
                             snapshot.loopback_granted = self.local.get().is_some();
                             snapshot.loopback_issue.clone_from(&self.local.issue);
                             if let Some(path) = path {
-                                ensure!(!path.starts_with("msix:"), "包级规则不对应单个可启动文件");
                                 ensure!(
                                     snapshot.paths.iter().any(|p| p == path),
                                     "程序不在保护列表"
                                 );
-                                ensure!(!snapshot.group_waiting(path), "请先完全退出本组的旧实例");
+                                ensure!(
+                                    !snapshot.group_waiting(path),
+                                    "请先完全退出本组的旧实例。{}",
+                                    self.waiting_note
+                                );
                                 ensure!(
                                     !snapshot.is_unconfirmed(path),
                                     "{}",
@@ -578,10 +595,13 @@ impl Worker {
                     for i in &self.waiting {
                         summary.push_str(&format!("{}  仅阻断，等待旧实例退出\n", i + 1));
                     }
+                    if !self.waiting_note.is_empty() {
+                        summary.push_str(&format!("{}\n", self.waiting_note));
+                    }
                     if !self.local.issue.is_empty() {
                         summary.push_str(&format!("本机回环保持阻断  {}\n", self.local.issue));
                     }
-                    let _ = reply.send(Ok(format!("{mode}  {state}  {reason}\n{summary}")));
+                    let _ = reply.send(Ok(format!("{state}  {reason}\n{summary}")));
                 }
             }
         }
