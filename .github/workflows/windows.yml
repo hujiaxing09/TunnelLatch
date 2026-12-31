@@ -34,6 +34,16 @@ jobs:
         run: |
           rustup target add $env:CARGO_BUILD_TARGET
           cargo test --locked --workspace
+      - name: Unit tests as a standard user
+        run: .\lab\Test-StandardUser.ps1 -Disposable
+      # The other hosted systems cannot run a virtual machine.
+      - name: Start WSL 2
+        if: matrix.os == 'windows-2025'
+        run: |
+          .\lab\Start-Wsl.ps1 -Disposable
+          'TL_TEST_VM=1' | Add-Content $env:GITHUB_ENV
+      - name: Integration tests with administrator rights
+        run: cargo test --locked --lib -- --ignored --nocapture elevated_
       - name: Rules and rollback in BFE
         env:
           TL_TEST_DENY_ONLY: '1'
@@ -48,7 +58,7 @@ jobs:
         run: |
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
-          .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
+          .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable -WithVirtualMachine:([bool] $env:TL_TEST_VM)
   package:
     name: Checks and installer
     runs-on: windows-2025
@@ -59,7 +69,7 @@ jobs:
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
       - name: Build-Release.ps1
-        run: .\scripts\Build-Release.ps1
+        run: .\scripts\Build-Release.ps1 -RequireIntegrationTests
       # Starts from the published 1.0.0, so an update is tested as users see it.
       - name: Update from 1.0.0, repair and uninstall
         run: |

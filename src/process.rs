@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 use windows::{
+    Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
         Foundation::*,
         System::{
@@ -132,6 +133,8 @@ pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
 
 enum Image {
     Gone,
+    /// A part of Windows that was never started from a file.
+    NoFile,
     Unreadable,
     Known {
         path: String,
@@ -159,18 +162,56 @@ fn image(pid: u32) -> Image {
     let mut code = 0;
     match unsafe { GetExitCodeProcess(handle.0, &mut code) } {
         Ok(()) if code != STILL_ACTIVE.0 as u32 => Image::Gone,
+        _ if native_name(handle.0).is_some_and(|name| no_file(&name, has_peb(handle.0, pid))) => {
+            Image::NoFile
+        }
         _ => Image::Unreadable,
     }
+}
+
+/// The name the kernel recorded when it created the process.
+fn native_name(handle: HANDLE) -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; 32768];
+    let mut n = buf.len() as u32;
+    let name = PWSTR(buf.as_mut_ptr());
+    unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_NATIVE, name, &mut n) }.ok()?;
+    buf.truncate(n as usize);
+    Some(buf)
 }
 
 /// The App ID a process started with. An updater can rename or replace the
 /// file of a running program, which changes the path of `identity`, not this.
 pub(crate) fn origin(handle: HANDLE) -> Option<Vec<u8>> {
-    let mut buf = vec![0u16; 32768];
-    let mut n = buf.len() as u32;
-    let name = PWSTR(buf.as_mut_ptr());
-    unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_NATIVE, name, &mut n) }.ok()?;
-    device_id(buf.get(..n as usize)?)
+    device_id(&native_name(handle)?)
+}
+
+/// Whether the process has the environment block of a Windows program. None if
+/// the answer is not exactly as documented.
+fn has_peb(handle: HANDLE, pid: u32) -> Option<bool> {
+    let mut info = PROCESS_BASIC_INFORMATION::default();
+    let size = size_of_val(&info) as u32;
+    let mut used = 0;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size,
+            &mut used,
+        )
+    };
+    (status == STATUS_SUCCESS && used == size && info.UniqueProcessId == pid as usize)
+        .then(|| !info.PebBaseAddress.is_null())
+}
+
+/// The kernel creates some processes without a program, such as `vmmemWSL` for
+/// the memory of a virtual machine. It gives them a plain name where programs
+/// have the path of their file, and no environment block. What the name says
+/// is irrelevant, anyone can call a file `vmmemWSL`. Neither fact is enough
+/// alone: Linux programs in WSL 1 have no such block, but they have a file.
+fn no_file(name: &[u16], has_peb: Option<bool>) -> bool {
+    let path = ['\\', '/', ':', '\0'].map(|c| c as u16);
+    has_peb == Some(false) && !name.is_empty() && !name.iter().any(|c| path.contains(c))
 }
 
 /// The App ID for an image name such as `\Device\HarddiskVolume3\a.exe`. None
@@ -228,7 +269,7 @@ pub(crate) fn origin_of(pid: u32, exe: &str) -> Option<Vec<u8>> {
 
 /// Parts of the kernel that are listed as processes and have no image file.
 /// Only the kernel itself can start a process as a child of PID 4.
-pub(crate) fn kernel_process(parent: u32, exe: &str) -> bool {
+fn kernel_process(parent: u32, exe: &str) -> bool {
     parent == 4
         && matches!(
             exe,
@@ -263,6 +304,61 @@ fn only_a_complete_image_name_tells_a_process_apart() {
     assert!(kernel_process(4, "registry"));
     // The same name started by a program is an ordinary process.
     assert!(!kernel_process(1200, "registry") && !kernel_process(4, "smss.exe"));
+}
+
+#[test]
+fn only_a_process_without_file_and_environment_is_no_program() {
+    let check = |name: &str, peb| no_file(&name.encode_utf16().collect::<Vec<_>>(), peb);
+    // As read from Windows Server 2025 with WSL 1 and WSL 2.
+    assert!(check("vmmemWSL", Some(false)) && check("Registry", Some(false)));
+    assert!(!check(
+        r"\Device\HarddiskVolume3\tlwsl1\rootfs\init",
+        Some(false)
+    ));
+    for name in ["vmmemWSL", "vmmem", "Registry", "Secure System"] {
+        assert!(!check(name, Some(true)) && !check(name, None), "{name}");
+        let file = format!(r"\Device\HarddiskVolume3\Apps\{name}");
+        assert!(!check(&file, Some(false)) && !check(&file, Some(true)));
+    }
+    for unclear in ["", r"C:\a", "a/b", "a:b", "vmmemWSL\0"] {
+        assert!(!check(unclear, Some(false)), "{unclear:?}");
+    }
+    let own = unsafe { GetCurrentProcess() };
+    assert_eq!(has_peb(own, std::process::id()), Some(true));
+    assert_eq!(has_peb(own, 4), None, "an answer about another process");
+    assert!(matches!(image(std::process::id()), Image::Known { .. }));
+}
+
+/// Every process of this computer has to be told apart. With TL_TEST_VM=1 a
+/// virtual machine has to be running, so the case cannot be missed.
+#[test]
+#[ignore = "needs administrator rights to open every process"]
+fn elevated_no_process_of_this_computer_is_unknown() -> Result<()> {
+    let mut machines = Vec::new();
+    for (pid, parent, exe) in snapshot()?.into_iter().filter(|(pid, ..)| *pid > 4) {
+        match image(pid) {
+            Image::NoFile => {
+                println!("no file: {exe} (PID {pid}), parent {parent}");
+                assert!(origin_of(pid, &exe).is_none());
+                if parent != 4 {
+                    machines.push(exe);
+                }
+            }
+            Image::Unreadable => {
+                let known = origin_of(pid, &exe).is_some();
+                println!("not readable: {exe} (PID {pid}), parent {parent}, known {known}");
+                assert!(known || kernel_process(parent, &exe), "{exe} is unknown");
+            }
+            Image::Gone | Image::Known { .. } => {}
+        }
+    }
+    if std::env::var_os("TL_TEST_VM").is_some() {
+        assert!(
+            machines.iter().any(|exe| exe.starts_with("vmmem")),
+            "no virtual machine is running"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -301,7 +397,7 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
             // Only a process whose own image is known to be another one, or to
             // be younger than the rule, does not hold it up.
             let readable = match images.entry(*pid).or_insert_with(|| image(*pid)) {
-                Image::Gone => continue,
+                Image::Gone | Image::NoFile => continue,
                 Image::Known { created, .. } if *created > since => continue,
                 Image::Known { path, origin, .. } if app.covers(path) || subject.covers(origin) => {
                     true
@@ -340,7 +436,7 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
     }
     if !unknown.is_empty() {
         result.note.push_str(&format!(
-            "无法核对：{unknown}。请退出，或重启电脑，重启后自动解除等待。"
+            "无法确认是否为旧实例，保持阻断：{unknown}。请退出，或重启电脑，重启后自动解除等待。"
         ));
     }
     Ok(result)

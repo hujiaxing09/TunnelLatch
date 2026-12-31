@@ -60,6 +60,8 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 .\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
 ```
 
+在支持 WSL 2 的测试机上，先运行 `.\lab\Start-Wsl.ps1 -Disposable` 启动一个小型虚拟机，再给上面的命令加上 `-WithVirtualMachine`，检查 `vmmemWSL` 不会延长等待。`.\lab\Test-StandardUser.ps1 -Disposable` 创建一个临时的标准用户，并以其身份运行全部单元测试。
+
 以下测试另外检查授权只在指定网卡上生效。`TL_TEST_TARGET` 须为可经默认路由访问的 IPv4 服务器，同时提供该 TCP 端口和 UDP 53 端口的 DNS 服务。
 
 ```powershell

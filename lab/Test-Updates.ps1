@@ -8,7 +8,9 @@ an MSIX package, and removes them at the end. Disposable machines only.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Binaries,
-    [Parameter(Mandatory)] [switch] $Disposable
+    [Parameter(Mandatory)] [switch] $Disposable,
+    # Also check that a running WSL 2 or Hyper-V machine does not hold up a rule.
+    [switch] $WithVirtualMachine
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
@@ -59,6 +61,7 @@ $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start(200)
 $target = "127.0.0.1:$($listener.LocalEndpoint.Port)"
 $old = $null
+$imitation = $null
 $package = $null
 $downloads = $null
 Add-Type -TypeDefinition @'
@@ -155,6 +158,16 @@ kind = 53
     $old = Start-Process "$app\app-1.0\Editor.exe" -PassThru -WindowStyle Hidden
     Start-Sleep 1
     Expect "$app\app-1.0\Editor.exe" open 'before enabling'
+    # Only its name is that of the process for a virtual machine.
+    $fake = "$app\vmmemWSL"
+    Place $fake
+    $info = New-Object Diagnostics.ProcessStartInfo $fake
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $imitation = [Diagnostics.Process]::Start($info)
+    $machines = @(Get-Process vmmem* | Where-Object Id -ne $imitation.Id)
+    if ($WithVirtualMachine) { Check ($machines.Count -gt 0) 'a virtual machine is running' }
     $null = Ctl enable
     Expect "$app\app-1.0\Editor.exe" blocked 'version 1'
     $status = Ctl status
@@ -174,11 +187,18 @@ kind = 53
     Place "$app\app-1.0\Editor.exe"
     Stop-Process -Id $old.Id -Force
     $old.WaitForExit()
+    Start-Sleep 6
+    $status = Ctl status
+    Check ($status.Contains("vmmemwsl (PID $($imitation.Id))")) 'a program called vmmemWSL is still waited for'
+    foreach ($machine in $machines) { Check (!$status.Contains("(PID $($machine.Id))")) "$($machine.ProcessName) is not waited for" }
+    $imitation.Kill()
+    $imitation.WaitForExit()
     # A running LocalSystem service must be able to rule out every process.
     $wait = [Diagnostics.Stopwatch]::StartNew()
     do { Start-Sleep 1; $status = Ctl status } while ($status.Contains('(PID ') -and $wait.Elapsed.TotalSeconds -lt 20)
     Write-Host $status
     Check (!$status.Contains('(PID ')) 'waiting ends once the old instance exited'
+    foreach ($machine in $machines) { Check ([bool](Get-Process -Id $machine.Id -ErrorAction SilentlyContinue)) "$($machine.ProcessName) kept running meanwhile" }
     Remove-Item -Recurse -LiteralPath "$app\app-1.0"
     Restart-Service TunnelLatch
     $status = Ctl status
@@ -261,7 +281,7 @@ kind = 53
     Expect "$app\app-2.0\Editor.exe" open 'EXE'
 } finally {
     if ($downloads) { [TLFolders]::Set($downloads) }
-    if ($old -and !$old.HasExited) { Stop-Process -Id $old.Id -Force }
+    foreach ($p in $old, $imitation) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
     if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {
         Stop-Service TunnelLatch -ErrorAction Continue
         & "$home_\tlrecover.exe" cleanup --confirm

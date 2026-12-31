@@ -1421,15 +1421,6 @@ mod tests {
             let denied = ids[0].covers(&origin.unwrap());
             assert_eq!(code, Some(if denied { 41 } else { 40 }), "{to}");
         }
-        // Without access to them, only parts of the kernel have no known name.
-        let unknown: Vec<_> = crate::process::snapshot()?
-            .into_iter()
-            .filter(|(pid, _, exe)| *pid > 4 && crate::process::origin_of(*pid, exe).is_none())
-            .collect();
-        println!("processes without an image name: {unknown:?}");
-        for (_, parent, exe) in unknown {
-            assert!(crate::process::kernel_process(parent, &exe), "{exe}");
-        }
         // Names that Rust and Windows fold differently. For every spelling the
         // service has to come to the same result as the kernel.
         for (i, name) in [
