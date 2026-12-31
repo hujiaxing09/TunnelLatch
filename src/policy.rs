@@ -1495,6 +1495,57 @@ mod tests {
         Ok(())
     }
 
+    /// Shortcuts and scripts can still start a program by its 8.3 names.
+    #[test]
+    fn an_old_instance_counts_if_it_was_started_by_a_short_path() -> Result<()> {
+        let dir = Folder::new("short");
+        let main = dir.image(r"Long Folder Name\Long Program Name.exe");
+        let other = dir.image(r"Long Folder Other\Long Program Name.exe");
+        let folder = main.path.strip_suffix("Long Program Name.exe").unwrap();
+        let mut exact = fixture(1);
+        exact.apps = vec![main.clone()];
+        let mut tree = exact.change(&format!("cover {folder}|{}", main.path))?;
+        for c in [&mut exact, &mut tree] {
+            c.apps[0].blocked_at = Some(crate::process::now() + 100_000_000);
+        }
+        let alias = |path: &str| {
+            let mut buf = [0u16; 1024];
+            let n = unsafe { GetShortPathNameW(&HSTRING::from(path), Some(&mut buf)) };
+            String::from_utf16_lossy(&buf[..n as usize])
+        };
+        let (path, neighbour) = (alias(&main.path), alias(&other.path));
+        if !path.to_uppercase().ends_with(r"~1\LONGPR~1.EXE") {
+            // A disk can be set up without such names. CI has to have them.
+            assert!(std::env::var_os("CI").is_none(), "no short names: {path}");
+            return Ok(());
+        }
+        let start = |path: &str| {
+            std::process::Command::new(path)
+                .args(["--ignored", "--exact", "policy::tests::sleeper"])
+                .spawn()
+        };
+        let mut child = start(&path)?;
+        let mut other = start(&neighbour)?;
+        let result = (|| -> Result<()> {
+            for c in [&exact, &tree] {
+                assert!(holds(c, child.id())?, "{path}  {}", c.summary());
+                assert!(!holds(c, other.id())?, "{neighbour}  {}", c.summary());
+            }
+            fs::rename(&main.path, dir.0.join("trash.tmp"))?;
+            for c in [&exact, &tree] {
+                assert!(holds(c, child.id())?, "moved away  {}", c.summary());
+            }
+            Ok(())
+        })();
+        for process in [&mut child, &mut other] {
+            process.kill()?;
+            process.wait()?;
+        }
+        result?;
+        assert!(!holds(&exact, child.id())? && !holds(&tree, child.id())?);
+        Ok(())
+    }
+
     /// An updater can rename the program that is running, move it away and put
     /// new files in its place. None of that ends its old connections.
     #[test]

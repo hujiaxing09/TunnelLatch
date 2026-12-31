@@ -1,4 +1,4 @@
-use crate::wfp::{fold, lower};
+use crate::wfp::{Subject, fold, lower};
 use anyhow::Result;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -8,12 +8,13 @@ use windows::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
         Foundation::*,
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
         System::{
             Diagnostics::ToolHelp::*, Registry::*, SystemInformation::GetSystemTimeAsFileTime,
             Threading::*,
         },
     },
-    core::PWSTR,
+    core::{HSTRING, PWSTR},
 };
 
 pub fn name(path: &str) -> &str {
@@ -361,6 +362,145 @@ fn elevated_no_process_of_this_computer_is_unknown() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Relation {
+    Covered,
+    Other,
+    Unknown,
+}
+
+/// Only such a name can be the 8.3 alias of a longer one.
+fn short(name: &str) -> bool {
+    let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    (1..=8).contains(&base.chars().count())
+        && extension.chars().count() <= 3
+        && !base.contains(['.', ' '])
+}
+
+/// Whether the rule applies to an image with this App ID. The filters always
+/// compare long names, but a process keeps the 8.3 names it was started with.
+/// `long` finds the long name of the last component of a path.
+fn relation(rule: &Subject, image: &[u8], long: impl Fn(&str) -> Option<String>) -> Relation {
+    if rule.covers(image) {
+        return Relation::Covered;
+    }
+    let text = |id: &[u8]| {
+        let (units, _) = id.as_chunks::<2>();
+        let units: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_owned()
+    };
+    let (rule, tree) = match rule {
+        Subject::Path(id) => (text(id), false),
+        Subject::Tree(id) => (text(id), true),
+    };
+    let image = text(image);
+    let rule: Vec<_> = rule.split('\\').collect();
+    let image: Vec<_> = image.split('\\').collect();
+    if image.len() < rule.len() || !tree && image.len() != rule.len() {
+        return Relation::Other;
+    }
+    for (i, wanted) in rule.iter().enumerate() {
+        let fits = |name: &str| {
+            if tree && i + 1 == rule.len() {
+                name.starts_with(wanted)
+            } else {
+                name == *wanted
+            }
+        };
+        if fits(image[i]) {
+            continue;
+        }
+        // `\Device\HarddiskVolume3` has no alias.
+        if i < 3 || !short(image[i]) {
+            return Relation::Other;
+        }
+        match long(&image[..=i].join("\\")) {
+            Some(name) if fits(&lower(&name)) => {}
+            // The file may have been moved away since. Windows puts a `~` into
+            // every alias it makes, so an ordinary name is not in doubt.
+            None if image[i].contains('~') => return Relation::Unknown,
+            _ => return Relation::Other,
+        }
+    }
+    Relation::Covered
+}
+
+fn long_name(path: &str) -> Option<String> {
+    let mut data = WIN32_FIND_DATAW::default();
+    let path = HSTRING::from(format!(r"\\?\GLOBALROOT{path}"));
+    unsafe {
+        let find = FindFirstFileW(&path, &mut data).ok()?;
+        let _ = FindClose(find);
+    }
+    let end = data.cFileName.iter().position(|&c| c == 0)?;
+    String::from_utf16(&data.cFileName[..end]).ok()
+}
+
+#[test]
+fn short_names_are_compared_as_the_long_names_they_stand_for() {
+    use Relation::*;
+    let id = |path: &str| fold(path.encode_utf16());
+    let long = |path: &str| {
+        let name = match path {
+            r"\device\harddiskvolume3\progra~1" => "Program Files",
+            r"\device\harddiskvolume3\progra~1\longed~1" => "Long Editor",
+            r"\device\harddiskvolume3\progra~1\viewer~1" => "Viewer 5.6.2",
+            r"\device\harddiskvolume3\progra~1\other~1" => "Other Program",
+            r"\device\harddiskvolume3\progra~1\longed~1\longna~1.exe" => "Long Name.exe",
+            r"\device\harddiskvolume3\windows" => "Windows",
+            _ => return None,
+        };
+        Some(name.to_owned())
+    };
+    let tree = Subject::Tree(id(r"\Device\HarddiskVolume3\Program Files\Long Editor\"));
+    let versions = Subject::Tree(id(r"\Device\HarddiskVolume3\Program Files\Viewer "));
+    let exact = Subject::Path(id(
+        "\\Device\\HarddiskVolume3\\Program Files\\Long Editor\\Long Name.exe\0",
+    ));
+    for (path, in_tree, is_version, is_exact) in [
+        (
+            r"Program Files\Long Editor\Long Name.exe",
+            Covered,
+            Other,
+            Covered,
+        ),
+        (r"PROGRA~1\LONGED~1\LONGNA~1.EXE", Covered, Other, Covered),
+        (r"PROGRA~1\Long Editor\bin\a.exe", Covered, Other, Other),
+        (r"PROGRA~1\VIEWER~1\a.exe", Other, Covered, Other),
+        (r"PROGRA~1\OTHER~1\a.exe", Other, Other, Other),
+        // Moved away by an update, so the alias cannot be resolved any more.
+        (r"PROGRA~1\GONE~1\a.exe", Unknown, Unknown, Unknown),
+        (r"PROGRA~1\LONGED~1\GONE~1.EXE", Covered, Other, Unknown),
+        (r"PROGRA~1\removed\a.exe", Other, Other, Other),
+        (r"Windows\System32\svchost.exe", Other, Other, Other),
+    ] {
+        let image = id(&format!("\\Device\\HarddiskVolume3\\{path}\0"));
+        for (rule, wanted) in [
+            (&tree, in_tree),
+            (&versions, is_version),
+            (&exact, is_exact),
+        ] {
+            assert_eq!(relation(rule, &image, long), wanted, "{path} {rule:?}");
+        }
+    }
+    // The same names on another disk.
+    let other = id("\\Device\\HarddiskVolume4\\PROGRA~1\\LONGED~1\\a.exe\0");
+    assert_eq!(relation(&tree, &other, long), Other);
+    assert!(short("longpr~1.exe") && short("windows"));
+    for name in [
+        "",
+        "long name",
+        "program.files",
+        "a.b.c",
+        "abcdefghi",
+        ".exe",
+    ] {
+        assert!(!short(name), "{name}");
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Waiting {
     pub apps: Vec<usize>,
@@ -390,7 +530,8 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
     for (index, app, subject, since) in watched {
         let key = lower(&app.path);
         for (pid, parent, exe) in entries.iter().filter(|(pid, ..)| *pid > 4) {
-            if kernel_process(*parent, exe) || app.scope.is_none() && name(&key) != exe {
+            let named = app.scope.is_some() || name(&key) == exe;
+            if kernel_process(*parent, exe) || !named && !short(exe) {
                 continue;
             }
             // The files that exist now say nothing about what is still running.
@@ -399,16 +540,23 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
             let readable = match images.entry(*pid).or_insert_with(|| image(*pid)) {
                 Image::Gone | Image::NoFile => continue,
                 Image::Known { created, .. } if *created > since => continue,
-                Image::Known { path, origin, .. } if app.covers(path) || subject.covers(origin) => {
-                    true
+                Image::Known { path, .. } if app.covers(path) => true,
+                Image::Known { origin, .. } => match relation(&subject, origin, long_name) {
+                    Relation::Covered => true,
+                    Relation::Other => continue,
+                    Relation::Unknown => false,
+                },
+                Image::Unreadable => {
+                    let id = origin_of(*pid, exe);
+                    let other = match &id {
+                        Some(id) => relation(&subject, id, long_name) == Relation::Other,
+                        None => !named && !exe.contains('~'),
+                    };
+                    if other {
+                        continue;
+                    }
+                    false
                 }
-                Image::Known { .. } => continue,
-                Image::Unreadable
-                    if origin_of(*pid, exe).is_some_and(|id| !subject.covers(&id)) =>
-                {
-                    continue;
-                }
-                Image::Unreadable => false,
             };
             if result.apps.last() != Some(&index) {
                 result.apps.push(index);

@@ -51,6 +51,14 @@ function Connects([string] $exe) {
     if ($text -match '10013') { return 'blocked' }
     "error $text"
 }
+function Start-Idle([string] $exe) {
+    # The probe waits for input that never comes.
+    $info = New-Object Diagnostics.ProcessStartInfo $exe
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    [Diagnostics.Process]::Start($info)
+}
 function Expect([string] $exe, [string] $result, [string] $what) {
     $found = Connects $exe
     Check ($found -eq $result) "$what is $result$(if ($found -ne $result) { ", found $found" })"
@@ -62,6 +70,7 @@ $listener.Start(200)
 $target = "127.0.0.1:$($listener.LocalEndpoint.Port)"
 $old = $null
 $imitation = $null
+$short = $null
 $package = $null
 $downloads = $null
 Add-Type -TypeDefinition @'
@@ -161,11 +170,11 @@ kind = 53
     # Only its name is that of the process for a virtual machine.
     $fake = "$app\vmmemWSL"
     Place $fake
-    $info = New-Object Diagnostics.ProcessStartInfo $fake
-    $info.UseShellExecute = $false
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
-    $imitation = [Diagnostics.Process]::Start($info)
+    $imitation = Start-Idle $fake
+    Place "$app\Long Folder Name\Long Program Name.exe"
+    $alias = (New-Object -ComObject Scripting.FileSystemObject).GetFile("$app\Long Folder Name\Long Program Name.exe").ShortPath
+    if (!$alias.Contains('~')) { throw "This test needs 8.3 names on $env:SystemDrive" }
+    $short = Start-Idle $alias
     $machines = @(Get-Process vmmem* | Where-Object Id -ne $imitation.Id)
     if ($WithVirtualMachine) { Check ($machines.Count -gt 0) 'a virtual machine is running' }
     $null = Ctl enable
@@ -190,9 +199,10 @@ kind = 53
     Start-Sleep 6
     $status = Ctl status
     Check ($status.Contains("vmmemwsl (PID $($imitation.Id))")) 'a program called vmmemWSL is still waited for'
+    Check ($status.Contains("(PID $($short.Id))")) 'an instance started by its 8.3 path is waited for'
+    Expect $alias blocked 'first connection by an 8.3 path'
     foreach ($machine in $machines) { Check (!$status.Contains("(PID $($machine.Id))")) "$($machine.ProcessName) is not waited for" }
-    $imitation.Kill()
-    $imitation.WaitForExit()
+    foreach ($p in $imitation, $short) { $p.Kill(); $p.WaitForExit() }
     # A running LocalSystem service must be able to rule out every process.
     $wait = [Diagnostics.Stopwatch]::StartNew()
     do { Start-Sleep 1; $status = Ctl status } while ($status.Contains('(PID ') -and $wait.Elapsed.TotalSeconds -lt 20)
@@ -281,7 +291,7 @@ kind = 53
     Expect "$app\app-2.0\Editor.exe" open 'EXE'
 } finally {
     if ($downloads) { [TLFolders]::Set($downloads) }
-    foreach ($p in $old, $imitation) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
+    foreach ($p in $old, $imitation, $short) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
     if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {
         Stop-Service TunnelLatch -ErrorAction Continue
         & "$home_\tlrecover.exe" cleanup --confirm
