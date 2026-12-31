@@ -72,6 +72,12 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 
 获得授权后，脚本从启动按钮的代码打开普通程序和 MSIX 测试包，更新后再次打开，并确认经 TUN 联网。这部分同样需要 Windows SDK 和登录的桌面。
 
+`Test-Window.ps1` 检查桌面界面的窗口和托盘，步骤见[验证清单](../TEST_REPORT.md)。它会移动鼠标并点击屏幕，运行期间不要操作电脑。公用的函数在 `Desktop.ps1`。
+
+```powershell
+.\lab\Test-Window.ps1 -Binaries target\debug -Disposable
+```
+
 以下测试另外检查授权只在指定网卡上生效。`TL_TEST_TARGET` 须为可经默认路由访问的 IPv4 服务器，同时提供该 TCP 端口和 UDP 53 端口的 DNS 服务。
 
 ```powershell

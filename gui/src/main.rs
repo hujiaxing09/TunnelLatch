@@ -16,8 +16,9 @@ mod style;
 mod tasks;
 mod view;
 
+use anyhow::Context as _;
 use control::{Action, Report, Status, Tone, Update};
-use desktop::TrayAction;
+use desktop::Ask;
 use eframe::egui::*;
 use std::{
     cell::RefCell,
@@ -253,7 +254,7 @@ struct Window {
     tray: Option<tray_icon::TrayIcon>,
     tray_tone: Tone,
     window_tone: Tone,
-    tray_events: Receiver<TrayAction>,
+    quit: Receiver<()>,
     start_hidden: bool,
     inbox: Option<desktop::Inbox>,
 }
@@ -262,9 +263,10 @@ impl Window {
     fn new(ctx: &Context, software: bool) -> anyhow::Result<Self> {
         style::fonts(ctx)?;
         let inbox = desktop::Inbox::new()?;
-        let (jobs, updates) = control::start(ctx.clone(), inbox.waker());
-        let (tx, tray_events) = mpsc::channel();
-        let tray = desktop::tray(ctx, tx, inbox.waker());
+        let send = inbox.sender();
+        let (jobs, updates) = control::start(ctx.clone(), move || send(Ask::Wake));
+        let (tx, quit) = mpsc::channel();
+        let tray = desktop::tray(tx, inbox.sender());
         let mut panel = Panel {
             event_log: policy::directory()
                 .ok()
@@ -286,7 +288,7 @@ impl Window {
             tray: tray.ok(),
             tray_tone: Tone::Idle,
             window_tone: Tone::Idle,
-            tray_events,
+            quit,
             start_hidden: std::env::args().any(|a| a == "--tray"),
             inbox: Some(inbox),
         })
@@ -296,11 +298,8 @@ impl Window {
 impl Window {
     /// Everything that must go on while the window is hidden in the tray.
     fn pump(&mut self) {
-        while let Ok(action) = self.tray_events.try_recv() {
-            match action {
-                TrayAction::Quit => self.quit(),
-                TrayAction::Show => self.start_hidden = false,
-            }
+        if self.quit.try_recv().is_ok() {
+            self.quit();
         }
         while let Ok(update) = self.updates.try_recv() {
             self.panel.receive(update, self.tray.as_ref());
@@ -339,15 +338,24 @@ impl Interface {
             .is_some_and(|state| state.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
         let window = Rc::new(RefCell::new(Window::new(&cc.egui_ctx, software)?));
         let shared = Rc::downgrade(&window);
+        let main = desktop::handle(cc).context("无法取得窗口")?;
+        let ctx = cc.egui_ctx.clone();
         if let Some(inbox) = &window.borrow().inbox {
-            inbox.handle(move |quit| {
+            inbox.handle(move |ask| {
+                // Windows can answer with events of the window at once, so
+                // nothing may be borrowed here.
+                if ask == Ask::Show {
+                    desktop::show(main, &ctx);
+                }
                 // While a file dialog is open, the frame that opened it still
                 // holds the window and handles the updates afterwards.
                 if let Some(window) = shared.upgrade()
                     && let Ok(mut window) = window.try_borrow_mut()
                 {
-                    if quit {
-                        window.quit();
+                    match ask {
+                        Ask::Quit => window.quit(),
+                        Ask::Show => window.start_hidden = false,
+                        Ask::Wake => {}
                     }
                     window.pump();
                 }
@@ -362,6 +370,9 @@ impl Interface {
 fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
     if close_to_tray && ctx.input(|i| i.viewport().close_requested()) {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        // winit skips a request to hide a window that it takes for hidden, which
+        // happens if something else has shown it.
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     } else if start_hidden {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -455,6 +466,9 @@ fn run() -> anyhow::Result<()> {
     if pipe::service_status()?.is_some() && !unsafe { IsUserAnAdmin() }.as_bool() {
         return desktop::elevate(&std::env::current_exe()?);
     }
+    let desktop::Start::First(_claim) = desktop::claim(Duration::from_secs(15)) else {
+        return Ok(());
+    };
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let result = eframe::run_native(
         "TunnelLatch",

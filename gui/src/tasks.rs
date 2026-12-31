@@ -105,7 +105,7 @@ struct Place {
     pid: u32,
     session: u32,
     windows: String,
-    /// Path of our own service.
+    /// Path of our own service, if it is installed next to the interface.
     service: Option<String>,
 }
 
@@ -118,7 +118,7 @@ impl Place {
             windows: process::windows_root(),
             service: tunnellatch::policy::directory()
                 .ok()
-                .and_then(|dir| Some(lower(dir.join("tlservice.exe").to_str()?))),
+                .and_then(|dir| crate::desktop::real_name(&dir.join("tlservice.exe"))),
         })
     }
 }

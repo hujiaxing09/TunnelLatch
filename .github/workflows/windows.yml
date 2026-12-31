@@ -66,6 +66,8 @@ jobs:
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
           .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable -WithVirtualMachine:([bool] $env:TL_TEST_VM)
+      - name: Window and tray icon of the interface
+        run: .\lab\Test-Window.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
   # Downloads Wintun, which no other check needs. Its adapter has no network
   # behind it and answers by itself.
   tunnel:

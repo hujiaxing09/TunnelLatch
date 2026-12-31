@@ -149,6 +149,11 @@ fn closing_hides_but_minimizing_stays_on_the_taskbar() {
     let cancel = ViewportCommand::CancelClose;
     let close = commands(true, false, true, false);
     assert!(close.contains(&hide) && close.contains(&cancel));
+    // winit may take the visible window for hidden and then skips `hide` alone.
+    let show = close
+        .iter()
+        .position(|c| *c == ViewportCommand::Visible(true));
+    assert!(show.unwrap() < close.iter().position(|c| *c == hide).unwrap());
     assert!(!commands(false, true, true, false).contains(&hide));
     assert!(!commands(true, false, false, false).contains(&cancel));
     assert!(commands(false, false, false, true).contains(&hide));
@@ -877,8 +882,10 @@ fn a_posted_wakeup_reaches_the_handler_without_a_window_frame() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let inbox = desktop::Inbox::new().unwrap();
     let log = seen.clone();
-    inbox.handle(move |quit| log.borrow_mut().push(quit));
-    let wake = inbox.waker();
+    use desktop::Ask;
+    inbox.handle(move |ask| log.borrow_mut().push(ask));
+    let send = inbox.sender();
+    let wake = move || send(Ask::Wake);
     std::thread::spawn(wake.clone()).join().unwrap();
     let pump = || unsafe {
         let mut message = MSG::default();
@@ -887,15 +894,19 @@ fn a_posted_wakeup_reaches_the_handler_without_a_window_frame() {
         }
     };
     pump();
-    assert_eq!(*seen.borrow(), [false]);
+    assert_eq!(*seen.borrow(), [Ask::Wake]);
     desktop::quit_others();
     pump();
-    assert_eq!(*seen.borrow(), [false, true]);
+    assert_eq!(*seen.borrow(), [Ask::Wake, Ask::Quit]);
+    // The same request that a second start sends.
+    inbox.sender()(Ask::Show);
+    pump();
+    assert_eq!(seen.borrow().last(), Some(&Ask::Show));
     // The worker may still be running when the window is gone.
     drop(inbox);
     wake();
     pump();
-    assert_eq!(seen.borrow().len(), 2);
+    assert_eq!(seen.borrow().len(), 3);
 }
 
 #[test]
