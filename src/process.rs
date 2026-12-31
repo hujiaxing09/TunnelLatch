@@ -1,4 +1,7 @@
-use crate::wfp::{Subject, fold, lower};
+use crate::{
+    names::{self, Names},
+    wfp::{Subject, fold, lower},
+};
 use anyhow::Result;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -8,13 +11,12 @@ use windows::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
         Foundation::*,
-        Storage::FileSystem::{FindClose, FindFirstFileW, GetLongPathNameW, WIN32_FIND_DATAW},
         System::{
-            Diagnostics::ToolHelp::*, Registry::*, SystemInformation::GetSystemTimeAsFileTime,
-            Threading::*,
+            Diagnostics::ToolHelp::*, Registry::*,
+            SystemInformation::GetSystemTimePreciseAsFileTime, Threading::*,
         },
     },
-    core::{HSTRING, PWSTR},
+    core::PWSTR,
 };
 
 pub fn name(path: &str) -> &str {
@@ -43,8 +45,11 @@ fn ticks(time: FILETIME) -> u64 {
     (time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64
 }
 
+/// Process creation times are precise on some versions of Windows. The ordinary
+/// clock can be a tick behind them, so a process from before a rule would seem
+/// to be younger.
 pub(crate) fn now() -> u64 {
-    ticks(unsafe { GetSystemTimeAsFileTime() })
+    ticks(unsafe { GetSystemTimePreciseAsFileTime() })
 }
 
 /// True once per Windows session. A volatile key disappears on restart and is
@@ -89,14 +94,24 @@ impl BootSession {
     }
 }
 
-/// Current path and creation time. The path has long names, also for a process
-/// that was started by its 8.3 names, so it compares with those of the rules.
+/// Current path and creation time. A process that was started by its 8.3 names
+/// gets the long ones, so it compares with the rules, but only as far as they
+/// certainly are its own.
 pub fn identity(handle: HANDLE) -> Result<(String, u64)> {
-    let mut buf = vec![0u16; 32768];
-    let mut n = buf.len() as u32;
+    let mut path = path(handle)?;
+    let created = created(handle)?;
+    // A mapped drive looks like a local one, but keeps the time of a server.
+    if path.contains('~')
+        && origin(handle).is_some_and(|id| !text(&id).starts_with(r"\device\mup\"))
+    {
+        path = names::long_path(&path, created, || self::path(handle).ok());
+    }
+    Ok((path, created))
+}
+
+fn created(handle: HANDLE) -> Result<u64> {
     let mut times = [FILETIME::default(); 4];
     unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n)?;
         GetProcessTimes(
             handle,
             &mut times[0],
@@ -105,22 +120,16 @@ pub fn identity(handle: HANDLE) -> Result<(String, u64)> {
             &mut times[3],
         )?;
     }
-    let path = String::from_utf16(&buf[..n as usize])?;
-    Ok((long_path(path), ticks(times[0])))
+    Ok(ticks(times[0]))
 }
 
-/// Unchanged if there is nothing to look up or the file is gone.
-fn long_path(path: String) -> String {
-    if !path.contains('~') || path.as_bytes().get(1) != Some(&b':') {
-        return path;
-    }
+/// Windows follows a file that is renamed or moved, but not its folders.
+fn path(handle: HANDLE) -> Result<String> {
     let mut buf = vec![0u16; 32768];
-    let source = HSTRING::from(format!(r"\\?\{path}"));
-    let n = unsafe { GetLongPathNameW(&source, Some(&mut buf)) } as usize;
-    match buf.get(..n).map(String::from_utf16) {
-        Some(Ok(long)) if n > 0 => long.strip_prefix(r"\\?\").map_or(path, str::to_owned),
-        _ => path,
-    }
+    let mut n = buf.len() as u32;
+    let path = PWSTR(buf.as_mut_ptr());
+    unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path, &mut n)? };
+    Ok(String::from_utf16(&buf[..n as usize])?)
 }
 
 pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
@@ -394,117 +403,228 @@ fn short(name: &str) -> bool {
         && !base.contains(['.', ' '])
 }
 
-/// Whether the rule applies to an image with this App ID. The filters always
-/// compare long names, but a process keeps the 8.3 names it was started with.
-/// `long` finds the long name of the last component of a path.
-fn relation(rule: &Subject, image: &[u8], long: impl Fn(&str) -> Option<String>) -> Relation {
-    if rule.covers(image) {
+fn text(id: &[u8]) -> String {
+    let (units, _) = id.as_chunks::<2>();
+    let units: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+/// What is known about the 8.3 names a process was started with.
+struct Start {
+    created: Option<u64>,
+    image: Vec<u8>,
+    /// `\Device\HarddiskVolume3\`
+    root: String,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    name: String,
+    /// Every long name it has stood for while the process was running.
+    long: Vec<String>,
+    /// The last of them is the one from the start.
+    certain: bool,
+}
+
+impl Start {
+    fn new(created: Option<u64>, image: &[u8]) -> Self {
+        let text = text(image);
+        // `\Device\HarddiskVolume3` has no alias.
+        let at = text.match_indices('\\').nth(2).map_or(0, |(i, _)| i + 1);
+        let (root, rest) = text.split_at(at);
+        Self {
+            created,
+            image: image.to_vec(),
+            root: root.to_owned(),
+            parts: rest
+                .split('\\')
+                .map(|name| Part {
+                    name: name.to_owned(),
+                    long: Vec::new(),
+                    certain: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// What is certain once stays so, whatever happens to the files later.
+    /// `tracked` tells whether the file of the process still has this name.
+    fn learn(&mut self, names: &mut Names, tracked: impl FnOnce(&str) -> bool) {
+        if !self.image_has_alias() || self.parts.iter().all(|p| p.certain) {
+            return;
+        }
+        let parts: Vec<_> = self.parts.iter().map(|p| p.name.as_str()).collect();
+        let root = format!(r"\\?\GLOBALROOT{}", self.root);
+        let last = parts[parts.len() - 1];
+        let found = names.resolve(&root, &parts, self.created, || tracked(last));
+        for (part, found) in self.parts.iter_mut().zip(found) {
+            if let Some((name, certain)) = found.filter(|_| !part.certain) {
+                part.add(&name);
+                part.certain = certain;
+            }
+        }
+    }
+
+    fn image_has_alias(&self) -> bool {
+        self.parts.iter().any(|p| p.name.contains('~'))
+    }
+}
+
+/// Whether the file of this process has the given lowercase name now.
+fn has_file(pid: u32, started: u64, file: &str) -> bool {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    process.map(Handle).is_ok_and(|process| {
+        path(process.0).is_ok_and(|path| lower(name(&path)) == file)
+            && created(process.0).is_ok_and(|time| time == started)
+    })
+}
+
+impl Part {
+    fn add(&mut self, name: &str) {
+        let name = lower(name);
+        self.long.retain(|known| *known != name);
+        self.long.push(name);
+    }
+}
+
+/// Whether the rule applies to a process. The filters always compare long
+/// names, but a process keeps the 8.3 names it was started with. `sure` is
+/// false if it may be another process that got the same PID.
+fn relation(rule: &Subject, start: &mut Start, sure: bool, names: &mut Names) -> Relation {
+    if rule.covers(&start.image) {
         return Relation::Covered;
     }
-    let text = |id: &[u8]| {
-        let (units, _) = id.as_chunks::<2>();
-        let units: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
-        String::from_utf16_lossy(&units)
-            .trim_end_matches('\0')
-            .to_owned()
-    };
-    let (rule, tree) = match rule {
+    let (wanted, tree) = match rule {
         Subject::Path(id) => (text(id), false),
         Subject::Tree(id) => (text(id), true),
     };
-    let image = text(image);
-    let rule: Vec<_> = rule.split('\\').collect();
-    let image: Vec<_> = image.split('\\').collect();
-    if image.len() < rule.len() || !tree && image.len() != rule.len() {
+    let Some(wanted) = wanted.strip_prefix(&start.root) else {
+        return Relation::Other;
+    };
+    let wanted: Vec<_> = wanted.split('\\').collect();
+    if start.parts.len() < wanted.len() || !tree && start.parts.len() != wanted.len() {
         return Relation::Other;
     }
-    for (i, wanted) in rule.iter().enumerate() {
-        let fits = |name: &str| {
-            if tree && i + 1 == rule.len() {
-                name.starts_with(wanted)
-            } else {
-                name == *wanted
-            }
-        };
-        if fits(image[i]) {
+    let mut doubt = false;
+    for (i, name) in wanted.iter().enumerate() {
+        let open = tree && i + 1 == wanted.len();
+        let fits = |part: &str| part == *name || open && part.starts_with(name);
+        if fits(&start.parts[i].name) {
             continue;
         }
-        // `\Device\HarddiskVolume3` has no alias.
-        if i < 3 || !short(image[i]) {
+        let alias = start.parts[i].name.contains('~');
+        // An alias without `~` can only have been set by hand.
+        if !alias && short(&start.parts[i].name) {
+            let path: Vec<_> = start.parts[..=i].iter().map(|p| p.name.as_str()).collect();
+            let root = format!(r"\\?\GLOBALROOT{}", start.root);
+            if let Some(found) = names.get(&root, &path) {
+                start.parts[i].add(&found.name);
+            }
+        }
+        let part = &start.parts[i];
+        let certain = sure && part.certain;
+        if part.long.iter().any(|name| fits(name)) {
+            doubt |= alias && !certain;
+        } else if !certain && names::alias_of(&part.name, name, open) {
+            // It may have been the wanted name before it changed hands.
+            doubt = true;
+        } else {
             return Relation::Other;
         }
-        match long(&image[..=i].join("\\")) {
-            Some(name) if fits(&lower(&name)) => {}
-            // The file may have been moved away since. Windows puts a `~` into
-            // every alias it makes, so an ordinary name is not in doubt.
-            None if image[i].contains('~') => return Relation::Unknown,
-            _ => return Relation::Other,
-        }
     }
-    Relation::Covered
-}
-
-fn long_name(path: &str) -> Option<String> {
-    let mut data = WIN32_FIND_DATAW::default();
-    let path = HSTRING::from(format!(r"\\?\GLOBALROOT{path}"));
-    unsafe {
-        let find = FindFirstFileW(&path, &mut data).ok()?;
-        let _ = FindClose(find);
+    if doubt {
+        Relation::Unknown
+    } else {
+        Relation::Covered
     }
-    let end = data.cFileName.iter().position(|&c| c == 0)?;
-    String::from_utf16(&data.cFileName[..end]).ok()
 }
 
 #[test]
 fn short_names_are_compared_as_the_long_names_they_stand_for() {
     use Relation::*;
     let id = |path: &str| fold(path.encode_utf16());
-    let long = |path: &str| {
-        let name = match path {
-            r"\device\harddiskvolume3\progra~1" => "Program Files",
-            r"\device\harddiskvolume3\progra~1\longed~1" => "Long Editor",
-            r"\device\harddiskvolume3\progra~1\viewer~1" => "Viewer 5.6.2",
-            r"\device\harddiskvolume3\progra~1\other~1" => "Other Program",
-            r"\device\harddiskvolume3\progra~1\longed~1\longna~1.exe" => "Long Name.exe",
-            r"\device\harddiskvolume3\windows" => "Windows",
+    // The second value tells whether the name can have changed hands.
+    let find = |root: &str, parts: &[&str]| {
+        assert_eq!(root, r"\\?\GLOBALROOT\device\harddiskvolume3\");
+        let (name, since) = match parts.join("\\").as_str() {
+            r"progra~1" => ("Program Files", 0),
+            r"progra~1\long editor" => ("Long Editor", 0),
+            r"progra~1\longed~1" => ("Long Editor", 0),
+            r"progra~1\longed~2" => ("Long Edition", 0),
+            // Taken over by a folder that also moved in an old file.
+            r"progra~1\longed~3" => ("Long Editor Old", u64::MAX),
+            r"progra~1\longed~3\longna~1.exe" => ("Long Name.exe", 0),
+            r"progra~1\longed~3\longna~2.exe" => ("Long Nail.exe", 0),
+            r"progra~1\longed~4" => ("Long Editor", u64::MAX),
+            r"progra~1\viewer~1.2" => ("Viewer 5.6.2", 0),
+            r"progra~1\other~1" => ("Other Program", u64::MAX),
+            r"progra~1\longed~1\longna~1.exe" => ("Long Name.exe", 0),
+            r"progra~1\longed~1\longna~2.exe" => ("Long Name 2.exe", u64::MAX),
+            r"byhand" => ("Program Files", 0),
+            r"byhand\longed~1" => ("Long Editor", 0),
+            r"windows" => ("Windows", 0),
             _ => return None,
         };
-        Some(name.to_owned())
+        let name = name.to_owned();
+        let own = u64::MAX;
+        Some(names::Found { name, since, own })
     };
     let tree = Subject::Tree(id(r"\Device\HarddiskVolume3\Program Files\Long Editor\"));
     let versions = Subject::Tree(id(r"\Device\HarddiskVolume3\Program Files\Viewer "));
     let exact = Subject::Path(id(
         "\\Device\\HarddiskVolume3\\Program Files\\Long Editor\\Long Name.exe\0",
     ));
-    for (path, in_tree, is_version, is_exact) in [
+    let check = |path: &str, sure: bool| {
+        let image = id(&format!("\\Device\\HarddiskVolume3\\{path}\0"));
+        let mut names = Names::new(&find);
+        let mut start = Start::new(Some(now() - 10_000_000), &image);
+        start.learn(&mut names, |_| false);
+        [&tree, &versions, &exact].map(|rule| relation(rule, &mut start, sure, &mut names))
+    };
+    for (path, wanted) in [
         (
             r"Program Files\Long Editor\Long Name.exe",
-            Covered,
-            Other,
-            Covered,
+            [Covered, Other, Covered],
         ),
-        (r"PROGRA~1\LONGED~1\LONGNA~1.EXE", Covered, Other, Covered),
-        (r"PROGRA~1\Long Editor\bin\a.exe", Covered, Other, Other),
-        (r"PROGRA~1\VIEWER~1\a.exe", Other, Covered, Other),
-        (r"PROGRA~1\OTHER~1\a.exe", Other, Other, Other),
-        // Moved away by an update, so the alias cannot be resolved any more.
-        (r"PROGRA~1\GONE~1\a.exe", Unknown, Unknown, Unknown),
-        (r"PROGRA~1\LONGED~1\GONE~1.EXE", Covered, Other, Unknown),
-        (r"PROGRA~1\removed\a.exe", Other, Other, Other),
-        (r"Windows\System32\svchost.exe", Other, Other, Other),
+        (r"PROGRA~1\LONGED~1\LONGNA~1.EXE", [Covered, Other, Covered]),
+        (r"PROGRA~1\Long Editor\bin\a.exe", [Covered, Other, Other]),
+        (r"PROGRA~1\VIEWER~1.2\a.exe", [Other, Covered, Other]),
+        (r"BYHAND\LONGED~1\a.exe", [Covered, Other, Other]),
+        // Somebody else has the name now, which says nothing about the past.
+        (r"PROGRA~1\LONGED~1\LONGNA~2.EXE", [Covered, Other, Unknown]),
+        (r"PROGRA~1\LONGED~3\a.exe", [Unknown, Other, Other]),
+        (r"PROGRA~1\LONGED~4\a.exe", [Unknown, Other, Other]),
+        // Below such a folder an old file proves nothing either.
+        (r"PROGRA~1\LONGED~3\LONGNA~1.EXE", [Unknown, Other, Unknown]),
+        (r"PROGRA~1\LONGED~3\LONGNA~2.EXE", [Unknown, Other, Unknown]),
+        // Nobody has it any more.
+        (r"PROGRA~1\LONGED~9\a.exe", [Unknown, Other, Other]),
+        (r"PROGRA~1\LO12EF~1\a.exe", [Unknown, Other, Other]),
+        (r"PROGRA~1\VIEWER~9.6\a.exe", [Other, Unknown, Other]),
+        (r"PROGRA~1\LONGED~1\LONGNA~9.EXE", [Covered, Other, Unknown]),
+        // Processes that have nothing to do with the rules.
+        (r"PROGRA~1\LONGED~2\LONGNA~1.EXE", [Other, Other, Other]),
+        (r"PROGRA~1\OTHER~1\LONGNA~1.EXE", [Other, Other, Other]),
+        (r"PROGRA~1\GONE~1\LONGNA~1.EXE", [Other, Other, Other]),
+        (r"PROGRA~1\LONGED~3\LONGNA~1.COM", [Unknown, Other, Other]),
+        (r"PROGRA~1\removed\LONGNA~1.EXE", [Other, Other, Other]),
+        (r"Windows\System32\svchost.exe", [Other, Other, Other]),
     ] {
-        let image = id(&format!("\\Device\\HarddiskVolume3\\{path}\0"));
-        for (rule, wanted) in [
-            (&tree, in_tree),
-            (&versions, is_version),
-            (&exact, is_exact),
-        ] {
-            assert_eq!(relation(rule, &image, long), wanted, "{path} {rule:?}");
-        }
+        assert_eq!(check(path, true), wanted, "{path}");
     }
+    // The PID may belong to another process by now.
+    assert_eq!(
+        check(r"PROGRA~1\LONGED~2\LONGNA~1.EXE", false),
+        [Unknown, Other, Unknown]
+    );
     // The same names on another disk.
     let other = id("\\Device\\HarddiskVolume4\\PROGRA~1\\LONGED~1\\a.exe\0");
-    assert_eq!(relation(&tree, &other, long), Other);
+    let mut names = Names::new(&|_, _| None);
+    let mut start = Start::new(None, &other);
+    start.learn(&mut names, |_| false);
+    assert_eq!(relation(&tree, &mut start, true, &mut names), Other);
     assert!(short("longpr~1.exe") && short("windows"));
     for name in [
         "",
@@ -518,6 +638,85 @@ fn short_names_are_compared_as_the_long_names_they_stand_for() {
     }
 }
 
+#[test]
+fn an_instance_stays_known_until_its_pid_belongs_to_another_one() {
+    let id = |path: &str| fold(path.encode_utf16());
+    let rule = Subject::Path(id("\\Device\\HarddiskVolume3\\Long Program.exe\0"));
+    let image = id("\\Device\\HarddiskVolume3\\LONGPR~1.EXE\0");
+    let at = |name: &'static str, since: u64| {
+        move |_: &str, _: &[&str]| {
+            let name = name.to_owned();
+            let own = u64::MAX;
+            Some(names::Found { name, since, own })
+        }
+    };
+    let created = now() - 10_000_000;
+    let mut known = Instances::default();
+    let mut check = |pid, created: Option<u64>, find: names::Find| {
+        let mut names = Names::new(find);
+        let start = known.start(pid, created, &image);
+        start.learn(&mut names, |_| false);
+        relation(&rule, start, created.is_some(), &mut names)
+    };
+    let own = at("Long Program.exe", 0);
+    let reused = at("Long Program Zeta.exe", u64::MAX);
+    let gone = |_: &str, _: &[&str]| None;
+    assert_eq!(check(100, Some(created), &own), Relation::Covered);
+    assert_eq!(check(100, Some(created), &reused), Relation::Covered);
+    assert_eq!(check(100, Some(created), &gone), Relation::Covered);
+    // It cannot be opened any more, but nothing says that it has ended.
+    assert_eq!(check(100, None, &reused), Relation::Unknown);
+    assert_eq!(check(100, Some(created), &reused), Relation::Covered);
+    // A new process with this PID, started by the program that has the name.
+    let next = at("Long Program Zeta.exe", created);
+    let later = created + 5_000_000;
+    assert_eq!(check(100, Some(later), &next), Relation::Other);
+    assert_eq!(check(100, Some(later), &gone), Relation::Other);
+    // Without its creation time it may be yet another one.
+    assert_eq!(check(100, None, &gone), Relation::Unknown);
+    // Files that changed at the very start or in the future prove nothing.
+    let early = at("Long Program Zeta.exe", created - 100_000);
+    assert_eq!(check(200, Some(created), &early), Relation::Unknown);
+    assert_eq!(check(300, Some(now() * 2), &next), Relation::Unknown);
+}
+
+/// The processes seen so far. A PID alone does not identify one of them, it is
+/// used again after the process has ended.
+#[derive(Default)]
+pub(crate) struct Instances(HashMap<u32, Start>);
+
+impl Instances {
+    /// Without a creation time the start path has to tell instances apart.
+    fn start(&mut self, pid: u32, created: Option<u64>, image: &[u8]) -> &mut Start {
+        let same = |known: &Start| {
+            known.image == image
+                && (known.created == created || known.created.is_none() || created.is_none())
+        };
+        if !self.0.get(&pid).is_some_and(same) {
+            self.0.insert(pid, Start::new(created, image));
+        }
+        let start = self.0.get_mut(&pid).expect("inserted above");
+        start.created = start.created.or(created);
+        start
+    }
+}
+
+#[test]
+fn a_process_that_just_started_is_not_from_the_future() {
+    for _ in 0..30 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let after = now();
+        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&child));
+        let started = created(handle);
+        child.wait().unwrap();
+        assert!(started.unwrap() <= after);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Waiting {
     pub apps: Vec<usize>,
@@ -527,7 +726,7 @@ pub(crate) struct Waiting {
 
 // A pre-existing socket cannot be made safe retroactively. Withhold the
 // entire rule's permit until every instance predating its deny has exited.
-pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
+pub(crate) fn waiting(apps: &[crate::policy::App], known: &mut Instances) -> Result<Waiting> {
     // After a restart (0) nothing can predate the persistent denies.
     let watched: Vec<_> = apps
         .iter()
@@ -542,6 +741,10 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
         return Ok(result);
     }
     let entries = snapshot()?;
+    known
+        .0
+        .retain(|pid, _| entries.iter().any(|(id, ..)| id == pid));
+    let mut names = Names::new(&names::find);
     let mut images = HashMap::new();
     let mut holding = BTreeMap::new();
     for (index, app, subject, since) in watched {
@@ -554,19 +757,39 @@ pub(crate) fn waiting(apps: &[crate::policy::App]) -> Result<Waiting> {
             // The files that exist now say nothing about what is still running.
             // Only a process whose own image is known to be another one, or to
             // be younger than the rule, does not hold it up.
-            let readable = match images.entry(*pid).or_insert_with(|| image(*pid)) {
+            let image = images.entry(*pid).or_insert_with(|| {
+                let image = image(*pid);
+                if let Image::Known {
+                    origin, created, ..
+                } = &image
+                {
+                    let start = known.start(*pid, Some(*created), origin);
+                    start.learn(&mut names, |file| has_file(*pid, *created, file));
+                }
+                image
+            });
+            let readable = match image {
                 Image::Gone | Image::NoFile => continue,
                 Image::Known { created, .. } if *created > since => continue,
                 Image::Known { path, .. } if app.covers(path) => true,
-                Image::Known { origin, .. } => match relation(&subject, origin, long_name) {
-                    Relation::Covered => true,
-                    Relation::Other => continue,
-                    Relation::Unknown => false,
-                },
+                Image::Known {
+                    origin, created, ..
+                } => {
+                    let start = known.start(*pid, Some(*created), origin);
+                    match relation(&subject, start, true, &mut names) {
+                        Relation::Covered => true,
+                        Relation::Other => continue,
+                        Relation::Unknown => false,
+                    }
+                }
                 Image::Unreadable => {
                     let id = origin_of(*pid, exe);
                     let other = match &id {
-                        Some(id) => relation(&subject, id, long_name) == Relation::Other,
+                        Some(id) => {
+                            let start = known.start(*pid, None, id);
+                            start.learn(&mut names, |_| false);
+                            relation(&subject, start, false, &mut names) == Relation::Other
+                        }
                         None => !named && !exe.contains('~'),
                     };
                     if other {
@@ -668,7 +891,8 @@ pub fn system_app(path: &str, windows: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct Listing {
     pub rows: Vec<Process>,
-    /// Lowercase EXE names that match a listed path but could not be opened.
+    /// Lowercase EXE names that match a listed path but could not be opened, or
+    /// may belong to a process whose 8.3 names changed hands.
     /// Such an application must not be reported as stopped.
     pub unreadable: Vec<String>,
 }
@@ -709,6 +933,16 @@ pub fn list(paths: &[String], trees: &[(String, String)]) -> Result<Listing> {
             };
             let key = lower(&path);
             let protected = targets.contains(&key) || rule(trees, &key).is_some();
+            if !protected && key.contains('~') {
+                // It may be one of them, but showing it as such could make the
+                // user end another program.
+                let exact = targets.iter().filter(|p| names::possible(p, false, &key));
+                let below = trees
+                    .iter()
+                    .filter(|(scope, _)| names::possible(scope, true, &key));
+                let doubtful = exact.chain(below.map(|(_, root)| root));
+                unreadable.extend(doubtful.map(|path| name(path).to_owned()));
+            }
             if protected || found.get(parent).is_some_and(|p| p.created <= created) {
                 found.insert(
                     *pid,

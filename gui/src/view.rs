@@ -696,7 +696,7 @@ impl Panel {
                     Sense::hover(),
                 )
                 .on_hover_text(if self.report.error.is_empty() {
-                    "存在无法读取的同名进程，不能确认是否正在运行"
+                    "存在无法读取或确认的进程，不能确定是否正在运行"
                 } else {
                     &self.report.error
                 });
@@ -922,7 +922,7 @@ impl Panel {
         if !self.report.unreadable.is_empty() {
             let r = rect(ui, 24.);
             let msg = format!(
-                "以下程序有实例无法读取，运行状态未知  {}",
+                "以下程序有实例无法读取或确认，运行状态未知  {}",
                 self.report.unreadable.join("  ")
             );
             line(ui.painter(), r, &msg, 13., c.amber, false);

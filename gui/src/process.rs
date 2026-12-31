@@ -427,13 +427,22 @@ mod tests {
         child.wait()?;
         result
     }
+    fn emulated() -> bool {
+        use windows::Win32::System::{SystemInformation::*, Threading::IsWow64Process2};
+        let (mut process, mut machine) = Default::default();
+        unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut machine)) }.is_ok()
+            && machine == IMAGE_FILE_MACHINE_ARM64
+    }
     #[test]
     fn a_process_started_by_a_short_path_can_be_added_and_ended() -> Result<()> {
         use windows::Win32::Storage::FileSystem::GetShortPathNameW;
         let dir = std::env::temp_dir().join(format!("TL long folder {}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
-            let file = std::fs::canonicalize(&dir)?.join("Long Program Name.exe");
+            let root = std::fs::canonicalize(&dir)?;
+            let folder = root.join("Long Folder Name");
+            std::fs::create_dir(&folder)?;
+            let file = folder.join("Long Program Name.exe");
             std::fs::copy(std::env::current_exe()?, &file)?;
             let path = file
                 .to_str()
@@ -449,22 +458,54 @@ mod tests {
                 ensure!(std::env::var_os("CI").is_none(), "no short names: {alias}");
                 return Ok(());
             }
-            let mut child = std::process::Command::new(&alias)
-                .args(["--ignored", "--exact", "process::tests::sleeper"])
-                .spawn()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let start = || {
+                std::process::Command::new(&alias)
+                    .args(["--ignored", "--exact", "process::tests::sleeper"])
+                    .spawn()
+            };
+            let mut child = start()?;
+            let mut second = start()?;
             let result = (|| {
                 let rows = list(std::slice::from_ref(&path), &[])?.rows;
                 let shown = rows.iter().find(|p| p.pid == child.id());
                 let shown = shown.context("not in the process monitor")?;
+                let stale = rows.iter().find(|p| p.pid == second.id());
+                let stale = stale.context("not in the process monitor")?;
                 ensure!(shown.protected && shown.path == path, "{shown:?}");
                 let apps = running_with_windows(&HashSet::from([child.id()]))?;
                 ensure!(apps.iter().any(|a| a.path == path), "{apps:?}");
-                terminate(shown)
+                terminate(shown)?;
+                // Another program gets the whole 8.3 path of the second one.
+                let other = root.join(r"Long Folder Zeta\Long Program Zeta.exe");
+                match std::fs::rename(&folder, root.join("Backup")) {
+                    // An x64 program that Windows for ARM runs keeps its folder.
+                    Err(e) if e.raw_os_error() == Some(5) && emulated() => return Ok(()),
+                    done => done?,
+                }
+                std::fs::create_dir(other.parent().unwrap())?;
+                std::fs::copy(std::env::current_exe()?, &other)?;
+                let owner = std::fs::canonicalize(&alias)?;
+                ensure!(owner == other, "{owner:?}");
+                let other = other.to_str().unwrap().trim_start_matches(r"\\?\");
+                let found = list(&[path.clone(), other.to_owned()], &[])?;
+                let taken = found.rows.iter().any(|p| p.pid == second.id());
+                ensure!(!taken, "shown as another program");
+                ensure!(
+                    found
+                        .unreadable
+                        .contains(&"long program name.exe".to_owned())
+                );
+                let apps = running_with_windows(&HashSet::from([second.id()]))?;
+                ensure!(apps.iter().all(|a| a.path != other), "{apps:?}");
+                ensure!(terminate(stale).is_err(), "ended without being certain");
+                ensure!(second.try_wait()?.is_none());
+                Ok(())
             })();
-            if result.is_err() {
-                let _ = child.kill();
+            for process in [&mut child, &mut second] {
+                let _ = process.kill();
+                process.wait()?;
             }
-            child.wait()?;
             result
         })();
         // Windows can keep the file in use for a moment after the end.

@@ -233,6 +233,7 @@ pub struct Worker {
     installed: Base,
     waiting: Vec<usize>,
     waiting_note: String,
+    instances: crate::process::Instances,
     local: Local<wfp::Lease>,
 }
 impl Worker {
@@ -249,6 +250,7 @@ impl Worker {
                 installed: Base::default(),
                 waiting: Vec::new(),
                 waiting_note: String::new(),
+                instances: Default::default(),
                 local: Local::closed(),
             },
             signals,
@@ -256,7 +258,7 @@ impl Worker {
     }
     fn check_instances(&mut self, gate: &mut Gate<wfp::Lease>, config: &Config) -> bool {
         let pending = if config.enabled {
-            crate::process::waiting(&config.apps).unwrap_or_else(|e| {
+            crate::process::waiting(&config.apps, &mut self.instances).unwrap_or_else(|e| {
                 tracing::error!(error=%e, "无法核对启用前的进程，暂不授权");
                 crate::process::Waiting {
                     apps: (0..config.apps.len()).collect(),

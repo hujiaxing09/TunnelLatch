@@ -71,6 +71,8 @@ $target = "127.0.0.1:$($listener.LocalEndpoint.Port)"
 $old = $null
 $imitation = $null
 $short = $null
+$replaced = $null
+$twin = $null
 $package = $null
 $downloads = $null
 Add-Type -TypeDefinition @'
@@ -172,9 +174,18 @@ kind = 53
     Place $fake
     $imitation = Start-Idle $fake
     Place "$app\Long Folder Name\Long Program Name.exe"
-    $alias = (New-Object -ComObject Scripting.FileSystemObject).GetFile("$app\Long Folder Name\Long Program Name.exe").ShortPath
+    $files = New-Object -ComObject Scripting.FileSystemObject
+    $alias = $files.GetFile("$app\Long Folder Name\Long Program Name.exe").ShortPath
     if (!$alias.Contains('~')) { throw "This test needs 8.3 names on $env:SystemDrive" }
     $short = Start-Idle $alias
+    # The same for a rule that covers one program only.
+    $single = "$work\Single\Long Folder Name"
+    Place "$single\Long Program Name.exe"
+    Place "$single\Long Program Twin.exe"
+    $null = Ctl add "$single\Long Program Name.exe"
+    $singleAlias = $files.GetFile("$single\Long Program Name.exe").ShortPath
+    $replaced = Start-Idle $singleAlias
+    $twin = Start-Idle ($files.GetFile("$single\Long Program Twin.exe").ShortPath)
     $machines = @(Get-Process vmmem* | Where-Object Id -ne $imitation.Id)
     if ($WithVirtualMachine) { Check ($machines.Count -gt 0) 'a virtual machine is running' }
     $null = Ctl enable
@@ -201,8 +212,30 @@ kind = 53
     Check ($status.Contains("vmmemwsl (PID $($imitation.Id))")) 'a program called vmmemWSL is still waited for'
     Check ($status.Contains("(PID $($short.Id))")) 'an instance started by its 8.3 path is waited for'
     Expect $alias blocked 'first connection by an 8.3 path'
+    # Another program gets the 8.3 names while the old instances keep running.
+    foreach ($path in $singleAlias, $alias) {
+        $folder = if ($path -eq $alias) { "$app\Long Folder Name" } else { $single }
+        Move-Item "$folder\Long Program Name.exe" "$work\$([guid]::NewGuid()).tmp"
+        Place "$folder\Long Program Zeta.exe"
+        Place "$folder\Long Program Name.exe"
+        Check ($files.GetFile("$folder\Long Program Zeta.exe").ShortPath -eq $path) 'the 8.3 name belongs to another program'
+    }
+    foreach ($step in 'running', 'restarted') {
+        # Longer than several checks of the service.
+        foreach ($i in 1..3) {
+            Start-Sleep 5
+            $status = Ctl status
+            foreach ($p in $replaced, $short) { Check ($status.Contains("(PID $($p.Id))")) "still waits after its 8.3 name was reused, service $step" }
+            Check (!$status.Contains("(PID $($twin.Id))")) 'the program next to it is not waited for'
+        }
+        # A new service has not seen the files as they were.
+        if ($step -eq 'running') { Restart-Service TunnelLatch }
+    }
+    Expect "$single\Long Program Name.exe" blocked 'replaced program'
+    Expect $singleAlias open 'the program that has the 8.3 name now'
+    $twin.Kill(); $twin.WaitForExit()
     foreach ($machine in $machines) { Check (!$status.Contains("(PID $($machine.Id))")) "$($machine.ProcessName) is not waited for" }
-    foreach ($p in $imitation, $short) { $p.Kill(); $p.WaitForExit() }
+    foreach ($p in $imitation, $short, $replaced) { $p.Kill(); $p.WaitForExit() }
     # A running LocalSystem service must be able to rule out every process.
     $wait = [Diagnostics.Stopwatch]::StartNew()
     do { Start-Sleep 1; $status = Ctl status } while ($status.Contains('(PID ') -and $wait.Elapsed.TotalSeconds -lt 20)
@@ -291,7 +324,7 @@ kind = 53
     Expect "$app\app-2.0\Editor.exe" open 'EXE'
 } finally {
     if ($downloads) { [TLFolders]::Set($downloads) }
-    foreach ($p in $old, $imitation, $short) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
+    foreach ($p in $old, $imitation, $short, $replaced, $twin) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
     if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {
         Stop-Service TunnelLatch -ErrorAction Continue
         & "$home_\tlrecover.exe" cleanup --confirm

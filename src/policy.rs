@@ -1061,7 +1061,7 @@ mod tests {
         );
         let loaded: Config = toml::from_str(&toml::to_string(&config)?)?;
         let mut state = loaded.snapshot(true, "");
-        let found = crate::process::waiting(&loaded.apps)?;
+        let found = crate::process::waiting(&loaded.apps, &mut Default::default())?;
         assert!(found.note.contains(&std::process::id().to_string()));
         state.waiting = found.apps;
         assert_eq!(state.waiting, [1]);
@@ -1077,7 +1077,11 @@ mod tests {
                 .all(|a| a.blocked_at.is_none())
         );
         config.apps[1].blocked_at = Some(1);
-        assert!(crate::process::waiting(&config.apps)?.apps.is_empty());
+        assert!(
+            crate::process::waiting(&config.apps, &mut Default::default())?
+                .apps
+                .is_empty()
+        );
         assert_eq!(config.base().ids, config.ids());
         Ok(())
     }
@@ -1163,9 +1167,16 @@ mod tests {
             exe.to_str().unwrap().trim_start_matches(r"\\?\"),
         )?];
         c.apps[0].blocked_at = Some(crate::process::now() * 2);
-        assert_eq!(crate::process::waiting(&c.apps)?.apps, [0]);
+        assert_eq!(
+            crate::process::waiting(&c.apps, &mut Default::default())?.apps,
+            [0]
+        );
         settle_after_boot(&dir, &mut c)?;
-        assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+        assert!(
+            crate::process::waiting(&c.apps, &mut Default::default())?
+                .apps
+                .is_empty()
+        );
         // Also after a later service restart, and after the next edit.
         assert_eq!(load(&dir)?, c);
         c.apps[0].blocked_at.get_or_insert(crate::process::now());
@@ -1265,7 +1276,7 @@ mod tests {
     /// Only about our own child. Without administrator rights there can be
     /// processes on this computer that nobody can tell apart.
     fn holds(config: &Config, pid: u32) -> Result<bool> {
-        let found = crate::process::waiting(&config.apps)?;
+        let found = crate::process::waiting(&config.apps, &mut Default::default())?;
         Ok(found.note.contains(&format!("(PID {pid})")))
     }
 
@@ -1426,7 +1437,7 @@ mod tests {
             // An unprotected program that runs before the rule has to exit,
             // whatever its name is. A later one starts under the rule.
             c.apps[0].blocked_at = Some(crate::process::now() + 10_000_000);
-            let found = crate::process::waiting(&c.apps)?;
+            let found = crate::process::waiting(&c.apps, &mut Default::default())?;
             assert_eq!(found.apps, [0]);
             assert!(
                 found
@@ -1467,7 +1478,7 @@ mod tests {
             let mut child = std::process::Command::new(&path)
                 .args(["--ignored", "--exact", "policy::tests::sleeper"])
                 .spawn()?;
-            let found = crate::process::waiting(&c.apps);
+            let found = crate::process::waiting(&c.apps, &mut Default::default());
             child.kill()?;
             child.wait()?;
             let pid = format!("{} (PID {})", name.to_lowercase(), child.id());
@@ -1511,6 +1522,8 @@ mod tests {
                 .args(["--ignored", "--exact", "policy::tests::sleeper"])
                 .spawn()
         };
+        // A file that is as new as its process could have been put there later.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         let mut child = start(&path)?;
         let mut other = start(&neighbour)?;
         let result = (|| -> Result<()> {
@@ -1523,7 +1536,8 @@ mod tests {
                 let rows = crate::process::list(&state.paths, &trees)?.rows;
                 assert!(rows.iter().all(|p| p.pid != other.id()), "{rows:?}");
                 let groups = crate::process::monitor(rows, &Families::new(), &trees);
-                let shown = groups.iter().find(|g| g.main.pid == child.id()).unwrap();
+                let shown = groups.iter().find(|g| g.main.pid == child.id());
+                let shown = shown.with_context(|| format!("not shown: {groups:?}"))?;
                 assert_eq!(shown.root, lower(&main.path));
                 assert!(shown.main.protected && shown.main.path == main.path);
             }
@@ -1539,6 +1553,231 @@ mod tests {
         }
         result?;
         assert!(!holds(&exact, child.id())? && !holds(&tree, child.id())?);
+        Ok(())
+    }
+
+    fn emulated() -> bool {
+        use windows::Win32::System::{SystemInformation::*, Threading::*};
+        let (mut process, mut machine) = Default::default();
+        unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut machine)) }.is_ok()
+            && machine == IMAGE_FILE_MACHINE_ARM64
+    }
+
+    /// Windows gives the 8.3 name of a program to another file as soon as the
+    /// first one is renamed or moved. The old process still runs under it.
+    #[test]
+    fn an_old_instance_counts_after_its_short_name_was_given_away() -> Result<()> {
+        type Step = (&'static str, bool, fn(&Path) -> std::io::Result<()>);
+        const MAIN: &str = r"Long Folder Name\Long Program Name.exe";
+        const ZETA: &str = r"Long Folder Name\Long Program Zeta.exe";
+        fn put(root: &Path, path: &str) -> std::io::Result<()> {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::copy(std::env::current_exe()?, file).map(drop)
+        }
+        // Windows 11 can keep a new program open for a moment to examine it.
+        fn rename(from: PathBuf, to: PathBuf) -> std::io::Result<()> {
+            for _ in 0..50 {
+                match fs::rename(&from, &to) {
+                    Err(e) if e.raw_os_error() == Some(5) => {}
+                    done => return done,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            fs::rename(from, to)
+        }
+        // Like a copy that keeps every time of the original.
+        fn backdate(file: &Path) -> std::io::Result<()> {
+            use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+            let old = crate::process::now() as i64 - 36_000_000_000;
+            let info = FILE_BASIC_INFO {
+                CreationTime: old,
+                LastAccessTime: old,
+                LastWriteTime: old,
+                ChangeTime: old,
+                FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+            };
+            let file = fs::OpenOptions::new().write(true).open(file)?;
+            let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&file));
+            let size = size_of_val(&info) as u32;
+            unsafe {
+                SetFileInformationByHandle(handle, FileBasicInfo, (&raw const info).cast(), size)
+            }
+            .map_err(Into::into)
+        }
+        // The second value tells whether another program has the 8.3 path now.
+        let steps: [Step; 6] = [
+            ("not replaced", false, |_| Ok(())),
+            ("replaced, same 8.3 name", false, |root| {
+                rename(root.join(MAIN), root.join(MAIN).with_extension("old"))?;
+                put(root, MAIN)
+            }),
+            ("8.3 name of another program", true, |root| {
+                rename(root.join(MAIN), root.with_file_name("trash.tmp"))?;
+                put(root, ZETA)?;
+                put(root, MAIN)
+            }),
+            ("8.3 name kept by the renamed file", true, |root| {
+                rename(root.join(MAIN), root.join(ZETA))?;
+                put(root, MAIN)
+            }),
+            ("8.3 name of another folder", true, |root| {
+                rename(root.join("Long Folder Name"), root.join("Backup"))?;
+                put(root, r"Long Folder Zeta\Long Program Zeta.exe")?;
+                put(root, MAIN)
+            }),
+            ("8.3 name of a program with old times", true, |root| {
+                rename(root.join(MAIN), root.with_file_name("trash.tmp"))?;
+                put(root, ZETA)?;
+                backdate(&root.join(ZETA))?;
+                put(root, MAIN)
+            }),
+        ];
+        let alias = |path: &Path| {
+            let mut buf = [0u16; 1024];
+            let n = unsafe { GetShortPathNameW(&HSTRING::from(path), Some(&mut buf)) };
+            String::from_utf16_lossy(&buf[..n as usize])
+        };
+        let start = |path: &str| {
+            std::process::Command::new(path)
+                .args(["--ignored", "--exact", "policy::tests::sleeper"])
+                .spawn()
+        };
+        for (number, (step, reused, change)) in steps.into_iter().enumerate() {
+            let dir = Folder::new(&format!("reuse{number}"));
+            // Moving files here leaves the folder above as it is.
+            let main = dir.image(&format!(r"App\{MAIN}"));
+            let root = dir.0.join("App");
+            let twin = dir.image(r"App\Long Folder Name\Long Program Twin.exe");
+            let other = dir.image(r"App\Long Folder Other\Long Program Name.exe");
+            let path = alias(&root.join(MAIN));
+            if !path.to_uppercase().ends_with(r"\LONGFO~1\LONGPR~1.EXE") {
+                // A disk can be set up without such names. CI has to have them.
+                assert!(std::env::var_os("CI").is_none(), "no short names: {path}");
+                return Ok(());
+            }
+            let folder = main.path.strip_suffix("Long Program Name.exe").unwrap();
+            let mut exact = fixture(1);
+            exact.apps = vec![main.clone()];
+            let mut tree = exact.change(&format!("cover {folder}|{}", main.path))?;
+            for c in [&mut exact, &mut tree] {
+                c.apps[0].blocked_at = Some(crate::process::now() + 100_000_000);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut old = start(&path)?;
+            let mut twin = start(&alias(Path::new(&twin.path)))?;
+            let mut other = start(&alias(Path::new(&other.path)))?;
+            let mut later = None;
+            let result = (|| -> Result<()> {
+                // One service has seen the process before the files changed. The
+                // other one gets its rule, or starts, only afterwards.
+                let mut seen = crate::process::Instances::default();
+                let mut fresh = crate::process::Instances::default();
+                let held = |c: &Config, known: &mut _, pid: u32| -> Result<bool> {
+                    let found = crate::process::waiting(&c.apps, known)?;
+                    Ok(found.note.contains(&format!("(PID {pid})")))
+                };
+                for c in [&exact, &tree] {
+                    assert!(held(c, &mut seen, old.id())?, "{step}: before");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                match change(&root) {
+                    // An x64 program that Windows for ARM runs keeps its folder,
+                    // so nobody can take over the name of that.
+                    Err(e) if number == 4 && e.raw_os_error() == Some(5) && emulated() => {
+                        return Ok(());
+                    }
+                    done => done.with_context(|| format!("{step}: change"))?,
+                }
+                let now = crate::process::now();
+                if reused {
+                    let owner = fs::canonicalize(&path)?;
+                    assert!(
+                        owner.ends_with("Long Program Zeta.exe"),
+                        "{step}: {owner:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    // This one certainly is the other program.
+                    later = Some(start(&path)?);
+                }
+                for round in 0..3 {
+                    for (name, known) in [("seen", &mut seen), ("fresh", &mut fresh)] {
+                        let mut check = |c: &Config, pid| held(c, known, pid);
+                        let step = format!("{step}, {name}, round {round}");
+                        assert!(check(&exact, old.id())?, "{step}: exact path");
+                        assert!(check(&tree, old.id())?, "{step}: folder");
+                        for c in [&exact, &tree] {
+                            assert!(!check(c, other.id())?, "{step}: other folder");
+                        }
+                        // Without the folder, nothing tells a program that was
+                        // in it from the wanted one any more. It has to wait.
+                        let lost = number == 4 && name == "fresh";
+                        assert_eq!(check(&exact, twin.id())?, lost, "{step}: same folder");
+                        assert!(check(&tree, twin.id())?, "{step}: folder, twin");
+                        if let Some(later) = &later {
+                            assert!(!check(&exact, later.id())?, "{step}: new owner");
+                        }
+                    }
+                }
+                // The monitor shows a process as what it is, or not at all.
+                let zeta = fs::canonicalize(&path)?;
+                let zeta = zeta
+                    .to_str()
+                    .unwrap()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned();
+                let shown = |path: &String| -> Result<_> {
+                    let found = crate::process::list(std::slice::from_ref(path), &[])?;
+                    let old = found.rows.iter().any(|p| p.pid == old.id() && p.protected);
+                    let new = later.as_ref().is_some_and(|later| {
+                        let row = found.rows.iter().find(|p| p.pid == later.id());
+                        row.is_some_and(|p| p.protected && p.path == *path)
+                    });
+                    Ok((old, new, found.unreadable))
+                };
+                if reused {
+                    let (old, new, _) = shown(&zeta)?;
+                    assert!(!old && new, "{step}: {old} {new}");
+                    let (old, new, _) = shown(&main.path)?;
+                    assert!(!old && !new, "{step}: {old} {new}");
+                } else if number == 0 {
+                    assert!(shown(&main.path)?.0, "{step}");
+                }
+                if number == 3 || number == 4 {
+                    // Its path still looks like that of the main program.
+                    let (.., unknown) = shown(&main.path)?;
+                    assert_eq!(unknown, ["long program name.exe"], "{step}");
+                }
+                // The other programs keep running and hold nothing up.
+                old.kill()?;
+                old.wait()?;
+                let found = crate::process::waiting(&exact.apps, &mut seen)?;
+                assert!(found.apps.is_empty(), "{step}: {}", found.note);
+                if number == 4 {
+                    twin.kill()?;
+                    twin.wait()?;
+                }
+                let found = crate::process::waiting(&exact.apps, &mut fresh)?;
+                assert!(found.apps.is_empty(), "{step}: {}", found.note);
+                // An instance that started under the rule is not an old one.
+                let mut late = exact.clone();
+                late.apps[0].blocked_at = Some(now);
+                let mut new = start(&alias(Path::new(&main.path)))?;
+                let found = held(&late, &mut seen, new.id());
+                new.kill()?;
+                new.wait()?;
+                assert!(!found?, "{step}: new instance");
+                Ok(())
+            })();
+            for process in [&mut old, &mut twin, &mut other]
+                .into_iter()
+                .chain(&mut later)
+            {
+                let _ = process.kill();
+                process.wait()?;
+            }
+            result?;
+        }
         Ok(())
     }
 
@@ -1568,7 +1807,7 @@ mod tests {
             assert_eq!(crate::process::origin(handle).unwrap(), old.id);
             let holds = |step: &str| -> Result<()> {
                 for c in [&tree, &c] {
-                    let found = crate::process::waiting(&c.apps)?;
+                    let found = crate::process::waiting(&c.apps, &mut Default::default())?;
                     assert_eq!(found.apps, [0], "{step}  {}", c.summary());
                     assert!(found.note.contains(&pid), "{step}  {}", found.note);
                 }
@@ -1590,7 +1829,11 @@ mod tests {
         child.kill()?;
         child.wait()?;
         assert!(!holds(&tree, child.id())?);
-        assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+        assert!(
+            crate::process::waiting(&c.apps, &mut Default::default())?
+                .apps
+                .is_empty()
+        );
         result
     }
 
