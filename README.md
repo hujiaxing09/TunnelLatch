@@ -71,6 +71,8 @@ rustup override set stable-x86_64-pc-windows-msvc
 .\scripts\Build-Release.ps1
 ```
 
+构建和单元测试不需要管理员权限。脚本在管理员终端中运行时还会执行集成测试，核对所有用户的文件夹设置和本机全部进程。在普通终端中运行时，脚本会明确提示集成测试没有执行。发布前请在管理员终端使用 `-RequireIntegrationTests`，权限不足时会立即停止，不会开始构建。
+
 默认生成标准版 `dist\TunnelLatch-Setup-x64.exe` 和 `dist\TunnelLatch-Standard-win-x64.zip`，无需 WDK。使用 ZIP 安装时请解压后运行 `Install.cmd` 并保留解压目录供卸载使用。
 
 如果只需要打开桌面界面，在项目根目录运行以下命令。未安装服务时，界面会显示未连接。

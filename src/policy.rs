@@ -1,4 +1,5 @@
 use crate::{
+    folders,
     loopback::Loopback,
     network::{self, Identity},
     pipe,
@@ -446,6 +447,9 @@ impl Config {
         base
     }
     pub fn edit(&self, command: &str) -> Result<Self> {
+        self.edit_with(command, folders::shared)
+    }
+    fn edit_with(&self, command: &str, folders: fn() -> folders::Shared) -> Result<Self> {
         let mut new = self.clone();
         let (op, arg) = command.split_once(' ').unwrap_or((command, ""));
         match (op, arg) {
@@ -479,7 +483,7 @@ impl Config {
             }
             ("cover", arg) => {
                 let (scope, path) = arg.split_once('|').context("缺少程序路径")?;
-                new = self.follow(scope, path)?;
+                new = self.follow(scope, path, folders)?;
                 new.check_size()?;
             }
             ("remove" | "remove-path" | "remove-family", arg) => {
@@ -567,7 +571,7 @@ impl Config {
     /// Widen the rule of one main program to its install folder, adding the
     /// program first if necessary. Rules below that folder merge into it. An
     /// empty scope returns to the exact path.
-    fn follow(&self, scope: &str, path: &str) -> Result<Self> {
+    fn follow(&self, scope: &str, path: &str, folders: fn() -> folders::Shared) -> Result<Self> {
         let mut new = self.clone();
         let find = |c: &Self| c.apps.iter().position(|a| lower(&a.path) == lower(path));
         if find(&new).is_none() {
@@ -592,7 +596,7 @@ impl Config {
             new.apps[index] = app;
             return Ok(new);
         }
-        scope::check_new(scope, &app.path)?;
+        scope::check_new(scope, &app.path, folders)?;
         let old = app.scope.replace(scope.to_owned());
         // Other images in the folder may be running without any rule so far.
         app.blocked_at = None;
@@ -1191,6 +1195,14 @@ mod tests {
         assert!(base.issue.is_some());
     }
 
+    impl Config {
+        /// `edit` on a computer whose shared folders are all known. The rules
+        /// for folders must not depend on who runs these tests.
+        fn change(&self, command: &str) -> Result<Self> {
+            self.edit_with(command, || (vec![r"C:\Users\li\Downloads\".into()], Ok(())))
+        }
+    }
+
     struct Folder(PathBuf);
     impl Folder {
         fn new(name: &str) -> Self {
@@ -1221,22 +1233,22 @@ mod tests {
         let mut c = fixture(1);
         c.apps.clear();
         c.enabled = false;
-        let c = c.edit(&format!("cover {folder}|{}", app.path))?;
+        let c = c.change(&format!("cover {folder}|{}", app.path))?;
         assert_eq!(c.apps[0].scope.as_ref(), Some(folder));
-        let mut c = c.edit("enable")?;
+        let mut c = c.change("enable")?;
         c.apps[0].blocked_at = Some(7);
         let copy: Config = toml::from_str(&toml::to_string(&c)?)?;
         copy.validate()?;
         assert_eq!(copy, c);
-        let exact = c.edit(&format!("cover |{}", app.path))?;
+        let exact = c.change(&format!("cover |{}", app.path))?;
         assert_eq!(
             (&exact.apps[0].scope, exact.apps[0].blocked_at),
             (&None, Some(7))
         );
         assert_eq!(exact.base().ids, [Subject::Path(app.id.clone())]);
-        assert!(c.edit(r"cover |C:\missing.exe").is_err());
+        assert!(c.change(r"cover |C:\missing.exe").is_err());
         // Submitting it again must not restart the wait for old instances.
-        assert_eq!(c.edit(&format!("cover {folder}|{}", app.path))?, c);
+        assert_eq!(c.change(&format!("cover {folder}|{}", app.path))?, c);
 
         let next = dir.image(r"编辑器\app-2.0\Editor.exe");
         fs::remove_dir_all(dir.0.join(r"编辑器\app-1.0"))?;
@@ -1249,7 +1261,7 @@ mod tests {
         let other = dir.image("编辑器2.exe");
         assert!(!other.id.starts_with(tree));
         // The new version is covered already and never becomes a second rule.
-        assert_eq!(c.edit(&format!("add {}", next.path))?, c);
+        assert_eq!(c.change(&format!("add {}", next.path))?, c);
         let state = c.snapshot(true, "");
         assert!(state.contains(&next.path) && !state.contains(&other.path));
         assert_eq!(state.scope_of(&app.path), Some(folder.as_str()));
@@ -1260,6 +1272,56 @@ mod tests {
         assert_eq!(base.ids, c.ids(), "every deny must stay");
         assert_eq!(base.unconfirmed, [0]);
         assert!(base.issue.is_some());
+        Ok(())
+    }
+
+    /// Only about our own child. Without administrator rights there can be
+    /// processes on this computer that nobody can tell apart.
+    fn holds(config: &Config, pid: u32) -> Result<bool> {
+        let found = crate::process::waiting(&config.apps)?;
+        Ok(found.note.contains(&format!("(PID {pid})")))
+    }
+
+    #[test]
+    fn a_folder_is_only_widened_with_all_shared_folders_known() -> Result<()> {
+        let dir = Folder::new("known");
+        let app = dir.image(r"Load\Tool\tool.exe");
+        let folder = app.path.strip_suffix(r"Tool\tool.exe").unwrap().to_owned();
+        let c = fixture(1);
+        let command = format!("cover {folder}|{}", app.path);
+        assert_eq!(c.change(&command)?.apps.len(), 2);
+        for folders in [
+            || (vec![], Err(anyhow::anyhow!("access denied"))),
+            // The temporary folder of whoever runs this test was moved here.
+            || {
+                let dir = std::env::temp_dir().join(format!("tl-known-{}", std::process::id()));
+                let dir = fs::canonicalize(dir).unwrap().join("Load");
+                let dir = dir.to_str().unwrap().trim_start_matches(r"\\?\");
+                (vec![format!("{dir}\\")], Ok(()))
+            },
+        ] as [fn() -> folders::Shared; 2]
+        {
+            let error = format!("{:#}", c.edit_with(&command, folders).unwrap_err());
+            assert!(
+                error.contains("access denied") || error.contains("包含共用文件夹"),
+                "{error}"
+            );
+            // Nothing else needs that list.
+            c.edit_with(&format!("add {}", app.path), folders)?;
+        }
+        Ok(())
+    }
+
+    /// The same edit as the service makes it, on this computer as it is.
+    #[test]
+    #[ignore = "needs administrator rights to read the folders of every user"]
+    fn elevated_folder_rule_with_the_real_shared_folders() -> Result<()> {
+        folders::shared().1?;
+        let dir = Folder::new("elevated");
+        let app = dir.image(r"Tool\1.0\tool.exe");
+        let folder = app.path.strip_suffix(r"1.0\tool.exe").unwrap();
+        let c = fixture(1).edit(&format!("cover {folder}|{}", app.path))?;
+        assert_eq!(c.apps[1].scope.as_deref(), Some(folder));
         Ok(())
     }
 
@@ -1275,12 +1337,12 @@ mod tests {
         c.apps.clear();
         c.enabled = false;
         let c = c
-            .edit(&format!("add-many {}|{}", main.path, second.path))?
-            .edit(&format!("add-children {}|{}", main.path, helper.path))?
-            .edit(&format!("add-children {}|{}", second.path, outside.path))?
-            .edit(&format!("loopback compatible {}", main.path))?;
+            .change(&format!("add-many {}|{}", main.path, second.path))?
+            .change(&format!("add-children {}|{}", main.path, helper.path))?
+            .change(&format!("add-children {}|{}", second.path, outside.path))?
+            .change(&format!("loopback compatible {}", main.path))?;
         let command = format!("cover {folder}|{}", main.path);
-        let merged = c.edit(&command)?;
+        let merged = c.change(&command)?;
         assert_eq!(merged.apps.len(), 2);
         assert!(merged.apps.iter().all(|a| a.loopback.is_strict()));
         // The shared helper outside keeps its own rule and a group.
@@ -1293,21 +1355,23 @@ mod tests {
             folder.to_uppercase(),
             main.path.to_uppercase()
         );
-        assert_eq!(c.edit(&upper)?, merged);
+        assert_eq!(c.change(&upper)?, merged);
         // Even equal modes were not given to the other programs in the folder.
         let paths = [&main, &second, &helper].map(|a| a.path.as_str()).join("|");
-        let same = c.edit(&format!("loopback 8080 {paths}"))?.edit(&command)?;
+        let same = c
+            .change(&format!("loopback 8080 {paths}"))?
+            .change(&command)?;
         assert!(same.apps[0].loopback.is_strict());
-        let alone = c.edit(&format!("remove-path {}", second.path))?;
+        let alone = c.change(&format!("remove-path {}", second.path))?;
         assert!(!alone.apps[0].loopback.is_strict());
-        assert!(alone.edit(&command)?.apps[0].loopback.is_strict());
+        assert!(alone.change(&command)?.apps[0].loopback.is_strict());
         // Confirmed for the folder, a smaller part or the exact path keeps it.
-        let granted = merged.edit(&format!("loopback 8080 {}", main.path))?;
-        let part = granted.edit(&format!(r"cover {folder}1.0\|{}", main.path))?;
+        let granted = merged.change(&format!("loopback 8080 {}", main.path))?;
+        let part = granted.change(&format!(r"cover {folder}1.0\|{}", main.path))?;
         assert_eq!(part.apps[0].loopback.to_string(), "8080");
-        let exact = part.edit(&format!("cover |{}", main.path))?;
+        let exact = part.change(&format!("cover |{}", main.path))?;
         assert_eq!(exact.apps[0].loopback.to_string(), "8080");
-        assert!(part.edit(&command)?.apps[0].loopback.is_strict());
+        assert!(part.change(&command)?.apps[0].loopback.is_strict());
 
         // No rule may start inside another one, whatever the order.
         let mut bad = merged.clone();
@@ -1321,16 +1385,16 @@ mod tests {
             format!(r"cover C:\|{}", main.path),
             format!("cover {folder}"),
         ] {
-            assert!(merged.edit(&wrong).is_err(), "{wrong}");
+            assert!(merged.change(&wrong).is_err(), "{wrong}");
         }
         // A child belongs to its main program, which has to be widened instead.
         assert!(
-            c.edit(&format!(r"cover {folder}1.0\|{}", helper.path))
+            c.change(&format!(r"cover {folder}1.0\|{}", helper.path))
                 .is_err()
         );
         assert!(
             merged
-                .edit(&format!("remove-path {}", main.path))?
+                .change(&format!("remove-path {}", main.path))?
                 .apps
                 .len()
                 == 1
@@ -1345,7 +1409,7 @@ mod tests {
         let folder = app.path.strip_suffix("main.exe").unwrap().to_owned();
         let mut c = fixture(1);
         c.apps = vec![app.clone()];
-        let c = c.edit(&format!("cover {folder}|{}", app.path))?;
+        let c = c.change(&format!("cover {folder}|{}", app.path))?;
         let mut bad = c.clone();
         bad.apps[0].id[8] ^= 1;
         assert!(bad.validate().is_ok(), "only the device part differs");
@@ -1367,7 +1431,7 @@ mod tests {
         let folder = main.path.strip_suffix("main.exe").unwrap().to_owned();
         let mut c = fixture(1);
         c.apps = vec![main.clone()];
-        let mut c = c.edit(&format!("cover {folder}|{}", main.path))?;
+        let mut c = c.change(&format!("cover {folder}|{}", main.path))?;
         let mut child = std::process::Command::new(&helper.path)
             .args(["--ignored", "--exact", "policy::tests::sleeper"])
             .spawn()?;
@@ -1383,7 +1447,7 @@ mod tests {
                     .contains(&format!("helper.exe (PID {})", child.id()))
             );
             c.apps[0].blocked_at = Some(1);
-            assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+            assert!(!holds(&c, child.id())?);
             let state = c.snapshot(true, "");
             let trees = state.trees();
             let rows = crate::process::list(&state.paths, &trees)?.rows;
@@ -1396,8 +1460,39 @@ mod tests {
         child.kill()?;
         child.wait()?;
         c.apps[0].blocked_at = Some(crate::process::now());
-        assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
+        assert!(!holds(&c, child.id())?);
         result
+    }
+
+    /// A program that takes the name of a process that is let through.
+    #[test]
+    fn a_borrowed_name_does_not_end_the_wait() -> Result<()> {
+        let dir = Folder::new("borrowed");
+        let main = dir.image(r"App\main.exe");
+        let folder = main.path.strip_suffix("main.exe").unwrap().to_owned();
+        let mut c = fixture(1);
+        c.apps = vec![main.clone()];
+        let mut c = c.change(&format!("cover {folder}|{}", main.path))?;
+        c.apps[0].blocked_at = Some(crate::process::now() + 100_000_000);
+        for name in ["vmmemWSL", "Registry", "Secure System"] {
+            let path = format!("{folder}{name}");
+            fs::copy(&main.path, &path)?;
+            let mut child = std::process::Command::new(&path)
+                .args(["--ignored", "--exact", "policy::tests::sleeper"])
+                .spawn()?;
+            let found = crate::process::waiting(&c.apps);
+            child.kill()?;
+            child.wait()?;
+            let pid = format!("{} (PID {})", name.to_lowercase(), child.id());
+            let found = found?;
+            assert!(
+                found.apps == [0] && found.note.contains(&pid),
+                "{pid}  {}",
+                found.note
+            );
+            assert!(!holds(&c, child.id())?);
+        }
+        Ok(())
     }
 
     /// An updater can rename the program that is running, move it away and put
@@ -1410,7 +1505,7 @@ mod tests {
         let folder = main.path.strip_suffix("main.exe").unwrap().to_owned();
         let mut c = fixture(1);
         c.apps = vec![main.clone()];
-        let mut tree = c.edit(&format!("cover {folder}|{}", main.path))?;
+        let mut tree = c.change(&format!("cover {folder}|{}", main.path))?;
         c.apps = vec![old.clone()];
         let mut child = std::process::Command::new(&old.path)
             .args(["--ignored", "--exact", "policy::tests::sleeper"])
@@ -1447,7 +1542,7 @@ mod tests {
         })();
         child.kill()?;
         child.wait()?;
-        assert!(crate::process::waiting(&tree.apps)?.apps.is_empty());
+        assert!(!holds(&tree, child.id())?);
         assert!(crate::process::waiting(&c.apps)?.apps.is_empty());
         result
     }

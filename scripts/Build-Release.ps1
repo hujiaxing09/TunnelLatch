@@ -4,11 +4,23 @@ param(
     [ValidatePattern('^[a-zA-Z0-9_.-]+\.zip$')]
     [string] $ArchiveName = 'TunnelLatch-Standard-win-x64.zip',
     [switch] $ZipOnly,
-    [switch] $SkipAdapterProbe
+    [switch] $SkipAdapterProbe,
+    # For a release: fail at once if the integration tests cannot run.
+    [switch] $RequireIntegrationTests
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
+# The unit tests pass for any user. The integration tests read the settings of
+# other users and open every process, as the service does as SYSTEM.
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$admin = ([Security.Principal.WindowsPrincipal] $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$command = 'cargo test --locked --lib -- --ignored --nocapture elevated_'
+$missing = "Integration tests NOT RUN, they need administrator rights. Run this as administrator before publishing: $command"
+if (!$admin) {
+    if ($RequireIntegrationTests) { throw $missing }
+    Write-Warning $missing
+}
 Push-Location -LiteralPath $root
 try {
     if (!$ZipOnly) {
@@ -27,7 +39,11 @@ try {
     } else {
         cargo test --locked --workspace
     }
-    if ($LASTEXITCODE) { throw 'Tests failed.' }
+    if ($LASTEXITCODE) { throw 'Unit tests failed.' }
+    if ($admin) {
+        cargo test --locked --lib -- --ignored --nocapture elevated_
+        if ($LASTEXITCODE) { throw 'Integration tests failed.' }
+    }
     cargo build --release --workspace --locked --target $target
     if ($LASTEXITCODE) { throw 'Build failed.' }
     $metadata = cargo metadata --locked --format-version 1 --filter-platform $target
@@ -84,6 +100,10 @@ try {
         $digest = (Get-FileHash -LiteralPath $setup).Hash
         "$digest  $setupName" | Set-Content -LiteralPath "$setup.sha256" -Encoding ASCII
         Write-Output "Installer $setup SHA256 $digest"
+    }
+    if ($admin) { Write-Output 'Unit tests and integration tests passed.' } else {
+        Write-Output 'Unit tests passed.'
+        Write-Warning $missing
     }
 } finally {
     Pop-Location

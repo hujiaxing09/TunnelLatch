@@ -141,7 +141,11 @@ impl Found {
 
 /// Shared folders with a final separator, and what could not be read. The
 /// service must not widen a rule without the complete list.
-pub(crate) fn shared() -> (Vec<String>, Result<()>) {
+pub(crate) type Shared = (Vec<String>, Result<()>);
+
+/// Complete only with administrator rights. Other users' settings are closed
+/// to an ordinary process.
+pub(crate) fn shared() -> Shared {
     let mut found = Found::default();
     let result = collect(&mut found);
     (found.0, result.and(found.1.map_or(Ok(()), Err)))

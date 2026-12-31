@@ -172,10 +172,14 @@ fn reaches<'a>(scope: &str, folders: &'a [String]) -> Option<&'a String> {
 
 /// `check` for a new rule. A saved one has to load even if a user has moved a
 /// folder since, because the service would not start without its list.
-pub(crate) fn check_new(scope: &str, path: &str) -> Result<()> {
+pub(crate) fn check_new(
+    scope: &str,
+    path: &str,
+    folders: impl FnOnce() -> crate::folders::Shared,
+) -> Result<()> {
     check(scope, path)?;
     ensure!(!contains_self(scope), "此目录包含 TunnelLatch 自身");
-    let (folders, complete) = crate::folders::shared();
+    let (folders, complete) = folders();
     if let Some(dir) = reaches(scope, &folders) {
         bail!("{} 包含共用文件夹 {dir}，范围过大", label(scope));
     }
