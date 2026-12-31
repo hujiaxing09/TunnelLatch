@@ -401,10 +401,16 @@ fn ended(h: &Handle, limit: Duration) -> bool {
 
 /// Ends the process, or stops the service, that the user confirmed.
 pub fn end(target: &Target, policy: &Snapshot) -> Result<String> {
-    end_within(target, policy, PATIENCE)
+    end_within(target, policy, PATIENCE, || {})
 }
 
-fn end_within(target: &Target, policy: &Snapshot, patience: Duration) -> Result<String> {
+/// `ready` runs before the last check of a service. A test changes it there.
+fn end_within(
+    target: &Target,
+    policy: &Snapshot,
+    patience: Duration,
+    ready: impl FnOnce(),
+) -> Result<String> {
     const CHANGED: &str = "进程已退出或已更换，请刷新后重新选择";
     let p = &target.process;
     // Nothing else can get this PID while the handle is open.
@@ -456,39 +462,57 @@ fn end_within(target: &Target, policy: &Snapshot, patience: Duration) -> Result<
             );
             Ok(format!("已结束 {}  ·  PID {}", name(&path), p.pid))
         }
-        ([now], Some(shown)) if now.name == shown.name => stop(now, p.pid, &h, patience),
+        ([now], Some(shown)) if now.name == shown.name => stop(now, p.pid, &h, patience, ready),
         _ => bail!("它承载的服务已变化，请刷新后重新选择"),
     }
 }
 
+/// Whether the service still is the process that the user saw. Its open handle
+/// keeps the PID from being used again, so an equal PID is the same process.
+fn unchanged(sc: &Sc, title: &str, pid: u32, process: &Handle) -> Result<()> {
+    let now = status(sc)?;
+    ensure!(
+        now.dwProcessId == pid && own(&now) && !ended(process, Duration::ZERO),
+        "服务 {title} 已更换进程或已停止，未发送停止请求，请刷新后重新选择"
+    );
+    match now.dwCurrentState {
+        SERVICE_RUNNING | SERVICE_PAUSED => {}
+        SERVICE_STOP_PENDING => bail!("服务 {title} 正在停止，请稍后刷新查看"),
+        _ => bail!("服务 {title} 正在切换状态，请稍后重试"),
+    }
+    ensure!(
+        now.dwControlsAccepted & SERVICE_ACCEPT_STOP != 0,
+        "服务 {title} 不接受停止请求，未做任何更改"
+    );
+    Ok(())
+}
+
 /// Only asks the service. If it does not stop, it keeps running.
-fn stop(service: &Service, pid: u32, process: &Handle, patience: Duration) -> Result<String> {
+fn stop(
+    service: &Service,
+    pid: u32,
+    process: &Handle,
+    patience: Duration,
+    ready: impl FnOnce(),
+) -> Result<String> {
     let title = &service.title;
     let scm = service_manager()?;
     let access = SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
     let sc = unsafe { OpenServiceW(scm.0, &HSTRING::from(&service.name), access) }
         .map_err(|e| denied(e, &format!("无法停止服务 {title}")))?;
     let sc = Sc(sc);
-    let before = status(&sc)?;
-    ensure!(
-        before.dwProcessId == pid && own(&before),
-        "服务 {title} 已更换进程，请刷新后重新选择"
-    );
-    match before.dwCurrentState {
-        SERVICE_RUNNING | SERVICE_PAUSED => {}
-        SERVICE_STOP_PENDING => bail!("服务 {title} 正在停止，请稍后刷新查看"),
-        _ => bail!("服务 {title} 正在切换状态，请稍后重试"),
-    }
-    ensure!(
-        before.dwControlsAccepted & SERVICE_ACCEPT_STOP != 0,
-        "服务 {title} 不接受停止请求，未做任何更改"
-    );
+    unchanged(&sc, title, pid, process)?;
     let others = dependents(&sc)?;
     ensure!(
         others.is_empty(),
         "以下正在运行的服务依赖 {title}，未做任何更改。请先确认并停止它们  {}",
         others.join("、")
     );
+    ready();
+    // The service manager takes a service, never a PID. If the service is
+    // replaced after this line, its new process gets the request. Nothing but
+    // this call may follow, which leaves only that moment.
+    unchanged(&sc, title, pid, process)?;
     let mut reply = SERVICE_STATUS::default();
     unsafe { ControlService(sc.0, SERVICE_CONTROL_STOP, &mut reply) }.map_err(|e| {
         if e.code() == ERROR_DEPENDENT_SERVICES_RUNNING.to_hresult() {
@@ -516,7 +540,7 @@ fn stop(service: &Service, pid: u32, process: &Handle, patience: Duration) -> Re
     let last = status(&sc)?;
     ensure!(
         last.dwCurrentState == SERVICE_STOPPED,
-        "服务 {title} 已停止，但随后又被启动（PID {}）。它可能由其他程序或恢复设置重新启动",
+        "服务 {title} 现在由另一个进程运行（PID {}）。它可能在停止后被其他程序或恢复设置重新启动，也可能在发送请求的瞬间更换了进程，请刷新后核对",
         last.dwProcessId
     );
     ensure!(

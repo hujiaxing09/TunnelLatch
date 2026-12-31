@@ -342,9 +342,18 @@ impl Fake {
             sc: Sc(sc),
             name: full,
         };
-        unsafe { StartServiceW(fake.sc.0, None) }.with_context(|| format!("start {name}"))?;
-        fake.wait(SERVICE_RUNNING)?;
+        fake.start()?;
         Ok(fake)
+    }
+
+    fn start(&self) -> Result<()> {
+        unsafe { StartServiceW(self.sc.0, None) }.with_context(|| self.name.clone())?;
+        self.wait(SERVICE_RUNNING)
+    }
+
+    fn ask_to_stop(&self) {
+        let mut reply = SERVICE_STATUS::default();
+        let _ = unsafe { ControlService(self.sc.0, SERVICE_CONTROL_STOP, &mut reply) };
     }
 
     fn wait(&self, state: SERVICE_STATUS_CURRENT_STATE) -> Result<()> {
@@ -376,8 +385,7 @@ impl Fake {
 
 impl Drop for Fake {
     fn drop(&mut self) {
-        let mut reply = SERVICE_STATUS::default();
-        let _ = unsafe { ControlService(self.sc.0, SERVICE_CONTROL_STOP, &mut reply) };
+        self.ask_to_stop();
         if !self.name.ends_with("stuck") && !self.name.ends_with("deaf") {
             let _ = self.wait(SERVICE_STOPPED);
         }
@@ -438,7 +446,7 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
         Ok((target, detail))
     };
     let refuses = |target: &Target, text: &str| {
-        let e = end_within(target, &policy, Duration::from_secs(2)).unwrap_err();
+        let e = end_within(target, &policy, Duration::from_secs(2), || {}).unwrap_err();
         let e = format!("{e:#}");
         println!("refused: {e}");
         assert!(e.contains(text), "{text} not in {e}");
@@ -557,6 +565,48 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
     refuses(&target, "没有强制结束");
     refuses(&target, "正在停止");
     assert_eq!(stuck.pid(), pid);
+
+    // Something happens to the service after the checks that take time. Nobody
+    // may get a request that was meant for the process the user saw.
+    let mut late = |fake: &Fake, text: &str, happens: &dyn Fn()| -> Result<()> {
+        let (target, detail) = find(fake.pid().unwrap())?;
+        assert_eq!(detail.refusal, None);
+        let e = end_within(&target, &policy, Duration::from_secs(2), happens).unwrap_err();
+        println!("changed meanwhile: {e:#}");
+        assert!(e.to_string().contains(text), "{text} not in {e:#}");
+        Ok(())
+    };
+    let fake = new("replaced")?;
+    let old = fake.pid();
+    late(&fake, "未发送停止请求", &|| {
+        fake.ask_to_stop();
+        fake.wait(SERVICE_STOPPED).unwrap();
+        fake.start().unwrap();
+    })?;
+    let replaced = fake.pid();
+    assert!(replaced.is_some() && replaced != old);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(fake.pid(), replaced, "the new process was stopped");
+    assert_eq!(status(&fake.sc)?.dwCurrentState, SERVICE_RUNNING);
+    late(&fake, "未发送停止请求", &|| {
+        let h = open_to_end(fake.pid().unwrap(), 0).unwrap();
+        unsafe { TerminateProcess(h.0, 1) }.unwrap();
+        assert!(ended(&h, Duration::from_secs(5)));
+    })?;
+    fake.wait(SERVICE_STOPPED)?;
+    fake.start()?;
+    late(&fake, "未发送停止请求", &|| {
+        fake.ask_to_stop();
+        fake.wait(SERVICE_STOPPED).unwrap();
+    })?;
+    assert_eq!(fake.pid(), None);
+    let fake = new("late-stuck")?;
+    let pid = fake.pid();
+    late(&fake, "正在停止", &|| {
+        fake.ask_to_stop();
+        fake.wait(SERVICE_STOP_PENDING).unwrap();
+    })?;
+    assert_eq!(fake.pid(), pid);
 
     // A service can keep even administrators from stopping it.
     let locked = new("locked")?;
