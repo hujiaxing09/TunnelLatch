@@ -1530,6 +1530,15 @@ mod tests {
             for c in [&exact, &tree] {
                 assert!(holds(c, child.id())?, "{path}  {}", c.summary());
                 assert!(!holds(c, other.id())?, "{neighbour}  {}", c.summary());
+                // The process monitor shows it below the application.
+                let state = c.snapshot(true, "");
+                let trees = state.trees();
+                let rows = crate::process::list(&state.paths, &trees)?.rows;
+                assert!(rows.iter().all(|p| p.pid != other.id()), "{rows:?}");
+                let groups = crate::process::monitor(rows, &Families::new(), &trees);
+                let shown = groups.iter().find(|g| g.main.pid == child.id()).unwrap();
+                assert_eq!(shown.root, lower(&main.path));
+                assert!(shown.main.protected && shown.main.path == main.path);
             }
             fs::rename(&main.path, dir.0.join("trash.tmp"))?;
             for c in [&exact, &tree] {

@@ -432,6 +432,55 @@ mod tests {
         result
     }
     #[test]
+    fn a_process_started_by_a_short_path_can_be_added_and_ended() -> Result<()> {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let dir = std::env::temp_dir().join(format!("TL long folder {}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let file = std::fs::canonicalize(&dir)?.join("Long Program Name.exe");
+            std::fs::copy(std::env::current_exe()?, &file)?;
+            let path = file
+                .to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .to_owned();
+            let mut buf = [0u16; 1024];
+            let source = windows::core::HSTRING::from(path.as_str());
+            let n = unsafe { GetShortPathNameW(&source, Some(&mut buf)) } as usize;
+            let alias = String::from_utf16(&buf[..n])?;
+            if !alias.to_uppercase().ends_with(r"\LONGPR~1.EXE") {
+                // A disk can be set up without such names. CI has to have them.
+                ensure!(std::env::var_os("CI").is_none(), "no short names: {alias}");
+                return Ok(());
+            }
+            let mut child = std::process::Command::new(&alias)
+                .args(["--ignored", "--exact", "process::tests::sleeper"])
+                .spawn()?;
+            let result = (|| {
+                let rows = list(std::slice::from_ref(&path), &[])?.rows;
+                let shown = rows.iter().find(|p| p.pid == child.id());
+                let shown = shown.context("not in the process monitor")?;
+                ensure!(shown.protected && shown.path == path, "{shown:?}");
+                let apps = running_with_windows(&HashSet::from([child.id()]))?;
+                ensure!(apps.iter().any(|a| a.path == path), "{apps:?}");
+                terminate(shown)
+            })();
+            if result.is_err() {
+                let _ = child.kill();
+            }
+            child.wait()?;
+            result
+        })();
+        // Windows can keep the file in use for a moment after the end.
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        result
+    }
+    #[test]
     #[ignore = "requires Explorer and cargo build --workspace"]
     fn shell_launch_probe() -> Result<()> {
         let dir = std::env::current_exe()?

@@ -8,7 +8,7 @@ use windows::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
         Foundation::*,
-        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+        Storage::FileSystem::{FindClose, FindFirstFileW, GetLongPathNameW, WIN32_FIND_DATAW},
         System::{
             Diagnostics::ToolHelp::*, Registry::*, SystemInformation::GetSystemTimeAsFileTime,
             Threading::*,
@@ -89,6 +89,8 @@ impl BootSession {
     }
 }
 
+/// Current path and creation time. The path has long names, also for a process
+/// that was started by its 8.3 names, so it compares with those of the rules.
 pub fn identity(handle: HANDLE) -> Result<(String, u64)> {
     let mut buf = vec![0u16; 32768];
     let mut n = buf.len() as u32;
@@ -103,7 +105,22 @@ pub fn identity(handle: HANDLE) -> Result<(String, u64)> {
             &mut times[3],
         )?;
     }
-    Ok((String::from_utf16(&buf[..n as usize])?, ticks(times[0])))
+    let path = String::from_utf16(&buf[..n as usize])?;
+    Ok((long_path(path), ticks(times[0])))
+}
+
+/// Unchanged if there is nothing to look up or the file is gone.
+fn long_path(path: String) -> String {
+    if !path.contains('~') || path.as_bytes().get(1) != Some(&b':') {
+        return path;
+    }
+    let mut buf = vec![0u16; 32768];
+    let source = HSTRING::from(format!(r"\\?\{path}"));
+    let n = unsafe { GetLongPathNameW(&source, Some(&mut buf)) } as usize;
+    match buf.get(..n).map(String::from_utf16) {
+        Some(Ok(long)) if n > 0 => long.strip_prefix(r"\\?\").map_or(path, str::to_owned),
+        _ => path,
+    }
 }
 
 pub fn snapshot() -> Result<Vec<(u32, u32, String)>> {
@@ -672,7 +689,8 @@ pub fn list(paths: &[String], trees: &[(String, String)]) -> Result<Listing> {
             if found.contains_key(pid) {
                 continue;
             }
-            let candidate = before == 0 && targets.iter().any(|p| name(p) == exe);
+            let named = targets.iter().any(|p| name(p) == exe);
+            let candidate = before == 0 && (named || exe.contains('~') && short(exe));
             let tree = before == 0 && !trees.is_empty() && *pid > 4;
             if !candidate && !tree && !found.contains_key(parent) {
                 continue;
@@ -683,7 +701,7 @@ pub fn list(paths: &[String], trees: &[(String, String)]) -> Result<Listing> {
             let (path, created) = match image {
                 Ok(image) => image,
                 Err(e) => {
-                    if candidate && !exited(&e) {
+                    if candidate && named && !exited(&e) {
                         unreadable.insert(exe.clone());
                     }
                     continue;
