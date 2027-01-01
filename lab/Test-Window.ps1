@@ -193,6 +193,8 @@ kind = 53
     try { $ui = Start-Process "$home_\TunnelLatch.exe" -PassThru } finally { Remove-Item Env:WGPU_BACKEND }
     $dialog = { [TLDesktop]::Find($ui.Id, '#32770', 'TunnelLatch') }
     Check (Wait-For { (& $dialog) -ne [IntPtr]::Zero } 30) 'a message appears'
+    # The box is there a moment before its text.
+    $null = Wait-For { [TLDesktop]::Message((& $dialog)).Length -gt 10 }
     $text = [TLDesktop]::Message((& $dialog))
     Check ($text.Length -gt 10) "it gives the reason  $($text -replace '\s+', ' ')"
     $null = [TLDesktop]::PostMessage((& $dialog), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
