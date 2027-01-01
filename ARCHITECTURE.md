@@ -192,6 +192,10 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 - [windows-rs](https://github.com/microsoft/windows-rs/blob/11519b97d9a1700ce93f93ac538d5f2e70fa4a57/crates/libs/windows/src/Windows/Win32/NetworkManagement/WindowsFilteringPlatform/mod.rs)（MIT 或 Apache-2.0）生成绑定及指针生命周期。实际依赖以 Cargo.lock 为准。
 - [Argus](https://github.com/Ray-lea/Argus)（AGPL-3.0）进程监控的交互方式，包括按应用和启动关系查看、搜索、按占用排序、详情、快捷键，以及在同一列表中管理进程和服务。只参考公开的功能介绍，没有阅读或使用它的代码和素材。
 
+### 依赖的许可证
+
+本项目自有代码采用 AGPL-3.0-only。依赖的 Rust 包只使用 MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、Zlib、BSL-1.0、Unicode-3.0、CC0-1.0、Unlicense 和 0BSD，都是宽松许可证，可以用于 AGPL-3.0 的程序，原有的版权和许可声明保留在 `THIRD_PARTY.txt` 中。其中 Apache-2.0 只与第 3 版的 GPL 和 AGPL 兼容。`Build-Release.ps1` 遇到名单以外的许可证会停止，需要先核对是否兼容。字体和图标字体读取自 Windows，不随程序分发。安装包的外壳由 NSIS 生成，只负责解压和运行安装脚本，它和其中的 LZMA 模块（CPL-1.0，附带允许与其他代码链接的例外）保留各自的许可证。
+
 ## Microsoft 依据
 
 [分层可用条件](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)与[接口条件语义](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/filtering-condition-identifiers)用于选择出口字段。[ALE 重授权](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization)界定存量连接风险。[对象生命周期](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)与[过滤仲裁](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration)决定策略拆分。[路由通知](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/notifyroutechange2)与[管道安全](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)用于服务设计。

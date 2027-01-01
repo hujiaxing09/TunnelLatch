@@ -69,11 +69,20 @@ try {
     Get-ChildItem -LiteralPath 'lab' -File | Where-Object { $_.Extension -in '.py','.md','.txt','.ps1' } |
         Copy-Item -Destination $lab.FullName
     # The setup program installs this one file, so it starts with our own license.
+    $own = $metadata.packages | Where-Object name -eq 'tunnellatch'
     $notices = Join-Path $stage 'THIRD_PARTY.txt'
-    Add-Content -LiteralPath $notices -Encoding UTF8 -Value '=== TunnelLatch [Apache-2.0] Copyright 2026 TunnelLatch contributors ==='
+    Add-Content -LiteralPath $notices -Encoding UTF8 -Value @(
+        "=== TunnelLatch $($own.version) [$($own.license)] Copyright 2026 TunnelLatch contributors ==="
+        'Source code of every release: https://github.com/hujiaxing09/TunnelLatch/releases'
+        ''
+    )
     Get-Content -LiteralPath 'LICENSE' -Raw -Encoding UTF8 | Add-Content -LiteralPath $notices -Encoding UTF8
+    # All of them can be part of a program under AGPL-3.0.
+    $compatible = '0BSD','Apache-2.0','BSD-2-Clause','BSD-3-Clause','BSL-1.0','CC0-1.0','ISC','MIT','Unicode-3.0','Unlicense','Zlib'
     foreach ($package in $metadata.packages) {
         if (-not $package.source) { continue }
+        $unknown = $package.license -split ' OR | AND |[/()]' | Where-Object { $_ -and $_ -notin $compatible }
+        if ($unknown -or !$package.license) { throw "Check whether the license of $($package.name) fits AGPL-3.0: $($package.license)" }
         Add-Content -LiteralPath $notices -Encoding UTF8 -Value "=== $($package.name) $($package.version) [$($package.license)] ==="
         $licenses = Get-ChildItem -LiteralPath (Split-Path $package.manifest_path) -File |
             Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE)' }
@@ -93,10 +102,9 @@ try {
     Write-Output "Archive SHA256 $digest"
     Write-Output "Expanded release in $stage"
     if (!$ZipOnly) {
-        $version = ($metadata.packages | Where-Object name -eq 'tunnellatch').version
         $setupName = 'TunnelLatch-Setup-x64.exe'
         $setup = Join-Path $dist $setupName
-        $flags = @('/V2','/WX','/INPUTCHARSET','UTF8',"/DSTAGE=$stage","/DOUTPUT=$setup","/DVERSION=$version")
+        $flags = @('/V2','/WX','/INPUTCHARSET','UTF8',"/DSTAGE=$stage","/DOUTPUT=$setup","/DVERSION=$($own.version)")
         & $nsis @flags "$PSScriptRoot\TunnelLatch.nsi"
         if ($LASTEXITCODE) { throw 'Installer build failed.' }
         $digest = (Get-FileHash -LiteralPath $setup).Hash

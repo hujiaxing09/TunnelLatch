@@ -116,6 +116,11 @@ jobs:
               if ($LASTEXITCODE -or $status -notmatch 'curl\.exe') { throw "Service lost its list after ${step}: $status" }
               $entry = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch
               if ($entry.DisplayVersion -eq '1.0.0' -or $entry.DisplayName -ne 'TunnelLatch') { throw 'Registration was not updated' }
+              $notices = Get-Content "$env:ProgramFiles\TunnelLatch\THIRD_PARTY.txt" -Raw -Encoding UTF8
+              if ($notices -notmatch '^=== TunnelLatch [\d.]+ \[AGPL-3\.0-only\]') { throw 'The installed notices do not start with our license' }
+              foreach ($text in 'GNU AFFERO GENERAL PUBLIC LICENSE', '=== winit ', '=== egui ', 'Apache License') {
+                  if (!$notices.Contains($text)) { throw "The installed notices lack $text" }
+              }
           }
           Copy-Item "$env:ProgramFiles\TunnelLatch\Uninstall.exe" "$env:TEMP\tl-uninstall.exe"
           Run "$env:TEMP\tl-uninstall.exe" "/S _?=$env:ProgramFiles\TunnelLatch"
