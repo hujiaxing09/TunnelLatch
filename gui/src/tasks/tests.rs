@@ -70,8 +70,10 @@ fn every_doubt_keeps_the_process_running() {
             related: true,
             session: Some(0),
             critical: Some(false),
+            shielded: false,
             services: Some(&[]),
             managed: Some(false),
+            starting: true,
         };
         change(&mut facts);
         facts.refusal(&place)
@@ -86,6 +88,12 @@ fn every_doubt_keeps_the_process_running() {
         f.managed = Some(true);
     });
     assert_eq!(hosted, None);
+    // Its service has stopped, and none is starting that could run in it.
+    let left = with(&app, &|f| {
+        f.managed = Some(true);
+        f.starting = false;
+    });
+    assert_eq!(left, None);
 
     let refused = |p: &Process, change: &dyn Fn(&mut Facts), text: &str| {
         let reason = with(p, change).unwrap_or_default();
@@ -98,7 +106,9 @@ fn every_doubt_keeps_the_process_running() {
     refused(&app, &|f| f.critical = Some(true), "关键进程");
     refused(&app, &|f| f.services = None, "无法核对");
     refused(&app, &managed, "服务管理器");
-    refused(&app, &|f| f.managed = None, "服务管理器");
+    let unknown = |f: &mut Facts| (f.managed, f.starting) = (None, false);
+    refused(&app, &unknown, "服务管理器");
+    refused(&app, &|f| f.shielded = true, "PPL");
     // One that is alone in a shared process now can get company at any time.
     let shared = services(&[("One", false)]);
     refused(&app, &|f| f.services = Some(shared), "One title");
@@ -174,9 +184,7 @@ fn missing_rights_are_named() {
 
 /// All groups of the monitor for these rules.
 fn look(meter: &mut Meter, policy: &Snapshot) -> Result<(Vec<Process>, Details)> {
-    let trees = policy.trees();
-    let rows = process::list(&policy.paths, &trees)?.rows;
-    let groups = process::monitor(rows, &policy.families, &trees);
+    let groups = process::monitor(list(policy)?.rows, &policy.families, &policy.trees());
     let details = meter.read(&groups);
     let rows = groups.into_iter().flat_map(|g| {
         let mut rows = vec![g.main];
@@ -225,6 +233,236 @@ fn usage_needs_two_samples_and_the_same_process() -> Result<()> {
     Ok(())
 }
 
+/// Windows PowerShell uses the debug privilege and hands it on to these tests.
+/// The interface gets it from the desktop, where it is not in use. Returns
+/// whether it was, or removes it for good.
+fn debug_privilege(change: TOKEN_PRIVILEGES_ATTRIBUTES) -> Result<bool> {
+    let mut token = HANDLE::default();
+    let access = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+    unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) }?;
+    let token = Handle(token);
+    let mut new = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        ..Default::default()
+    };
+    new.Privileges[0].Attributes = change;
+    let (mut old, mut size) = (TOKEN_PRIVILEGES::default(), 0);
+    unsafe {
+        LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut new.Privileges[0].Luid)?;
+        let room = size_of_val(&old) as u32;
+        AdjustTokenPrivileges(
+            token.0,
+            false,
+            Some(&new),
+            room,
+            Some(&mut old),
+            Some(&mut size),
+        )?;
+    }
+    Ok(old.PrivilegeCount > 0)
+}
+
+fn like_the_interface() -> Result<()> {
+    if debug_privilege(Default::default())? {
+        println!("the debug privilege was in use, as in every child of PowerShell");
+    }
+    Ok(())
+}
+
+/// Takes all rights on this process from everyone.
+fn keep_everyone_out() -> Result<()> {
+    let mut acl = ACL::default();
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let pointer = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
+    unsafe {
+        InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION)?;
+        InitializeSecurityDescriptor(pointer, 1)?;
+        SetSecurityDescriptorDacl(pointer, true, Some(&acl), false)?;
+        SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, pointer)?;
+    }
+    Ok(())
+}
+
+fn closed(pid: u32) -> bool {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map(Handle);
+    h.is_err_and(|e| is(&e, ERROR_ACCESS_DENIED))
+}
+
+fn wait_for<T>(what: &str, find: impl Fn() -> Option<T>) -> Result<T> {
+    for _ in 0..100 {
+        if let Some(found) = find() {
+            return Ok(found);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("waited in vain for {what}")
+}
+
+fn child_of(parent: u32) -> Option<u32> {
+    let entries = process::snapshot().ok()?;
+    let child = entries.iter().find(|(_, above, _)| *above == parent)?;
+    Some(child.0)
+}
+
+fn running(pid: u32) -> bool {
+    process::snapshot().is_ok_and(|list| list.iter().any(|(id, ..)| *id == pid))
+}
+
+/// A folder with programs that a test starts, until the end of the test.
+struct Folder(PathBuf);
+impl Folder {
+    /// `App\agent.exe` is in the list, `Other\worker.exe` is not.
+    fn new(at: PathBuf) -> Result<(Self, String, String)> {
+        let text = |file: &PathBuf| {
+            file.to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
+        let files = [at.join(r"App\agent.exe"), at.join(r"Other\worker.exe")];
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::copy(std::env::current_exe()?, file)?;
+        }
+        let at = std::fs::canonicalize(at)?;
+        let files = [at.join(r"App\agent.exe"), at.join(r"Other\worker.exe")];
+        Ok((Self(at), text(&files[0]), text(&files[1])))
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Starts this test program again as one of the helpers below.
+fn helper(exe: &str, test: &str) -> Command {
+    let mut command = Command::new(exe);
+    let test = format!("tasks::tests::{test}");
+    command.args(["--ignored", "--exact", "--nocapture", &test]);
+    command.creation_flags(CREATE_NO_WINDOW.0);
+    command
+}
+
+/// An application whose programs refuse everyone, administrators included.
+#[test]
+#[ignore = "needs the debug privilege of an administrator"]
+fn elevated_programs_that_keep_everyone_out_can_be_ended() -> Result<()> {
+    like_the_interface()?;
+    let at = std::env::temp_dir().join(format!("TL closed {}", std::process::id()));
+    let (_folder, agent, worker) = Folder::new(at)?;
+    let policy = policy_for(vec![agent.clone()], "");
+    let mut parent = helper(&agent, "closed_parent").spawn()?;
+    let result = (|| -> Result<()> {
+        let pid = parent.id();
+        let child = wait_for("the child", || child_of(pid))?;
+        wait_for("the closed programs", || {
+            (closed(pid) && closed(child)).then_some(())
+        })?;
+        let mut meter = Meter::default();
+        let mut find = |pid: u32| -> Result<Target> {
+            let (rows, details) = look(&mut meter, &policy)?;
+            let p = rows.into_iter().find(|p| p.pid == pid);
+            let process = p.with_context(|| format!("PID {pid} is not in the monitor"))?;
+            let detail = &details[&key(&process)];
+            ensure!(detail.refusal.is_none(), "{detail:?}");
+            ensure!(detail.memory.is_some() && detail.session.is_some());
+            Ok(Target {
+                process,
+                service: None,
+            })
+        };
+        let (main, other) = (find(pid)?, find(child)?);
+        ensure!(main.process.protected && main.process.path == agent);
+        ensure!(!other.process.protected && other.process.path == worker);
+
+        // The account can lack the privilege. That is not a process that changed.
+        let output = helper(
+            std::env::current_exe()?.to_str().unwrap(),
+            "without_privilege",
+        )
+        .env(
+            "TL_TARGET",
+            format!("{}|{}|{agent}", pid, main.process.created),
+        )
+        .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        println!("{text}");
+        ensure!(output.status.success() && text.contains("1 passed"));
+        ensure!(running(pid) && running(child));
+
+        // Neither does the privilege help to end another process with this PID.
+        for created in [other.process.created + 1, other.process.created - 1] {
+            let mut wrong = other.clone();
+            wrong.process.created = created;
+            let e = end(&wrong, &policy).unwrap_err().to_string();
+            ensure!(e.contains("已属于另一个进程"), "{e}");
+        }
+        ensure!(running(child));
+        println!("{}", end(&other, &policy)?);
+        ensure!(!running(child) && running(pid));
+        println!("{}", end(&main, &policy)?);
+        ensure!(parent.try_wait()?.is_some());
+        Ok(())
+    })();
+    let _ = parent.kill();
+    parent.wait()?;
+    result
+}
+
+#[test]
+#[ignore = "only started by the test above"]
+fn closed_parent() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let worker = exe
+        .parent()
+        .unwrap()
+        .with_file_name("Other")
+        .join("worker.exe");
+    let mut child = helper(worker.to_str().unwrap(), "closed_worker").spawn()?;
+    keep_everyone_out()?;
+    std::thread::sleep(Duration::from_secs(60));
+    child.kill()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "only started by the test above"]
+fn closed_worker() -> Result<()> {
+    keep_everyone_out()?;
+    std::thread::sleep(Duration::from_secs(60));
+    Ok(())
+}
+
+#[test]
+#[ignore = "only started by the test above"]
+fn without_privilege() -> Result<()> {
+    debug_privilege(SE_PRIVILEGE_REMOVED)?;
+    let text = std::env::var("TL_TARGET")?;
+    let parts: Vec<_> = text.split('|').collect();
+    let [pid, created, path] = parts[..] else {
+        bail!("no target")
+    };
+    let process = Process {
+        created: created.parse()?,
+        ..row(pid.parse()?, 0, path, true)
+    };
+    let target = Target {
+        process,
+        service: None,
+    };
+    let e = end(&target, &policy_for(vec![path.into()], "")).unwrap_err();
+    println!("refused: {e:#}");
+    let e = format!("{e:#}");
+    assert!(e.contains("权限不足") && e.contains("SeDebugPrivilege"));
+    Ok(())
+}
+
 /// The right to open other accounts' programs must not stay behind.
 #[test]
 #[ignore = "needs the debug privilege of an administrator"]
@@ -257,14 +495,19 @@ fn elevated_debugging_ends_with_its_use() -> Result<()> {
 fn elevated_windows_itself_is_never_offered() -> Result<()> {
     let entries = process::snapshot()?;
     let mut paths = std::collections::BTreeSet::new();
+    let mut kept_from_all = 0;
     for (pid, ..) in &entries {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION;
-        if let Ok(h) = unsafe { OpenProcess(access, false, *pid) }.map(Handle)
+        if let Ok(h) = open(*pid, PROCESS_QUERY_LIMITED_INFORMATION, "")
             && let Ok((path, _)) = identity(h.0)
         {
+            let exe = lower(name(&path));
+            assert!(exe != "csrss.exe" || shielded(&h), "{path}");
+            assert!(*pid != std::process::id() || !shielded(&h));
+            kept_from_all += usize::from(shielded(&h));
             paths.insert(path);
         }
     }
+    println!("{kept_from_all} processes are protected by Windows");
     let (rows, details) = look(
         &mut Meter::default(),
         &policy_for(paths.into_iter().collect(), ""),
@@ -276,7 +519,9 @@ fn elevated_windows_itself_is_never_offered() -> Result<()> {
     for p in &rows {
         let detail = &details[&key(p)];
         let hosted = hosts.get(&p.pid).map(Vec::as_slice).unwrap_or_default();
-        if core(&p.path, &windows) || !hosted.is_empty() && within(&p.path, &windows) {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION;
+        let shielded = open(p.pid, access, "").is_ok_and(|h| shielded(&h));
+        if shielded || core(&p.path, &windows) || !hosted.is_empty() && within(&p.path, &windows) {
             services += hosted.len();
             kept += 1;
             assert!(detail.refusal.is_some(), "{p:?} {detail:?}");
@@ -290,6 +535,9 @@ fn elevated_windows_itself_is_never_offered() -> Result<()> {
     }
     Ok(())
 }
+
+// Such a handle belongs to the whole process.
+unsafe impl Send for Sc {}
 
 /// A service made of this test program. Its name tells how it behaves.
 struct Fake {
@@ -386,12 +634,15 @@ impl Fake {
 impl Drop for Fake {
     fn drop(&mut self) {
         self.ask_to_stop();
-        if !self.name.ends_with("stuck") && !self.name.ends_with("deaf") {
+        if !["stuck", "deaf", "moody"]
+            .iter()
+            .any(|kind| self.name.ends_with(kind))
+        {
             let _ = self.wait(SERVICE_STOPPED);
         }
         // Some of them ignore the request on purpose.
         if let Some(pid) = self.pid()
-            && let Ok(h) = open_to_end(pid, 0)
+            && let Ok(h) = open(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, "")
         {
             let _ = unsafe { TerminateProcess(h.0, 1) };
             ended(&h, Duration::from_secs(5));
@@ -408,30 +659,14 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
         std::env::var("TL_TEST_SERVICES")? == "1",
         "test not enabled"
     );
-    struct Folder(PathBuf);
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            for _ in 0..50 {
-                if std::fs::remove_dir_all(&self.0).is_ok() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
+    like_the_interface()?;
     // The accounts of services cannot read the folders of a user.
     let folder = format!(
         r"{}\TLServices{}",
         std::env::var("SystemDrive")?,
         std::process::id()
     );
-    let _folder = Folder(folder.clone().into());
-    let agent = format!(r"{folder}\App\agent.exe");
-    let worker = format!(r"{folder}\Other\worker.exe");
-    for file in [&agent, &worker] {
-        std::fs::create_dir_all(std::path::Path::new(file).parent().unwrap())?;
-        std::fs::copy(std::env::current_exe()?, file)?;
-    }
+    let (_folder, agent, worker) = Folder::new(folder.clone().into())?;
     let policy = policy_for(vec![agent.clone()], &format!(r"{folder}\App\"));
     let mut meter = Meter::default();
     let mut find = |pid: u32| -> Result<(Target, Detail)> {
@@ -455,13 +690,17 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
 
     // Services of every account are found in session 0 and stop as usual.
     let bystander = new("bystander")?;
+    let of_its_own = format!(r"NT SERVICE\TLT{}-own", std::process::id());
     for account in [
         "LocalSystem",
         r"NT AUTHORITY\LocalService",
         r"NT AUTHORITY\NetworkService",
+        &of_its_own,
     ] {
         let fake = Fake::new(&agent, "own", &[], "", account)?;
         let pid = fake.pid().unwrap();
+        let right = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map(Handle);
+        println!("{account}: administrators may end it: {}", right.is_ok());
         let (target, detail) = find(pid)?;
         assert_eq!(detail.session, Some(0), "{account}");
         assert_eq!(target.service.as_ref().unwrap().name, fake.name);
@@ -520,8 +759,34 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
     let (helper, _) = find(child.unwrap().0)?;
     end(&find(pid)?.0, &policy)?;
     refuses(&helper, "不属于");
-    let h = open_to_end(helper.process.pid, 0)?;
+    let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+    let h = open(helper.process.pid, access, "")?;
     unsafe { TerminateProcess(h.0, 1) }?;
+
+    // A service and its helper that keep everyone out.
+    let fake = new("closed-parent")?;
+    let pid = fake.pid().unwrap();
+    let child = wait_for("the child", || child_of(pid))?;
+    wait_for("the closed programs", || {
+        (closed(pid) && closed(child)).then_some(())
+    })?;
+    let (target, detail) = find(child)?;
+    assert_eq!(detail.refusal, None);
+    println!("{}", end(&target, &policy)?);
+    assert!(!running(child) && fake.pid() == Some(pid));
+    println!("{}", end(&find(pid)?.0, &policy)?);
+    assert!(fake.pid().is_none() && !running(pid));
+
+    // A service can put a helper of LocalSystem on the desktop of the user.
+    let fake = new("desktop-parent")?;
+    let pid = fake.pid().unwrap();
+    let child = wait_for("the child", || child_of(pid))?;
+    let (target, detail) = find(child)?;
+    assert_eq!(detail.session, session(std::process::id()));
+    assert_eq!((detail.refusal, target.process.protected), (None, false));
+    println!("session {:?}: {}", detail.session, end(&target, &policy)?);
+    assert!(!running(child) && fake.pid() == Some(pid));
+    drop(fake);
 
     // Two services in one process, even after one of them has stopped.
     let one = Fake::new(&agent, "one", &["two"], "", "LocalSystem")?;
@@ -555,6 +820,62 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
     let pid = deaf.pid();
     refuses(&find(pid.unwrap())?.0, "不接受停止请求");
     assert_eq!(deaf.pid(), pid);
+    let moody = new("moody")?;
+    let pid = moody.pid();
+    // Windows does not pass on that it answers with an error.
+    refuses(&find(pid.unwrap())?.0, "没有强制结束");
+    assert_eq!(moody.pid(), pid);
+    assert_eq!(status(&moody.sc)?.dwCurrentState, SERVICE_RUNNING);
+    // Exits at once, without an answer to the service manager.
+    let fake = new("abrupt")?;
+    let pid = fake.pid().unwrap();
+    println!("{}", end(&find(pid)?.0, &policy)?);
+    assert!(fake.pid().is_none() && !running(pid));
+
+    // A process that outlives its service is an ordinary one from then on.
+    let fake = new("outlived")?;
+    let pid = fake.pid().unwrap();
+    let (target, _) = find(pid)?;
+    refuses(&target, "尚未退出");
+    assert!(fake.pid().is_none() && running(pid));
+    refuses(&target, "服务已变化");
+    let (target, detail) = find(pid)?;
+    assert_eq!((detail.refusal, target.service.as_ref()), (None, None));
+    println!("{}", end(&target, &policy)?);
+    assert!(!running(pid));
+
+    // But never one in which a service is starting, however long that takes.
+    let before: Vec<_> = process::snapshot()?.iter().map(|(pid, ..)| *pid).collect();
+    let seen = std::thread::scope(|scope| -> Result<usize> {
+        let start = scope.spawn(|| Fake::new(&agent, "lazy", &[], "", "LocalSystem"));
+        let mut seen = 0;
+        while !start.is_finished() {
+            for p in list(&policy)?.rows {
+                let entries = process::snapshot()?;
+                if before.contains(&p.pid) || managed(&entries, p.parent) != Some(true) {
+                    continue;
+                }
+                let target = Target {
+                    process: p,
+                    service: None,
+                };
+                let hosts = hosts()?;
+                let named = hosts.contains_key(&target.process.pid);
+                ensure!(named || hosts.contains_key(&0), "taken for a leftover");
+                let e = end(&target, &policy).unwrap_err();
+                if seen == 0 {
+                    println!("while starting, named {named}: {e:#}");
+                }
+                seen += 1;
+            }
+        }
+        let fake = start.join().unwrap()?;
+        ensure!(fake.pid().is_some());
+        Ok(seen)
+    })?;
+    println!("looked {seen} times at a starting service");
+    assert!(seen > 3);
+
     let slow = new("slow")?;
     let start = Instant::now();
     println!("{}", end(&find(slow.pid().unwrap())?.0, &policy)?);
@@ -589,7 +910,8 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
     assert_eq!(fake.pid(), replaced, "the new process was stopped");
     assert_eq!(status(&fake.sc)?.dwCurrentState, SERVICE_RUNNING);
     late(&fake, "未发送停止请求", &|| {
-        let h = open_to_end(fake.pid().unwrap(), 0).unwrap();
+        let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let h = open(fake.pid().unwrap(), access, "").unwrap();
         unsafe { TerminateProcess(h.0, 1) }.unwrap();
         assert!(ended(&h, Duration::from_secs(5)));
     })?;
@@ -661,6 +983,11 @@ fn isolated_own_service_cannot_be_stopped() -> Result<()> {
 #[ignore = "only started by Windows as a test service"]
 fn service_body() {
     let names: Vec<_> = std::env::args().filter(|a| a.starts_with("TLT")).collect();
+    let any = |kind: &str| names.iter().any(|name| name.ends_with(kind));
+    let outlived = any("outlived");
+    if any("lazy") {
+        std::thread::sleep(Duration::from_secs(3));
+    }
     let names: Vec<_> = names.iter().map(HSTRING::from).collect();
     let mut table: Vec<_> = names
         .iter()
@@ -671,26 +998,91 @@ fn service_body() {
         .collect();
     table.push(SERVICE_TABLE_ENTRYW::default());
     unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.unwrap();
+    if outlived {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// What a test service keeps for its control handler.
+struct Body {
+    stop: std::sync::atomic::AtomicBool,
+    abrupt: bool,
+    moody: bool,
 }
 
 unsafe extern "system" fn control(
     code: u32,
     _: u32,
     _: *mut core::ffi::c_void,
-    stop: *mut core::ffi::c_void,
+    body: *mut core::ffi::c_void,
 ) -> u32 {
+    let body = unsafe { &*body.cast::<Body>() };
     if code == SERVICE_CONTROL_STOP {
-        unsafe { &*stop.cast::<std::sync::atomic::AtomicBool>() }
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if body.abrupt {
+            std::process::exit(0);
+        }
+        if body.moody {
+            return ERROR_SERVICE_CANNOT_ACCEPT_CTRL.0;
+        }
+        body.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     0
+}
+
+/// Starts a helper with the rights of this service in the session of the test,
+/// whose PID is in the name of the service.
+fn on_the_desktop(name: &str, worker: &str) -> Result<Handle> {
+    let test = name["TLT".len()..].split('-').next().unwrap().parse()?;
+    let session = session(test).context("the test is gone")?;
+    let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
+    let mut info = PROCESS_INFORMATION::default();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let command = format!("\"{worker}\" --ignored --exact tasks::tests::worker");
+    let mut command: Vec<u16> = command.encode_utf16().chain([0]).collect();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own)?;
+        let own = Handle(own);
+        let level = SecurityImpersonation;
+        DuplicateTokenEx(
+            own.0,
+            TOKEN_ALL_ACCESS,
+            None,
+            level,
+            TokenPrimary,
+            &mut token,
+        )?;
+        let token = Handle(token);
+        SetTokenInformation(token.0, TokenSessionId, (&raw const session).cast(), 4)?;
+        CreateProcessAsUserW(
+            Some(token.0),
+            None,
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            None,
+            &startup,
+            &mut info,
+        )?;
+    }
+    drop(Handle(info.hThread));
+    Ok(Handle(info.hProcess))
 }
 
 unsafe extern "system" fn service_main(_: u32, args: *mut PWSTR) {
     let name = unsafe { (*args).to_string() }.unwrap();
     let is = |kind: &str| name.ends_with(kind);
-    let stop: &'static std::sync::atomic::AtomicBool = Box::leak(Box::default());
-    let context = std::ptr::from_ref(stop).cast();
+    let body: &'static Body = Box::leak(Box::new(Body {
+        stop: Default::default(),
+        abrupt: is("abrupt"),
+        moody: is("moody"),
+    }));
+    let context = std::ptr::from_ref(body).cast();
     let handle = unsafe {
         RegisterServiceCtrlHandlerExW(&HSTRING::from(&name), Some(control), Some(context))
     };
@@ -710,23 +1102,27 @@ unsafe extern "system" fn service_main(_: u32, args: *mut PWSTR) {
         };
         unsafe { SetServiceStatus(handle, &status) }.unwrap();
     };
-    let mut child = is("parent").then(|| {
-        let exe = std::env::current_exe().unwrap();
-        let worker = exe
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(r"Other\worker.exe");
-        Command::new(worker)
-            .args(["--ignored", "--exact", "tasks::tests::worker"])
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .spawn()
-            .unwrap()
-    });
+    let exe = std::env::current_exe().unwrap();
+    let worker = exe
+        .parent()
+        .unwrap()
+        .with_file_name("Other")
+        .join("worker.exe");
+    let worker = worker.to_str().unwrap();
+    let mut desktop = is("desktop-parent").then(|| on_the_desktop(&name, worker).unwrap());
+    let kind = if is("closed-parent") {
+        "closed_worker"
+    } else {
+        "worker"
+    };
+    let mut child =
+        (is("parent") && desktop.is_none()).then(|| helper(worker, kind).spawn().unwrap());
+    if is("closed-parent") {
+        keep_everyone_out().unwrap();
+    }
     let accepts = if is("deaf") { 0 } else { SERVICE_ACCEPT_STOP };
     report(SERVICE_RUNNING, accepts);
-    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+    while !body.stop.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(50));
     }
     report(SERVICE_STOP_PENDING, 0);
@@ -738,6 +1134,9 @@ unsafe extern "system" fn service_main(_: u32, args: *mut PWSTR) {
     }
     if let Some(child) = child.as_mut().filter(|_| !is("orphan-parent")) {
         let _ = child.kill();
+    }
+    if let Some(h) = desktop.take() {
+        let _ = unsafe { TerminateProcess(h.0, 1) };
     }
     report(SERVICE_STOPPED, 0);
 }
