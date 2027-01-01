@@ -46,6 +46,16 @@ fn only_what_a_listed_program_started_belongs_to_it() {
         .map(|p| p.pid)
         .collect();
     assert_eq!(found, [10, 20, 30, 70]);
+    // What is shown as unknown is exactly what cannot be ended for this reason.
+    let policy = Snapshot {
+        paths: vec![list[0].path.clone(), list[8].path.clone()],
+        ..Default::default()
+    };
+    let groups = process::monitor(list.to_vec(), &Default::default(), &[]);
+    let owners = crate::owner::read(&groups, &policy, WINDOWS);
+    let mut known: Vec<_> = owners.keys().map(|(pid, _)| *pid).collect();
+    known.sort();
+    assert_eq!(known, found);
     // Two processes that name each other as parent, created at the same time.
     let mut circle = [row(7, 8, r"D:\a.exe", false), row(8, 7, r"D:\b.exe", false)];
     for p in &mut circle {

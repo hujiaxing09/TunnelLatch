@@ -80,7 +80,7 @@ fn within(path: &str, windows: &str) -> bool {
 }
 
 /// A program elsewhere can have the same name.
-fn core(path: &str, windows: &str) -> bool {
+pub fn core(path: &str, windows: &str) -> bool {
     within(path, windows) && CORE.contains(&lower(name(path)).as_str())
 }
 

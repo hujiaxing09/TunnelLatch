@@ -1,5 +1,5 @@
 use crate::{
-    package, process,
+    owner, package, process,
     tasks::{self, Target},
 };
 use anyhow::{Context, Result, ensure};
@@ -31,6 +31,7 @@ pub struct Report {
     pub unreadable: Vec<String>,
     /// Usage and rights of the processes in `groups`.
     pub details: tasks::Details,
+    pub owners: owner::Owners,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -144,6 +145,7 @@ impl Report {
             groups,
             unreadable,
             details: _,
+            owners,
         } = self;
         *installed != old.installed
             || *policy != old.policy
@@ -151,6 +153,7 @@ impl Report {
             || *adapters != old.adapters
             || *groups != old.groups
             || *unreadable != old.unreadable
+            || *owners != old.owners
     }
 
     /// Protected instances of a main program and its saved children.
@@ -210,16 +213,17 @@ impl Report {
                 report.groups.clone_from(&old.groups);
                 report.unreadable.clone_from(&old.unreadable);
                 report.details.clone_from(&old.details);
+                report.owners.clone_from(&old.owners);
                 report.policy = Some(snapshot);
                 return Ok(());
             }
             let trees = snapshot.trees();
             let listing = tasks::list(&snapshot);
-            let families = snapshot.families.clone();
-            report.policy = Some(snapshot);
+            let policy = report.policy.insert(snapshot);
             let listing = listing.context("进程列表读取失败，运行状态未知")?;
-            let groups = process::monitor(listing.rows, &families, &trees);
+            let groups = process::monitor(listing.rows, &policy.families, &trees);
             report.details = meter.read(&groups);
+            report.owners = owner::read(&groups, policy, &process::windows_root());
             report.groups = Some(groups);
             report.unreadable = listing.unreadable;
             Ok(())

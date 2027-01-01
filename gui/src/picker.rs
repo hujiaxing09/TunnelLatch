@@ -162,20 +162,20 @@ impl Panel {
         });
     }
 
-    pub(super) fn children_job(&self, root: &str, paths: &str) -> Result<Action, &'static str> {
+    pub(super) fn add_child(&mut self, root: &str, path: &str) {
         let Some(policy) = self.report.policy.as_ref() else {
-            return Err("服务未连接，请刷新后重试");
+            self.message("服务未连接，请刷新后重试".into(), true);
+            return;
         };
-        let Some(parent) = policy.roots().find(|p| tunnellatch::wfp::lower(p) == root) else {
-            return Err("主程序已移除，请刷新后重试");
-        };
-        Ok(Action::Batch(format!("add-children {parent}|{paths}")))
-    }
-
-    pub(super) fn add_children(&mut self, root: &str, paths: &str) {
-        match self.children_job(root, paths) {
-            Ok(job) => self.next = Some(job),
-            Err(e) => self.message(e.into(), true),
+        let parent = policy
+            .roots()
+            .find(|p| tunnellatch::wfp::lower(p) == root)
+            .cloned();
+        match parent {
+            Some(parent) => {
+                self.next = Some(Action::Batch(format!("add-children {parent}|{path}")))
+            }
+            None => self.message("主程序已移除，请刷新后重试".into(), true),
         }
     }
 

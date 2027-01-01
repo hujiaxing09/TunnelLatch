@@ -214,7 +214,8 @@ pub fn text(p: &Painter, pos: Pos2, s: impl ToString, size: f32, color: Color32)
 pub fn bold(p: &Painter, pos: Pos2, s: impl ToString, size: f32, color: Color32) {
     p.text(pos, Align2::LEFT_CENTER, s, family("bold", size), color);
 }
-pub fn line(p: &Painter, r: Rect, s: &str, size: f32, color: Color32, strong: bool) {
+/// Returns how much of the width it needed.
+pub fn line(p: &Painter, r: Rect, s: &str, size: f32, color: Color32, strong: bool) -> f32 {
     let mut job = egui::text::LayoutJob::simple_singleline(
         s.into(),
         family(if strong { "bold" } else { "" }, size),
@@ -224,7 +225,9 @@ pub fn line(p: &Painter, r: Rect, s: &str, size: f32, color: Color32, strong: bo
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let g = p.layout_job(job);
+    let width = g.size().x;
     p.galley(r.left_center() - vec2(0., g.size().y / 2.), g, color);
+    width
 }
 pub fn icon(p: &Painter, pos: Pos2, s: &str, size: f32, color: Color32) {
     p.text(pos, Align2::CENTER_CENTER, s, family("icons", size), color);

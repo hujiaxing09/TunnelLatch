@@ -2,6 +2,7 @@
 //! what they started. Every row is one process or one service.
 use super::*;
 use crate::{
+    owner::Owner,
     process::{Process, ProcessGroup, name},
     style::*,
     tasks::{Detail, Details, Target, key},
@@ -27,6 +28,11 @@ const MEMORY: f32 = 192.;
 const CPU: f32 = 266.;
 const NAME: f32 = 318.;
 const JOIN: f32 = 108.;
+/// A process below the main one has less room for its name than this if the
+/// window is narrow. Then its text takes three lines instead of two.
+const TIGHT: f32 = 230.;
+/// How long a group takes to open or close, in seconds.
+const FOLD: f32 = 0.15;
 
 /// Belongs to one process. Rows move when others appear or the order changes,
 /// a click or a key must not reach the wrong one.
@@ -144,13 +150,45 @@ pub fn target(p: &Process, details: &Details) -> Target {
     }
 }
 
+/// How much of a group is visible, 0 to 1. egui draws new frames only until it
+/// has the final value, and has it at once while motion is turned off.
+fn folding(ctx: &Context, root: &str, open: bool) -> f32 {
+    let motion = ctx.style().animation_time > 0.;
+    ctx.animate_bool_with_time_and_easing(
+        Id::new(("monitor-fold", root)),
+        open,
+        if motion { FOLD } else { 0. },
+        emath::easing::cubic_out,
+    )
+}
+
+/// The rows stay where they belong and appear from above, while those below
+/// make room. What is not visible yet is neither drawn nor clickable.
+fn unfold(ui: &mut Ui, rows: usize, height: f32, shown: f32, add: impl FnOnce(&mut Ui)) {
+    if shown == 1. {
+        return add(ui);
+    }
+    let gap = ui.spacing().item_spacing.y;
+    let top = ui.cursor().min;
+    let whole = vec2(ui.available_width(), rows as f32 * (height + gap) - gap);
+    let end = top.y + (whole.y + gap) * shown - gap;
+    let mut part = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(top, whole)));
+    let mut clip = ui.clip_rect();
+    // The lines to the children start at the edge of the row above.
+    clip.min.y = clip.min.y.max(top.y - gap);
+    clip.max.y = clip.max.y.min(end);
+    part.set_clip_rect(clip);
+    part.multiply_opacity(shown);
+    add(&mut part);
+    ui.advance_cursor_after_rect(Rect::from_min_max(top, pos2(top.x + whole.x, end)));
+}
+
 /// What the user asked for on one of the rows.
 enum Command {
     Toggle(String),
-    End(Target),
-    Details(Target),
+    End(Target, Option<Owner>),
+    Details(Target, Option<Owner>),
     Join(String, String),
-    JoinAll(String, Vec<String>),
     Locate(String),
 }
 
@@ -207,6 +245,7 @@ impl Panel {
         self.toolbar(ui, c, &groups);
         let query = lower(self.query.trim());
         let details = std::mem::take(&mut self.report.details);
+        let owners = std::mem::take(&mut self.report.owners);
         descending(&mut groups, self.sort, |g| {
             let (cpu, memory) = total(g, &details);
             (cpu.unwrap_or_default(), memory.unwrap_or_default())
@@ -217,6 +256,7 @@ impl Panel {
             0.
         };
         self.columns(ui, c, join);
+        let tight = ui.available_width() - 92. - NAME - join < TIGHT;
         let mut command = None;
         let mut found = false;
         for group in &groups {
@@ -235,31 +275,44 @@ impl Panel {
                 group,
                 p: &group.main,
                 detail: details.get(&key(&group.main)),
+                owner: owners.get(&key(&group.main)),
                 header: true,
                 open,
                 depth: 0,
                 last: false,
                 join,
+                tight,
             };
             // The same numbers that decide the order of the groups.
             let sum = (!group.others.is_empty()).then(|| total(group, &details));
             command = self.row(ui, c, &row, &details, sum).or(command);
-            if !open {
+            let shown = if query.is_empty() {
+                folding(ui.ctx(), &group.root, open)
+            } else {
+                1.
+            };
+            if shown == 0. {
                 continue;
             }
-            for (i, (p, depth)) in rows.iter().enumerate() {
-                let row = Row {
-                    p,
-                    detail: details.get(&key(p)),
-                    header: false,
-                    depth: *depth,
-                    last: i + 1 == rows.len(),
-                    ..row
-                };
-                command = self.row(ui, c, &row, &details, None).or(command);
-            }
+            let height = Row::height(false, tight);
+            unfold(ui, rows.len(), height, shown, |ui| {
+                for (i, (p, depth)) in rows.iter().enumerate() {
+                    let row = Row {
+                        p,
+                        detail: details.get(&key(p)),
+                        owner: owners.get(&key(p)),
+                        header: false,
+                        depth: *depth,
+                        last: i + 1 == rows.len(),
+                        ..row
+                    };
+                    let asked = self.row(ui, c, &row, &details, None);
+                    command = asked.or(command.take());
+                }
+            });
         }
         self.report.details = details;
+        self.report.owners = owners;
         if !found {
             let r = rect(ui, 90.);
             ui.painter().text(
@@ -275,14 +328,13 @@ impl Panel {
                 if !self.expanded.remove(&root) {
                     self.expanded.insert(root);
                 }
+                ui.ctx().request_repaint();
             }
-            Some(Command::End(target)) => self.dialog = Some(Dialog::End(target)),
-            Some(Command::Details(target)) => self.dialog = Some(Dialog::Process(target)),
-            Some(Command::Join(root, path)) => self.add_children(&root, &path),
-            Some(Command::JoinAll(root, paths)) => {
-                let paths: Vec<_> = paths.iter().map(String::as_str).collect();
-                self.dialog = Some(Dialog::Children(children::Children::new(&root, &paths)));
+            Some(Command::End(target, owner)) => self.dialog = Some(Dialog::End(target, owner)),
+            Some(Command::Details(target, owner)) => {
+                self.dialog = Some(Dialog::Process(target, owner));
             }
+            Some(Command::Join(root, path)) => self.add_child(&root, &path),
             Some(Command::Locate(path)) => self.next = Some(Action::Locate(path)),
             None => {}
         }
@@ -454,8 +506,14 @@ impl Panel {
         details: &Details,
         sum: Option<(Option<f32>, Option<u64>)>,
     ) -> Option<Command> {
-        let Row { group, p, join, .. } = *row;
-        let r = rect(ui, if row.header { 64. } else { 48. });
+        let Row {
+            group,
+            p,
+            owner,
+            join,
+            ..
+        } = *row;
+        let r = rect(ui, Row::height(row.header, row.tight));
         if !ui.is_rect_visible(r) {
             return None;
         }
@@ -470,7 +528,10 @@ impl Panel {
         let target = target(p, details);
         let service = target.service.as_ref();
         let refusal = match row.detail {
-            Some(detail) => detail.refusal.as_deref(),
+            Some(detail) => detail
+                .refusal
+                .as_deref()
+                .or(owner.is_none().then_some("归属未知，不能结束")),
             None => Some("尚未核对此进程，请刷新"),
         };
         let locked = if self.busy { Some(BUSY) } else { refusal };
@@ -485,7 +546,7 @@ impl Panel {
         } else if !foldable && response.clicked() && ui.input(|i| i.key_pressed(Key::Enter))
             || response.double_clicked() && !foldable
         {
-            command = Some(Command::Details(target.clone()));
+            command = Some(Command::Details(target.clone(), owner.cloned()));
         }
         let free = self.dialog.is_none() && self.picker.is_none();
         if free
@@ -493,7 +554,7 @@ impl Panel {
             && ui.input(|i| i.key_pressed(Key::Delete) || i.modifiers.alt && i.key_pressed(Key::E))
         {
             match locked {
-                None => command = Some(Command::End(target.clone())),
+                None => command = Some(Command::End(target.clone(), owner.cloned())),
                 Some(reason) => self.notice = Some((Instant::now(), reason.into())),
             }
         }
@@ -501,7 +562,7 @@ impl Panel {
             ui.set_min_width(150.);
             let end = ui.add_enabled(locked.is_none(), Button::new(format!("{verb}…")));
             if end.clicked() {
-                command = Some(Command::End(target.clone()));
+                command = Some(Command::End(target.clone(), owner.cloned()));
             }
             end.on_disabled_hover_text(locked.unwrap_or_default());
             if !p.protected {
@@ -512,7 +573,7 @@ impl Panel {
             }
             ui.separator();
             if ui.button("详细信息").clicked() {
-                command = Some(Command::Details(target.clone()));
+                command = Some(Command::Details(target.clone(), owner.cloned()));
             }
             if ui
                 .add_enabled(!self.busy, Button::new("打开文件位置"))
@@ -579,24 +640,43 @@ impl Panel {
         } else {
             name(&p.path).to_owned()
         };
-        line(
-            painter,
-            area.translate(vec2(0., -10.)),
-            &title,
-            if row.header { 15. } else { 13.5 },
-            c.fg,
-            true,
-        );
-        let mut second = service.map_or(String::new(), |s| format!("服务 {}  ·  ", s.title));
-        second.push_str(&format!("PID {}  ·  {}", p.pid, p.path));
-        line(
-            painter,
-            area.translate(vec2(0., 10.)),
-            &second,
-            12.,
-            if service.is_some() { c.blue } else { c.dim },
-            false,
-        );
+        let height = if row.header { 15. } else { 13.5 };
+        let tag = Owner::tag(owner);
+        let color_of_tag = if owner.is_some() { c.dim } else { c.amber };
+        let mut facts = format!("PID {}", p.pid);
+        match row.detail.map_or(&[][..], |d| &d.services) {
+            [] => {}
+            [one] => facts.push_str(&format!("  ·  服务 {}", one.title)),
+            [first, more @ ..] => {
+                let count = more.len() + 1;
+                facts.push_str(&format!("  ·  服务 {} 等 {count} 个", first.title));
+            }
+        }
+        let color_of_facts = if service.is_some() { c.blue } else { c.dim };
+        if row.tight {
+            let at = |y: f32| area.translate(vec2(0., y));
+            line(painter, at(-18.), &title, height, c.fg, true);
+            line(painter, at(1.), &facts, 12., color_of_facts, false);
+            line(painter, at(18.), &tag, 12., color_of_tag, false);
+        } else {
+            // The name gets what it needs, as long as the owner has some room.
+            let above = area.translate(vec2(0., -10.));
+            let small = FontId::proportional(12.);
+            let wanted = painter.layout_no_wrap(tag.clone(), small, c.dim).size().x + 1.;
+            let room = slot(above, 0., wanted.min(above.width() * 0.4) + 10.);
+            let used = line(painter, room, &title, height, c.fg, true);
+            line(
+                painter,
+                slot(above, used + 10., 0.),
+                &tag,
+                12.,
+                color_of_tag,
+                false,
+            );
+            facts.push_str(&format!("  ·  {}", p.path));
+            let below = area.translate(vec2(0., 10.));
+            line(painter, below, &facts, 12., color_of_facts, false);
+        }
         let (cpu, memory) = sum.unwrap_or_else(|| {
             let detail = row.detail;
             (detail.and_then(|d| d.cpu), detail.and_then(|d| d.memory))
@@ -613,29 +693,17 @@ impl Panel {
         view::marker(painter, end - vec2(STATUS + join, 0.), label.into(), color);
         response.on_hover_text(self.summary(row, sum.is_some()));
 
-        let paths = if row.header {
-            group.unlisted_paths()
-        } else {
-            Vec::new()
-        };
         let place = center(end - vec2(END + JOIN - 4., 0.), 102., 32.);
-        if !paths.is_empty() {
-            let hint = format!("查看并选择要加入的子程序\n\n{}", paths.join("\n"));
-            if button_with_id(
-                ui,
-                row_id(p, "join-all"),
-                place,
-                "一键加入保护",
-                "",
-                Kind::Soft,
-                !self.busy,
-            )
-            .on_hover_text(if self.busy { BUSY } else { &hint })
-            .clicked()
-            {
-                let paths = paths.iter().map(|path| (*path).to_owned()).collect();
-                command = Some(Command::JoinAll(group.root.clone(), paths));
-            }
+        let outside = if row.header { group.unlisted() } else { 0 };
+        if p.protected && outside > 0 {
+            // Otherwise a closed group would not tell.
+            ui.painter().text(
+                place.center(),
+                Align2::CENTER_CENTER,
+                format!("{outside} 个在范围外"),
+                FontId::proportional(12.),
+                c.amber,
+            );
         } else if !p.protected
             && button_with_id(
                 ui,
@@ -672,7 +740,7 @@ impl Panel {
         .on_hover_text(hint)
         .clicked()
         {
-            command = Some(Command::End(target));
+            command = Some(Command::End(target, owner.cloned()));
         }
         command
     }
@@ -680,6 +748,15 @@ impl Panel {
     fn summary(&self, row: &Row, sum: bool) -> String {
         let p = row.p;
         let mut text = p.path.clone();
+        for service in row.detail.iter().flat_map(|d| &d.services) {
+            text.push_str(&format!("\n服务 {}（{}）", service.title, service.name));
+        }
+        match row.owner {
+            Some(owner) => {
+                text.push_str(&format!("\n所属应用 {}\n{}", owner.app, owner.reason()));
+            }
+            None => text.push_str("\n归属未知"),
+        }
         if sum {
             text.push_str(&format!(
                 "\nCPU 和内存为整组合计，此进程自身  {}  ·  {}",
@@ -697,15 +774,38 @@ impl Panel {
         text
     }
 
-    pub(super) fn facts(&self, target: &Target) -> Vec<(&'static str, String)> {
+    /// What is shown before something is ended, and in the details.
+    pub(super) fn facts(
+        &self,
+        target: &Target,
+        owner: Option<&Owner>,
+    ) -> Vec<(&'static str, String)> {
         let p = &target.process;
         let detail = self.report.details.get(&key(p));
         let mut facts = vec![("程序", name(&p.path).to_owned())];
-        if let Some(service) = &target.service {
+        // Several can share one process. It cannot be ended then.
+        let services = match detail.map(|d| &d.services) {
+            Some(list) if list.len() > 1 => list.iter().collect(),
+            _ => Vec::from_iter(&target.service),
+        };
+        for service in services {
             facts.push(("服务", format!("{}（{}）", service.title, service.name)));
         }
         facts.push(("PID", p.pid.to_string()));
-        facts.push(("父进程", p.parent.to_string()));
+        let parent = self
+            .report
+            .groups
+            .iter()
+            .flatten()
+            .flat_map(|g| std::iter::once(&g.main).chain(&g.others))
+            .find(|a| a.pid == p.parent && a.created <= p.created);
+        facts.push((
+            "父进程",
+            parent.map_or_else(
+                || p.parent.to_string(),
+                |a| format!("{}（PID {}）", name(&a.path), a.pid),
+            ),
+        ));
         if let Some(session) = detail.and_then(|d| d.session) {
             facts.push((
                 "会话",
@@ -716,7 +816,15 @@ impl Panel {
                 },
             ));
         }
-        facts.push(("路径", p.path.clone()));
+        facts.push(("完整路径", p.path.clone()));
+        match owner {
+            Some(owner) => {
+                facts.push(("所属应用", name(&owner.app).to_owned()));
+                facts.push(("主程序", owner.app.clone()));
+                facts.push(("归属依据", owner.reason()));
+            }
+            None => facts.push(("所属应用", "归属未知".into())),
+        }
         facts
     }
 }
@@ -726,12 +834,25 @@ struct Row<'a> {
     group: &'a ProcessGroup,
     p: &'a Process,
     detail: Option<&'a Detail>,
+    owner: Option<&'a Owner>,
     /// The first row of the group. It stands for all while they are hidden.
     header: bool,
     open: bool,
     depth: u8,
     last: bool,
     join: f32,
+    tight: bool,
+}
+
+impl Row<'_> {
+    fn height(header: bool, tight: bool) -> f32 {
+        match (header, tight) {
+            (true, false) => 64.,
+            (true, true) => 78.,
+            (false, false) => 48.,
+            (false, true) => 64.,
+        }
+    }
 }
 
 #[cfg(test)]

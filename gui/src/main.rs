@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app_icon;
 mod batch;
-mod children;
 mod control;
 mod coverage;
 mod desktop;
@@ -9,6 +8,7 @@ mod dialogs;
 mod hero;
 mod loopback;
 mod monitor;
+mod owner;
 mod package;
 mod picker;
 mod process;
@@ -44,9 +44,8 @@ enum Dialog {
     Adapter,
     Source(Adapter),
     Confirm(String, String, Action),
-    End(tasks::Target),
-    Process(tasks::Target),
-    Children(children::Children),
+    End(tasks::Target, Option<owner::Owner>),
+    Process(tasks::Target, Option<owner::Owner>),
     Loopback(loopback::Edit),
     Coverage(coverage::Edit),
     Details(String),
