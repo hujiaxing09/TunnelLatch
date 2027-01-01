@@ -225,13 +225,12 @@ class TLBusy {
     # While the adapter is missing, the edge of every page flashes.
     Set-Protection disable
     $busy = Start-Process "$home_\TLBusy.exe" -PassThru -WindowStyle Hidden
-    Open-Page 177
-    Start-Sleep 6
+    # A console that comes to the front changes the picture as well.
+    function Test-Change([double] $least) { [TLDesktop]::Differ($script:before, [TLDesktop]::Look((Get-Main $ui))) -gt $least -and !(Get-Stranger) }
     foreach ($round in 1..3) {
-        $before = [TLDesktop]::Look((Get-Main $ui))
-        Check (Wait-For { [TLDesktop]::Differ($before, [TLDesktop]::Look((Get-Main $ui))) -gt 0 } 15) "round $round  the process page shows its usage"
+        Check (Test-Step { Open-Page 177; Start-Sleep 2; $script:before = [TLDesktop]::Look((Get-Main $ui)) } { Test-Change 0 }) "round $round  the process page shows its usage"
     }
-    Open-Page 281
+    Check (Test-Step { Open-Page 177; Start-Sleep 1; $script:before = [TLDesktop]::Look((Get-Main $ui)); Open-Page 281 } { Test-Change 0.02 }) 'another page opens'
     # Long enough for three updates. It may draw once for something else, such as
     # losing the focus to a console.
     Check-Idle 'another page' 12
