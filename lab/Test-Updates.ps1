@@ -30,6 +30,7 @@ function Ctl {
     if ($LASTEXITCODE) { throw "tlctl $args failed: $out" }
     $out
 }
+. "$PSScriptRoot\TestPackage.ps1"
 function Check([bool] $ok, [string] $what) {
     if ($ok) { Write-Host "  ok    $what" } else { Write-Host "  FAIL  $what"; $script:failed++ }
 }
@@ -38,6 +39,8 @@ function Place([string] $path) {
     Copy-Item -LiteralPath $probe -Destination $path
 }
 function Connects([string] $exe) {
+    # Windows links the alias of an updated package a moment later.
+    foreach ($i in 1..60) { if (Test-Path -LiteralPath $exe) { break }; Start-Sleep -Milliseconds 250 }
     # No stderr redirection, Windows PowerShell would turn it into an error.
     $p = New-Object Diagnostics.Process
     $p.StartInfo = New-Object Diagnostics.ProcessStartInfo $exe, "--tree-probe leaf tcp $target"
@@ -103,14 +106,6 @@ public static class TLFolders {
     }
 }
 '@
-$certs = @()
-# A package has to name the architecture of its programs.
-$pe = [IO.File]::ReadAllBytes($probe)
-$arch = switch ([BitConverter]::ToUInt16($pe, [BitConverter]::ToInt32($pe, 60) + 4)) {
-    0x8664 { 'x64' }
-    0xAA64 { 'arm64' }
-    default { throw "Unexpected architecture $_" }
-}
 try {
     Write-Host 'Service with an adapter that is not present, so nothing gets a permit'
     & "$home_\tlctl.exe" check-clean
@@ -274,43 +269,7 @@ kind = 53
     Check ($count -eq 4) "boot-time policy holds the folder ($count of 4 layers)"
     Start-Service TunnelLatch
 
-    $kit = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
-        Sort-Object FullName | Select-Object -Last 1 | ForEach-Object DirectoryName
-    if (!$kit) { throw 'The Windows SDK is required for the MSIX part.' }
     Write-Host 'MSIX package'
-    function New-Package([string] $name, [string] $publisher, [int] $version, [string] $alias) {
-        $cert = $certs | Where-Object Subject -eq $publisher
-        if (!$cert) {
-            $cert = New-SelfSignedCertificate -Type Custom -Subject $publisher -KeyUsage DigitalSignature `
-                -CertStoreLocation Cert:\LocalMachine\My -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
-            $script:certs += $cert
-            Export-Certificate -Cert $cert -FilePath "$work\test.cer" | Out-Null
-            Import-Certificate "$work\test.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
-        }
-        $source = "$work\$alias$version"
-        Place "$source\main.exe"
-        Place "$source\child\tlprobe.exe"
-        [IO.File]::WriteAllBytes("$source\logo.png", [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='))
-        [IO.File]::WriteAllText("$source\AppxManifest.xml", @"
-<?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap uap3 desktop rescap">
-  <Identity Name="$name" Publisher="$publisher" Version="$version.0.0.0" ProcessorArchitecture="$arch"/>
-  <Properties><DisplayName>TunnelLatch update test</DisplayName><PublisherDisplayName>TunnelLatch</PublisherDisplayName><Logo>logo.png</Logo></Properties>
-  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
-  <Resources><Resource Language="en-us"/></Resources>
-  <Applications><Application Id="App" Executable="main.exe" EntryPoint="Windows.FullTrustApplication">
-    <uap:VisualElements DisplayName="TunnelLatch update test" Description="Test" BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png"/>
-    <Extensions><uap3:Extension Category="windows.appExecutionAlias" Executable="main.exe" EntryPoint="Windows.FullTrustApplication"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="$alias.exe"/></uap3:AppExecutionAlias></uap3:Extension></Extensions>
-  </Application></Applications>
-  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
-</Package>
-"@)
-        $log = & "$kit\makeappx.exe" pack /o /d $source /p "$source.msix"
-        if ($LASTEXITCODE) { throw "makeappx failed: $log" }
-        $log = & "$kit\signtool.exe" sign /fd SHA256 /sm /s My /sha1 $cert.Thumbprint "$source.msix"
-        if ($LASTEXITCODE) { throw "signtool failed: $log" }
-        "$source.msix"
-    }
     $name = 'TunnelLatch.UpdateTest'
     $publisher = 'CN=TunnelLatch update test'
     $apps = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
@@ -322,24 +281,49 @@ kind = 53
     Check ((Ctl scopes "$($package.InstallLocation)\main.exe").Contains("`"$scope`"")) 'all package versions are recommended'
     $null = Ctl cover $scope "$($package.InstallLocation)\main.exe"
     Expect $alias blocked 'package version 1'
-    Add-AppxPackage (New-Package $name $publisher 2 tlupdate)
+    $rule = "$($package.InstallLocation)\main.exe"
+    Launch $rule $rule -Scope $scope -What 'starts package version 1 by its registered ID'
+    Launch $rule -Refused 'permit' -What 'starts nothing without a permit'
+    Update-Package (New-Package $name $publisher 2 tlupdate)
     $new = Get-AppxPackage $name
     Check ($new.InstallLocation -ne $package.InstallLocation) 'the update moved the package'
     $package = $new
     Expect $alias blocked 'first connection of package version 2'
+    Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'the rule of version 1 starts version 2'
+    Launch $rule -Refused scope -Scope '-' -What 'a rule for the old file only'
+    # The update finishes after every check and before the start.
+    $next = New-Package $name $publisher 3 tlupdate
+    $exact = "$($package.InstallLocation)\main.exe"
+    Launch $exact -Refused scope -Scope '-' -Update $next -What 'a rule for the current file only, with an update coming'
+    Check ((Get-AppxPackage $name).PackageFullName -eq $package.PackageFullName) 'nothing was done for that rule'
+    $later = $exact -replace '_2\.0\.0\.0_', '_3.0.0.0_'
+    Launch $rule $later -Scope $scope -Update $next -What 'the rule for all versions, updated right before the start'
+    $package = Get-AppxPackage $name
+    Check ("$($package.InstallLocation)\main.exe" -eq $later -and $later -ne $exact) 'version 3 was installed meanwhile'
+    Expect $alias blocked 'version 3, which came after the checks,'
     Add-AppxPackage (New-Package "${name}2" $publisher 1 tlsimilar)
     Expect "$apps\tlsimilar.exe" open 'package whose name only starts the same'
     # The user can have one package per name and publisher, so this one coexists.
     Add-AppxPackage (New-Package $name 'CN=Another publisher' 1 tlother)
     Expect "$apps\tlother.exe" blocked 'same package name of another publisher (known scope)'
+    # Its publisher makes it another application, although one rule covers both.
+    Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'the same package name of another publisher changes nothing'
     Restart-Service TunnelLatch
     Expect $alias blocked 'package after a service restart'
     Write-Host (Ctl status)
+    Update-Package (New-Package $name $publisher 4 tlupdate -Twin)
+    $package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
+    Launch $rule -Refused 'entries' -Scope $scope -What 'two entries with the same program'
+    Update-Package (New-Package $name $publisher 5 tlupdate)
+    $package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
+    Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'version 5 has one entry again'
 
     Write-Host 'Removing the protection'
     $null = Ctl disable
     Expect $alias open 'package'
     Expect "$app\app-2.0\Editor.exe" open 'EXE'
+    Remove-AppxPackage $package.PackageFullName
+    Launch $rule -Refused 'missing' -Scope $scope -What 'removed package'
 } finally {
     if ($downloads) { [TLFolders]::Set($downloads) }
     foreach ($p in @($old, $imitation) + @($cases | ForEach-Object { $_.Old; $_.Twin })) { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }
@@ -349,10 +333,7 @@ kind = 53
         & "$env:SystemRoot\System32\sc.exe" delete TunnelLatch | Out-Null
     }
     $listener.Stop()
-    if ($package) { Get-AppxPackage "TunnelLatch.UpdateTest*" | Remove-AppxPackage }
-    foreach ($cert in $certs) {
-        foreach ($store in 'My', 'TrustedPeople') { Remove-Item "Cert:\LocalMachine\$store\$($cert.Thumbprint)" }
-    }
+    Remove-TestPackages
     Remove-Item -Recurse -Force -LiteralPath $work
     Remove-Item -Recurse -Force -LiteralPath $home_
 }

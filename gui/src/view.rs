@@ -688,7 +688,7 @@ impl Panel {
                 _ => c.line,
             };
             edge(ui.painter(), r, state);
-            p_marker(ui.painter(), right - vec2(338., 0.), label, color);
+            marker(ui.painter(), right - vec2(338., 0.), label, color);
             if running == Running::Unknown {
                 ui.interact(
                     center(right - vec2(300., 0.), 84., 28.),
@@ -756,7 +756,7 @@ impl Panel {
             {
                 loopback = Some(path.clone());
             }
-            let package = scope.is_some_and(|s| scope::package(path).as_deref() == Some(s));
+            let one_version = package::is(path) && !package::follows_updates(path, s);
             if button_with_id(
                 ui,
                 protection_id(path, "launch"),
@@ -764,10 +764,10 @@ impl Panel {
                 "启动",
                 "\u{E768}",
                 Kind::Soft,
-                active && live && !waiting && !unconfirmed && !package,
+                active && live && !waiting && !unconfirmed && !one_version,
             )
             .on_hover_text(match status {
-                _ if package => "MSIX 应用由系统启动，请从开始菜单打开".into(),
+                _ if one_version => package::ONE_VERSION.into(),
                 _ if !live => locked.unwrap_or_default().to_owned(),
                 _ if unconfirmed => format!("暂不能启动\n{}", s.identity_issue),
                 _ if waiting => format!(
@@ -907,250 +907,6 @@ impl Panel {
         self.picker = Some(picker::Picker::open());
     }
 
-    fn processes(&mut self, ui: &mut Ui, c: Colors) {
-        let r = rect(ui, 43.);
-        let msg = if self.report.policy.is_none() {
-            "服务未连接，无法核对程序列表"
-        } else if !self.report.error.is_empty() {
-            &self.report.error
-        } else {
-            "范围外的 EXE 即使所选网卡在线也可能直连。加入后请重启相关应用和子程序，无需重复加入。"
-        };
-        line(ui.painter(), r, msg, 14., c.dim, false);
-        let known = self.report.groups.is_some();
-        let groups = self.report.groups.as_deref().unwrap_or_default();
-        if !self.report.unreadable.is_empty() {
-            let r = rect(ui, 24.);
-            let msg = format!(
-                "以下程序有实例无法读取或确认，运行状态未知  {}",
-                self.report.unreadable.join("  ")
-            );
-            line(ui.painter(), r, &msg, 13., c.amber, false);
-        }
-        if groups.is_empty() {
-            let r = rect(ui, 182.);
-            panel(ui.painter(), r, c);
-            ui.painter().text(
-                r.center() - vec2(0., 22.),
-                Align2::CENTER_CENTER,
-                if known {
-                    "暂未发现匹配的进程"
-                } else {
-                    "运行状态未知，未能读取进程列表"
-                },
-                FontId::proportional(16.),
-                if known { c.dim } else { c.amber },
-            );
-            if button(
-                ui,
-                center(r.center() + vec2(0., 27.), 128., 36.),
-                "返回保护中心",
-                "",
-                Kind::Soft,
-                true,
-            )
-            .clicked()
-            {
-                self.page = Page::Home;
-            }
-        }
-        for group in groups {
-            let key = group.root.clone();
-            let mut open = self.expanded.contains(&key);
-            let paths = group.unlisted_paths();
-            for (index, proc) in std::iter::once(&group.main)
-                .chain(&group.others)
-                .enumerate()
-            {
-                let main = index == 0;
-                if !main && !open {
-                    break;
-                }
-                let r = rect(ui, if main { 76. } else { 56. });
-                if !ui.is_rect_visible(r) {
-                    continue;
-                }
-                let expandable = main && !group.others.is_empty();
-                let bulk = main && !paths.is_empty();
-                let extra = if bulk { 106. } else { 0. };
-                let row = ui.interact(
-                    slot(r, 0., 106. + extra),
-                    ui.id().with((proc.pid, proc.created)),
-                    if expandable {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                );
-                let hovered = expandable && (row.hovered() || row.has_focus());
-                if expandable && row.clicked() {
-                    open = !open;
-                    if open {
-                        self.expanded.insert(key.clone());
-                    } else {
-                        self.expanded.remove(&key);
-                    }
-                }
-                if expandable {
-                    row.on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!(
-                            "{}其他实例和子进程\n{}\n父进程  {}",
-                            if open { "收起" } else { "展开" },
-                            proc.path,
-                            proc.parent
-                        ));
-                } else {
-                    row.on_hover_text(format!("{}\n父进程  {}", proc.path, proc.parent));
-                }
-                let p = ui.painter();
-                let left = r.left_center();
-                let end = r.right_center();
-                let area = slot(r, if main { 92. } else { 108. }, 298. + extra);
-                if main {
-                    panel(p, r, c);
-                    if hovered {
-                        p.rect_stroke(r, 13, (1., c.blue), StrokeKind::Inside);
-                    }
-                    if expandable {
-                        icon(
-                            p,
-                            left + vec2(20., 0.),
-                            if open { "\u{E70D}" } else { "\u{E76C}" },
-                            14.,
-                            c.blue,
-                        );
-                    }
-                    tile(&mut self.icons, p, left + vec2(58., 0.), &proc.path, 38.);
-                } else {
-                    let x = left.x + 20.;
-                    p.vline(
-                        x,
-                        r.top() - 8.0..=if index == group.others.len() {
-                            left.y
-                        } else {
-                            r.bottom()
-                        },
-                        (1.5, c.line),
-                    );
-                    p.hline(x..=x + 34., left.y, (1.5, c.line));
-                    p.rect_filled(slot(r, 54., 0.), 10, c.card);
-                    tile(&mut self.icons, p, left + vec2(81., 0.), &proc.path, 28.);
-                }
-                line(
-                    p,
-                    area.translate(vec2(0., -11.)),
-                    name(&proc.path),
-                    if main { 15. } else { 13.5 },
-                    c.fg,
-                    true,
-                );
-                line(
-                    p,
-                    area.translate(vec2(0., 11.)),
-                    &proc.path,
-                    12.,
-                    c.dim,
-                    false,
-                );
-                text(
-                    p,
-                    end - vec2(283. + extra, 11.),
-                    format!("PID  {}", proc.pid),
-                    13.,
-                    c.fg,
-                );
-                let detail = if main {
-                    format!("共 {} 个进程", group.others.len() + 1)
-                } else {
-                    format!("父进程  {}", proc.parent)
-                };
-                text(p, end - vec2(283. + extra, -11.), detail, 12., c.dim);
-                let (label, color) = if !proc.protected {
-                    ("范围外", c.amber)
-                } else if self
-                    .report
-                    .policy
-                    .as_ref()
-                    .is_some_and(|s| s.waiting_for(&proc.path))
-                {
-                    ("待退出", c.amber)
-                } else if self
-                    .report
-                    .policy
-                    .as_ref()
-                    .is_some_and(|s| s.is_unconfirmed(&proc.path))
-                {
-                    ("已阻断", c.red)
-                } else {
-                    match self.report.status() {
-                        Status::Active => ("已授权", c.green),
-                        Status::Blocked => ("已阻断", c.red),
-                        _ => ("未保护", c.dim),
-                    }
-                };
-                if main {
-                    edge(p, r, color);
-                }
-                p_marker(
-                    p,
-                    end - vec2(175. + extra, if bulk { 11. } else { 0. }),
-                    label.into(),
-                    color,
-                );
-                if bulk {
-                    text(
-                        p,
-                        end - vec2(175. + extra, -11.),
-                        format!("{} 项范围外", paths.len()),
-                        12.,
-                        c.amber,
-                    );
-                    if button(
-                        ui,
-                        center(end - vec2(161., 0.), 102., 33.),
-                        "一键加入保护",
-                        "",
-                        Kind::Soft,
-                        !self.busy,
-                    )
-                    .on_hover_text(if self.busy {
-                        BUSY.into()
-                    } else {
-                        format!("查看并选择要加入的子程序\n\n{}", paths.join("\n"))
-                    })
-                    .clicked()
-                    {
-                        self.dialog = Some(Dialog::Children(children::Children::new(&key, &paths)));
-                        return;
-                    }
-                }
-                let b = center(end - vec2(60., 0.), 84., 33.);
-                if proc.protected {
-                    if button(ui, b, "结束", "", Kind::Ghost, !self.busy)
-                        .on_hover_text(if self.busy {
-                            BUSY.into()
-                        } else {
-                            format!("仅结束 PID {}", proc.pid)
-                        })
-                        .clicked()
-                    {
-                        self.dialog = Some(Dialog::End(proc.clone()));
-                    }
-                } else if button(ui, b, "加入保护", "", Kind::Soft, !self.busy)
-                    .on_hover_text(if self.busy {
-                        BUSY
-                    } else {
-                        "加入主程序组，对此 EXE 路径的所有实例生效"
-                    })
-                    .clicked()
-                {
-                    let path = proc.path.clone();
-                    self.add_children(&key, &path);
-                    return;
-                }
-            }
-        }
-    }
     fn events(&mut self, ui: &mut Ui, c: Colors) {
         let r = rect(ui, 43.);
         text(
@@ -1339,7 +1095,7 @@ pub(super) fn notice(ctx: &Context, message: &str) -> Rect {
     r
 }
 
-fn p_marker(p: &Painter, pos: Pos2, label: String, color: Color32) {
+pub(super) fn marker(p: &Painter, pos: Pos2, label: String, color: Color32) {
     p.circle_filled(pos, 3.5, color);
     text(p, pos + vec2(10., 0.), label, 13., color);
 }

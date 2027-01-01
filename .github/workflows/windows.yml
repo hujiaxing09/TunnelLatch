@@ -43,7 +43,14 @@ jobs:
           .\lab\Start-Wsl.ps1 -Disposable
           'TL_TEST_VM=1' | Add-Content $env:GITHUB_ENV
       - name: Integration tests with administrator rights
-        run: cargo test --locked --lib -- --ignored --nocapture elevated_
+        run: |
+          cargo test --locked --lib -- --ignored --nocapture elevated_
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --locked -p tunnellatch-gui -- --ignored --nocapture elevated_
+      - name: Real services and their processes
+        env:
+          TL_TEST_SERVICES: '1'
+        run: cargo test --locked -p tunnellatch-gui -- --ignored --nocapture isolated_services
       - name: Rules and rollback in BFE
         env:
           TL_TEST_DENY_ONLY: '1'
@@ -59,6 +66,8 @@ jobs:
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
           .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable -WithVirtualMachine:([bool] $env:TL_TEST_VM)
+      - name: Window and tray icon of the interface
+        run: .\lab\Test-Window.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
   # Downloads Wintun, which no other check needs. Its adapter has no network
   # behind it and answers by itself.
   tunnel:

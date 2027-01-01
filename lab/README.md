@@ -60,12 +60,22 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 .\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
 ```
 
+脚本还用启动按钮的代码打开测试包，核对新进程的版本、包身份和所属用户，因此需要登录的桌面和资源管理器。共用的函数在 `TestPackage.ps1`。
+
 在支持 WSL 2 的测试机上，先运行 `.\lab\Start-Wsl.ps1 -Disposable` 启动一个小型虚拟机，再给上面的命令加上 `-WithVirtualMachine`，检查 `vmmemWSL` 不会延长等待。`.\lab\Test-StandardUser.ps1 -Disposable` 创建一个临时的标准用户，并以其身份运行全部单元测试。
 
 `Test-Tunnel.ps1` 用真实的 TUN 网卡检查授权何时签发。它下载 [Wintun](https://www.wintun.net/) 并核对校验和，由 `tun.py` 创建网卡并自行应答 TCP 连接，不转发任何流量。目标地址经 TUN 和物理网卡都能连通，按连接的本机地址区分走了哪条路。旧实例仍在运行时，新版本和旧实例都应被阻断，退出后经 TUN 连通。断开网卡、撤掉路由或停止服务时，未保护的对照程序走物理网卡，受保护的程序应始终被阻断。需要 Python 3.11+，同样只能在一次性的测试机上运行。
 
 ```powershell
 .\lab\Test-Tunnel.ps1 -Binaries target\debug -Disposable
+```
+
+获得授权后，脚本从启动按钮的代码打开普通程序和 MSIX 测试包，更新后再次打开，并确认经 TUN 联网。这部分同样需要 Windows SDK 和登录的桌面。
+
+`Test-Window.ps1` 检查桌面界面的窗口和托盘，步骤见[验证清单](../TEST_REPORT.md)。它会移动鼠标并点击屏幕，运行期间不要操作电脑。公用的函数在 `Desktop.ps1`。
+
+```powershell
+.\lab\Test-Window.ps1 -Binaries target\debug -Disposable
 ```
 
 以下测试另外检查授权只在指定网卡上生效。`TL_TEST_TARGET` 须为可经默认路由访问的 IPv4 服务器，同时提供该 TCP 端口和 UDP 53 端口的 DNS 服务。

@@ -1,4 +1,7 @@
-use crate::process::{self, Process};
+use crate::{
+    package, process,
+    tasks::{self, Target},
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::Context as Gui;
 use std::{
@@ -27,6 +30,8 @@ pub struct Report {
     /// None means the process list could not be read, not that it is empty.
     pub groups: Option<Vec<process::ProcessGroup>>,
     pub unreadable: Vec<String>,
+    /// Usage and rights of the processes in `groups`.
+    pub details: tasks::Details,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -163,7 +168,7 @@ impl Report {
         self.error.push_str(&error);
     }
 
-    fn read(cached: Option<&Self>) -> Self {
+    fn read(cached: Option<&Self>, meter: &mut tasks::Meter) -> Self {
         let mut report = Self::default();
         let result = (|| -> Result<()> {
             report.installed = pipe::service_status()?.is_some();
@@ -185,6 +190,7 @@ impl Report {
             {
                 report.groups.clone_from(&old.groups);
                 report.unreadable.clone_from(&old.unreadable);
+                report.details.clone_from(&old.details);
                 report.policy = Some(snapshot);
                 return Ok(());
             }
@@ -193,7 +199,9 @@ impl Report {
             let families = snapshot.families.clone();
             report.policy = Some(snapshot);
             let listing = listing.context("进程列表读取失败，运行状态未知")?;
-            report.groups = Some(process::monitor(listing.rows, &families, &trees));
+            let groups = process::monitor(listing.rows, &families, &trees);
+            report.details = meter.read(&groups);
+            report.groups = Some(groups);
             report.unreadable = listing.unreadable;
             Ok(())
         })();
@@ -213,7 +221,11 @@ pub enum Action {
     Edit(String),
     Batch(String),
     Launch(String),
-    End(Process),
+    End(Target),
+    /// Show a file in its folder.
+    Locate(String),
+    /// The result of an action that ran beside the others.
+    Done(Result<String, String>),
     Refresh,
     Network,
 }
@@ -223,6 +235,7 @@ impl Action {
     pub fn verb(&self) -> &'static str {
         let command = match self {
             Self::Edit(command) => command.split(' ').next().unwrap_or_default(),
+            Self::End(target) if target.service.is_some() => "stop",
             Self::End(_) => "end",
             _ => "",
         };
@@ -233,6 +246,7 @@ impl Action {
             "loopback" => "保存",
             "disable" => "停用保护",
             "end" => "结束进程",
+            "stop" => "停止服务",
             _ => "确认",
         }
     }
@@ -260,20 +274,23 @@ impl Action {
             Self::Launch(path) => {
                 let state = pipe::request(&format!("prepare {path}"))?;
                 let state: Snapshot = toml::from_str(&state)?;
-                let image = current_image(&state, path)?;
-                process::launch(&image).context("资源管理器未能启动程序")?;
+                if package::is(path) {
+                    package::launch(path, &state)?;
+                } else {
+                    let image = current_image(&state, path)?;
+                    process::launch(&image).context("资源管理器未能启动程序")?;
+                }
                 Ok(format!("已请求启动 {}", process::name(path)))
             }
-            Self::End(p) => {
+            Self::End(target) => {
                 let now: Snapshot = toml::from_str(&pipe::request("snapshot")?)?;
-                ensure!(now.contains(&p.path), "该程序已不在保护列表");
-                process::terminate(p)?;
-                Ok(format!(
-                    "已请求结束 {} · PID {}",
-                    process::name(&p.path),
-                    p.pid
-                ))
+                tasks::end(target, &now)
             }
+            Self::Locate(path) => {
+                process::locate(path).context("无法打开文件位置")?;
+                Ok(String::new())
+            }
+            Self::Done(result) => result.clone().map_err(anyhow::Error::msg),
             Self::Refresh | Self::Network => Ok(String::new()),
         }
     }
@@ -311,6 +328,7 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
     let (commands, jobs) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let wake = commands.clone();
+    let back = commands.clone();
     thread::spawn(move || {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let pending = Arc::new(AtomicBool::new(false));
@@ -318,6 +336,7 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
         let _watch = network::Watch::start(move || network_changed(&flag, &wake));
         let mut previous = None;
         let mut next_full = Instant::now();
+        let mut meter = tasks::Meter::default();
         loop {
             let mut job = jobs.recv_timeout(next_full.saturating_duration_since(Instant::now()));
             if matches!(job, Ok(Action::Network)) {
@@ -327,16 +346,26 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
                 pending.store(false, Ordering::Relaxed);
             }
             let reply = match job {
+                // A service can take a while to stop. The status has to stay
+                // current meanwhile, so the answer comes as another job.
+                Ok(action @ Action::End(_)) => {
+                    let back = back.clone();
+                    thread::spawn(move || {
+                        let result = action.apply().map_err(|e| format!("{e:#}"));
+                        let _ = back.send(Action::Done(result));
+                    });
+                    None
+                }
                 Ok(action) => Some(action.apply()),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let report = if reply.is_some() || Instant::now() >= next_full {
-                let report = Report::read(None);
+                let report = Report::read(None, &mut meter);
                 next_full = Instant::now() + Duration::from_secs(4);
                 report
             } else {
-                Report::read(previous.as_ref())
+                Report::read(previous.as_ref(), &mut meter)
             };
             if reply.is_some() || previous.as_ref() != Some(&report) {
                 previous = Some(report.clone());
@@ -401,6 +430,79 @@ mod tests {
         std::fs::write(&old, "").unwrap();
         assert_eq!(current_image(&state, &old).unwrap(), old);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Lab scripts say what to start, and what has to run then or why not.
+    #[test]
+    #[ignore = "disposable Windows desktop only, see lab/TestPackage.ps1"]
+    fn isolated_launch_like_the_button() -> Result<()> {
+        let get = |name: &str| std::env::var(name).unwrap_or_default();
+        let path = get("TL_TEST_LAUNCH");
+        ensure!(!path.is_empty(), "test not enabled");
+        let (starts, refused, scope) = (
+            get("TL_TEST_STARTS"),
+            get("TL_TEST_REFUSED"),
+            get("TL_TEST_SCOPE"),
+        );
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        let scope = scope.trim_end_matches('*');
+        let result = if scope.is_empty() {
+            Action::Launch(path.clone()).apply()
+        } else {
+            let state = Snapshot {
+                paths: vec![path.clone()],
+                scopes: vec![scope.trim_matches('-').into()],
+                ..Default::default()
+            };
+            // An update that finishes after the last check.
+            let update = get("TL_TEST_UPDATE");
+            let install = || {
+                if !update.is_empty() {
+                    let command = format!("Add-AppxPackage -ForceApplicationShutdown '{update}'");
+                    let done = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-Command", &command])
+                        .status();
+                    assert!(done.unwrap().success(), "the update was not installed");
+                }
+            };
+            package::launch_after(&path, &state, install).map(|()| String::new())
+        };
+        println!("{result:?}");
+        if !refused.is_empty() {
+            let e = format!("{:#}", result.err().context("it was started")?);
+            let reason = match refused.as_str() {
+                "permit" => "未获得该程序的联网授权",
+                "waiting" => "旧实例",
+                "scope" => "只保护当前版本",
+                "entries" => "多个入口",
+                "missing" => "没有安装此应用包",
+                _ => anyhow::bail!("unknown reason {refused}"),
+            };
+            ensure!(e.contains(reason), "another reason");
+            ensure!(!package::is(&path) || scope.is_empty() || e.contains("开始菜单"));
+            return Ok(());
+        }
+        result?;
+        for _ in 0..100 {
+            thread::sleep(Duration::from_millis(100));
+            let rows = process::list(std::slice::from_ref(&starts), &[])?.rows;
+            if let Some(p) = rows.into_iter().find(|p| p.protected) {
+                let identity = package::identity(p.pid);
+                println!("{p:?} {identity:?}");
+                ensure!(package::same_user_as_the_desktop(p.pid)?);
+                let state = Snapshot {
+                    paths: vec![starts.clone()],
+                    ..Default::default()
+                };
+                let target = Target {
+                    process: p,
+                    service: None,
+                };
+                println!("{}", tasks::end(&target, &state)?);
+                ensure!(identity.is_some() == package::is(&path), "package identity");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("{starts} is not running")
     }
     #[test]
     fn unreadable_processes_are_never_reported_as_stopped() {

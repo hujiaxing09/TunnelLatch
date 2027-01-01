@@ -2,8 +2,10 @@
 #Requires -RunAsAdministrator
 <#
 Checks with a real TUN adapter that a program gets its permit only after every
-old instance has exited, and never uses another adapter meanwhile. Downloads
-Wintun, creates the adapter, a service and WFP rules, and removes them again.
+old instance has exited, and never uses another adapter meanwhile. Also starts
+programs and an MSIX package with the code of the launch button. Downloads
+Wintun, creates the adapter, a service, WFP rules, a trusted test certificate
+and the package, and removes them again.
 Needs Python 3.11 and a target that also answers without the tunnel. Disposable
 machines only.
 #>
@@ -38,6 +40,7 @@ function Ctl {
     if ($LASTEXITCODE) { throw "tlctl $args failed: $out" }
     $out
 }
+. "$PSScriptRoot\TestPackage.ps1"
 function Check([bool] $ok, [string] $what) {
     if ($ok) { Write-Host "  ok    $what" } else { Write-Host "  FAIL  $what"; $script:failed++ }
 }
@@ -217,6 +220,35 @@ try {
     foreach ($case in $cases) { $case.Old.Kill(); $case.Old.WaitForExit() }
     Wait-Tunnel $cases.Main 'permit once the old instances have exited'
 
+    Write-Host 'Launch button'
+    Launch $plain $plain -What 'an ordinary program'
+    $versions = "$work\Versions"
+    Place "$versions\app-1.0\Tool.exe"
+    $null = Ctl cover "$versions\*" "$versions\app-1.0\Tool.exe"
+    Place "$versions\app-2.0\Tool.exe"
+    Remove-Item -Recurse "$versions\app-1.0"
+    Launch "$versions\app-1.0\Tool.exe" "$versions\app-2.0\Tool.exe" -What 'an ordinary program after an update'
+    $name = 'TunnelLatch.UpdateTest'
+    $publisher = 'CN=TunnelLatch update test'
+    $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\tlupdate.exe"
+    Add-AppxPackage (New-Package $name $publisher 1 tlupdate)
+    $rule = "$((Get-AppxPackage $name).InstallLocation)\main.exe"
+    $old = Start-Idle $alias
+    $null = Ctl cover "$(Split-Path (Split-Path $rule))\${name}_*" $rule
+    Launch $rule -Refused waiting -What 'a package with an old instance'
+    $old.Kill()
+    $old.WaitForExit()
+    Wait-Tunnel $alias 'package version 1 gets its permit'
+    Launch $rule $rule -What 'package version 1'
+    Update-Package (New-Package $name $publisher 2 tlupdate)
+    $new = "$((Get-AppxPackage $name).InstallLocation)\main.exe"
+    Check ($new -ne $rule) 'the update moved the package'
+    Launch $rule $new -What 'package version 2 by the rule of version 1'
+    Expect $alias tunnel 'package version 2'
+    $env:TL_TEST_SERVICES = '1'
+    cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture tasks::tests::isolated_own_service_cannot_be_stopped | Out-Host
+    Check ($LASTEXITCODE -eq 0) 'the interface refuses to stop its own service'
+
     Write-Host 'Without the tunnel'
     foreach ($i in 1..3) {
         $tunnel.Kill()
@@ -255,6 +287,7 @@ try {
         & "$env:SystemRoot\System32\sc.exe" delete TunnelLatch | Out-Null
     }
     if ($tunnel -and !$tunnel.HasExited) { $tunnel.Kill(); $tunnel.WaitForExit() }
+    Remove-TestPackages
     Start-Sleep 1
     Remove-Item -Recurse -Force -LiteralPath $home_, $work -ErrorAction Continue
 }

@@ -11,7 +11,7 @@ use windows::{
         Foundation::*,
         System::{
             Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime,
-            TaskScheduler::*, Threading::*, Variant::VARIANT,
+            TaskScheduler::*, Threading::*, Time::*, Variant::VARIANT,
         },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -22,15 +22,20 @@ use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 const GUID_TRAY: u128 = 0x94cb19d6_9534_47da_845d_08f62ab77c90;
 const PREFS: &str = r"Software\TunnelLatch";
 
+pub fn handle(of: &impl wgpu::rwh::HasWindowHandle) -> Option<isize> {
+    match of.window_handle().ok()?.as_raw() {
+        wgpu::rwh::RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
 /// Losing keyboard focus doesn't hide a window on a second monitor. Sample
 /// the status area and the lower edge before keeping an inactive window busy.
 pub fn exposed(frame: &eframe::Frame, ctx: &egui::Context) -> bool {
-    use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-    let Some(RawWindowHandle::Win32(handle)) = frame.window_handle().ok().map(|h| h.as_raw())
-    else {
+    let Some(window) = handle(frame) else {
         return false;
     };
-    let hwnd = HWND(handle.hwnd.get() as _);
+    let hwnd = HWND(window as _);
     let mut r = RECT::default();
     unsafe {
         if !IsWindowVisible(hwnd).as_bool()
@@ -58,6 +63,23 @@ pub fn exposed(frame: &eframe::Frame, ctx: &egui::Context) -> bool {
 pub fn clock() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// A process creation time as the clock of this computer showed it.
+pub fn local_time(created: u64) -> Option<String> {
+    let time = FILETIME {
+        dwLowDateTime: created as u32,
+        dwHighDateTime: (created >> 32) as u32,
+    };
+    let (mut utc, mut t) = Default::default();
+    unsafe {
+        FileTimeToSystemTime(&time, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut t).ok()?;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    ))
 }
 
 /// The log file spans days, unlike the list in the window.
@@ -111,23 +133,33 @@ pub fn elevate(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The real location of a program file in lowercase. The folder chosen in the
+/// setup is a link and a drive letter can stand for a folder, so the same file
+/// can be started under several names.
+pub fn real_name(file: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(file).ok()?;
+    let name = file.to_str()?;
+    let name = name.strip_prefix(r"\\?\").unwrap_or(name);
+    Some(tunnellatch::wfp::lower(name))
+}
+
+/// Asks another interface that runs from this file to show its window.
 pub fn reveal() -> bool {
-    let Ok(me) = std::env::current_exe() else {
+    let me = std::env::current_exe().ok();
+    let Some(me) = me.and_then(|file| real_name(&file)) else {
         return false;
     };
     let mut previous = None;
     unsafe {
-        while let Ok(window) = FindWindowExW(
-            None,
-            previous,
-            PCWSTR::null(),
-            w!("TunnelLatch · 应用网络保护"),
-        ) {
-            // Any program can use this title. It must not keep us from opening.
-            if owner(window).is_some_and(|path| same_file(&path, &me)) {
-                let _ = ShowWindowAsync(window, SW_RESTORE);
-                let _ = SetForegroundWindow(window);
-                return true;
+        while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), previous, INBOX, PCWSTR::null()) {
+            // Any program can use this name. It must not keep us from opening.
+            if let Some((pid, path)) = owner(window)
+                && pid != std::process::id()
+                && tunnellatch::wfp::lower(&path) == me
+            {
+                // Only the program that the user has just started may do this.
+                let _ = AllowSetForegroundWindow(pid);
+                return PostMessageW(Some(window), Ask::Show as u32, WPARAM(0), LPARAM(0)).is_ok();
             }
             previous = Some(window);
         }
@@ -135,27 +167,117 @@ pub fn reveal() -> bool {
     false
 }
 
-fn owner(window: HWND) -> Option<String> {
+fn owner(window: HWND) -> Option<(u32, String)> {
     use tunnellatch::process::{Handle, identity};
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(window, Some(&mut pid));
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        identity(Handle(process).0).ok().map(|(path, _)| path)
+        let (path, _) = identity(Handle(process).0).ok()?;
+        Some((pid, path))
     }
 }
 
-fn same_file(path: &str, exe: &Path) -> bool {
-    exe.to_str().is_some_and(|exe| {
-        tunnellatch::wfp::lower(path) == tunnellatch::wfp::lower(exe.trim_start_matches(r"\\?\"))
-    })
+pub enum Start {
+    /// Keep the handle while the interface runs. None if the name was not to be
+    /// had.
+    First(Option<tunnellatch::process::Handle>),
+    /// Another interface runs from this file and shows its window now.
+    Running,
+}
+
+/// A new interface has no window at first, so two quick starts could not find
+/// each other. An unrelated program can use the same name, which must not keep
+/// us from opening after a while.
+pub fn claim(patience: std::time::Duration) -> Start {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    let me = std::env::current_exe().ok();
+    me.and_then(|file| real_name(&file)).hash(&mut hash);
+    let name = HSTRING::from(format!(r"Local\TunnelLatch.{:016x}", hash.finish()));
+    let start = std::time::Instant::now();
+    loop {
+        let mutex = unsafe { CreateMutexW(None, false, &name) };
+        let known = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if let Ok(mutex) = mutex.map(tunnellatch::process::Handle)
+            && !known
+        {
+            return Start::First(Some(mutex));
+        }
+        if reveal() {
+            return Start::Running;
+        }
+        if start.elapsed() >= patience {
+            return Start::First(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Brings the main window back from the tray, the taskbar or behind others.
+/// Windows never repaints a hidden window, so a viewport command alone would
+/// wait for a frame that never comes. The commands still have to follow with
+/// that frame. Otherwise winit takes the window for hidden and ignores the next
+/// request to hide it.
+pub fn show(window: isize, ctx: &egui::Context) {
+    let window = HWND(window as _);
+    unsafe {
+        let minimized = IsIconic(window).as_bool();
+        // A hidden window keeps its size and place, also when maximized.
+        let _ = ShowWindow(window, if minimized { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(window);
+        // Windows can refuse the focus. The window must not stay behind others
+        // then, so it goes above them and no longer than for this moment.
+        if GetForegroundWindow() != window {
+            for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let _ = SetWindowPos(window, Some(place), 0, 0, 0, 0, keep);
+            }
+        }
+    }
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.request_repaint();
 }
 
 #[test]
-fn a_window_title_alone_does_not_identify_the_running_interface() {
-    let me = std::env::current_exe().unwrap();
-    assert!(same_file(&me.to_str().unwrap().to_uppercase(), &me));
-    assert!(!same_file(r"C:\Other\TunnelLatch.exe", &me));
+fn a_program_is_the_same_under_every_name_of_its_folder() {
+    let dir = std::env::temp_dir().join(format!("tl-name-{}", std::process::id()));
+    let (folder, link) = (dir.join("Real"), dir.join("Link"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Tool.exe"), "").unwrap();
+    std::fs::write(folder.join("Other.exe"), "").unwrap();
+    let done = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&link, &folder])
+        .output()
+        .unwrap();
+    let name = |file: &Path| real_name(file).unwrap();
+    let own = name(&folder.join("Tool.exe"));
+    assert_eq!(name(&folder.join("TOOL.exe")), own);
+    assert_ne!(name(&folder.join("Other.exe")), own);
+    if link.exists() {
+        assert_eq!(name(&link.join("Tool.exe")), own);
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "{done:?}");
+    }
+    assert!(real_name(&folder.join("Missing.exe")).is_none());
+    let _ = std::fs::remove_dir(&link);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_one_interface_claims_the_name_until_it_ends() {
+    use std::time::Duration;
+    let first = claim(Duration::ZERO);
+    assert!(matches!(first, Start::First(Some(_))));
+    // Nobody answers for the name, so it opens after all.
+    let start = std::time::Instant::now();
+    let second = claim(Duration::from_millis(300));
+    assert!(matches!(second, Start::First(None)));
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    drop(first);
+    assert!(matches!(claim(Duration::ZERO), Start::First(Some(_))));
 }
 
 pub fn logo() -> IconData {
@@ -220,10 +342,23 @@ fn every_status_has_its_own_tray_icon() {
     assert!(g > 150 && r < 90 && b < g);
 }
 
-const WAKE: u32 = WM_APP + 1;
-const QUIT: u32 = WM_APP + 2;
+/// What the interface can be asked for, by itself or by another copy of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u32)]
+pub enum Ask {
+    Wake = WM_APP + 1,
+    Quit = WM_APP + 2,
+    Show = WM_APP + 3,
+}
+impl Ask {
+    fn from(message: u32) -> Option<Self> {
+        let all = [Self::Wake, Self::Quit, Self::Show];
+        all.into_iter().find(|ask| *ask as u32 == message)
+    }
+}
+
 const INBOX: PCWSTR = w!("TunnelLatch.Inbox");
-type Handler = Box<dyn Fn(bool)>;
+type Handler = Box<dyn Fn(Ask)>;
 thread_local! {
     static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
 }
@@ -241,14 +376,14 @@ impl Inbox {
             w: WPARAM,
             l: LPARAM,
         ) -> LRESULT {
-            if message != WAKE && message != QUIT {
+            let Some(ask) = Ask::from(message) else {
                 return unsafe { DefWindowProcW(window, message, w, l) };
-            }
+            };
             HANDLER.with(|handler| {
                 if let Ok(handler) = handler.try_borrow()
                     && let Some(handler) = handler.as_ref()
                 {
-                    handler(message == QUIT);
+                    handler(ask);
                 }
             });
             LRESULT(0)
@@ -279,16 +414,15 @@ impl Inbox {
         }
     }
 
-    /// The argument is true when another copy asks this one to quit.
-    pub fn handle(&self, handler: impl Fn(bool) + 'static) {
+    pub fn handle(&self, handler: impl Fn(Ask) + 'static) {
         HANDLER.with(|slot| *slot.borrow_mut() = Some(Box::new(handler)));
     }
 
-    /// Wake the handler from any thread.
-    pub fn waker(&self) -> impl Fn() + Clone + Send + Sync + 'static {
+    /// Reaches the handler from any thread.
+    pub fn sender(&self) -> impl Fn(Ask) + Clone + Send + Sync + 'static {
         let window = self.0.0 as isize;
-        move || unsafe {
-            let _ = PostMessageW(Some(HWND(window as _)), WAKE, WPARAM(0), LPARAM(0));
+        move |ask| unsafe {
+            let _ = PostMessageW(Some(HWND(window as _)), ask as u32, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -308,7 +442,7 @@ pub fn quit_others() {
     let mut previous = None;
     unsafe {
         while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), previous, INBOX, PCWSTR::null()) {
-            let _ = PostMessageW(Some(window), QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(window), Ask::Quit as u32, WPARAM(0), LPARAM(0));
             previous = Some(window);
         }
     }
@@ -333,20 +467,16 @@ pub fn remove_tray(tray: TrayIcon) {
     forget_icon();
 }
 
-pub enum TrayAction {
-    Show,
-    Quit,
-}
+/// `quit` outlasts a file dialog, during which nobody listens to the inbox.
 pub fn tray(
-    ctx: &egui::Context,
-    tx: Sender<TrayAction>,
-    wake: impl Fn() + Clone + Send + Sync + 'static,
+    quit: Sender<()>,
+    send: impl Fn(Ask) + Clone + Send + Sync + 'static,
 ) -> Result<TrayIcon> {
     forget_icon();
     let menu = Menu::new();
     let open = MenuItem::new("显示主窗口", true, None);
-    let quit = MenuItem::new("退出界面（保留保护）", true, None);
-    menu.append_items(&[&open, &quit])?;
+    let exit = MenuItem::new("退出界面（保留保护）", true, None);
+    menu.append_items(&[&open, &exit])?;
     let tray = TrayIconBuilder::new()
         .with_guid(GUID_TRAY)
         .with_icon(status_icon(Tone::Idle)?)
@@ -354,19 +484,6 @@ pub fn tray(
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?;
-    let ctx = ctx.clone();
-    let send = move |action| {
-        let quit = matches!(action, TrayAction::Quit);
-        let _ = tx.send(action);
-        wake();
-        if quit {
-            return;
-        }
-        reveal();
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.request_repaint();
-    };
     let click = send.clone();
     TrayIconEvent::set_event_handler(Some(move |e| {
         if matches!(
@@ -377,16 +494,17 @@ pub fn tray(
                 ..
             }
         ) {
-            click(TrayAction::Show);
+            click(Ask::Show);
         }
     }));
-    let exit = quit.id().clone();
+    let exit = exit.id().clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        send(if e.id == exit {
-            TrayAction::Quit
+        if e.id == exit {
+            let _ = quit.send(());
+            send(Ask::Wake);
         } else {
-            TrayAction::Show
-        });
+            send(Ask::Show);
+        }
     }));
     Ok(tray)
 }

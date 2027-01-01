@@ -10,7 +10,11 @@ impl Panel {
             Dialog::Source(a) => (Id::new(("addresses", &a.identity.guid)), "选择本机 IPv4"),
             Dialog::Details(_) => (Id::new("details"), "详细信息"),
             Dialog::Confirm(t, ..) => (Id::new(("confirm", t)), t.as_str()),
-            Dialog::End(p) => (Id::new(("end", p.pid)), "结束这个进程？"),
+            Dialog::End(t) if t.service.is_some() => {
+                (Id::new(("end", t.process.pid)), "停止这个服务？")
+            }
+            Dialog::End(t) => (Id::new(("end", t.process.pid)), "结束这个进程？"),
+            Dialog::Process(t) => (Id::new(("process", t.process.pid)), "进程详细信息"),
             Dialog::Children(d) => (Id::new(("children", &d.root)), "选择要加入保护的子程序"),
             Dialog::Loopback(d) => (Id::new(("loopback", &d.path)), "本机回环访问"),
             Dialog::Coverage(d) => (Id::new(("coverage", &d.path)), "保护范围"),
@@ -53,7 +57,10 @@ impl Panel {
                 .clicked();
                 ui.add_space(6.);
 
-                let footer = !matches!(dialog, Dialog::Adapter | Dialog::Details(_));
+                let footer = !matches!(
+                    dialog,
+                    Dialog::Adapter | Dialog::Details(_) | Dialog::Process(_)
+                );
                 let height = (screen.height() - if footer { 216. } else { 156. }).clamp(90., 454.);
                 ui.spacing_mut().scroll = eframe::egui::style::ScrollStyle::solid();
                 ScrollArea::vertical()
@@ -71,7 +78,8 @@ impl Panel {
                             Dialog::Children(d) => d.show(ui, c, &mut self.icons),
                             Dialog::Loopback(d) => d.show(ui, c),
                             Dialog::Coverage(d) => d.show(ui, c),
-                            Dialog::End(p) => ending(ui, c, p),
+                            Dialog::End(t) => ending(ui, c, t.service.is_some(), self.facts(t)),
+                            Dialog::Process(t) => self.inspect(ui, c, t),
                             Dialog::Confirm(_, msg, _) | Dialog::Details(msg) => {
                                 ui.add(
                                     Label::new(RichText::new(msg.as_str()).size(14.).color(c.fg))
@@ -92,8 +100,8 @@ impl Panel {
                     Dialog::Confirm(_, _, job) => {
                         close |= self.confirm(ui, Ok(job), job.verb(), danger);
                     }
-                    Dialog::End(p) => {
-                        let job = Action::End(p.clone());
+                    Dialog::End(t) => {
+                        let job = Action::End(t.clone());
                         close |= self.confirm(ui, Ok(&job), job.verb(), true);
                     }
                     Dialog::Children(d) => {
@@ -329,11 +337,13 @@ impl Panel {
     }
 }
 
-/// Name the exact instance on separate lines, so that nothing has to be read
-/// out of a sentence before it is ended.
-fn ending(ui: &mut Ui, c: Colors, p: &process::Process) {
-    let label = |text: &str, color| Label::new(RichText::new(text).size(14.).color(color)).wrap();
-    ui.add(label("将强制结束以下进程，未保存的数据可能丢失。", c.fg));
+fn wrapped(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add(Label::new(RichText::new(text).size(14.).color(color)).wrap());
+}
+
+/// Names and values on separate lines, so that nothing has to be read out of a
+/// sentence before something is ended.
+fn table(ui: &mut Ui, c: Colors, facts: Vec<(&str, String)>) {
     ui.add_space(4.);
     Frame::NONE
         .fill(c.bg)
@@ -343,19 +353,59 @@ fn ending(ui: &mut Ui, c: Colors, p: &process::Process) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 11.;
-            for (key, value) in [
-                ("程序", process::name(&p.path)),
-                ("PID", &p.pid.to_string()),
-                ("父进程", &p.parent.to_string()),
-                ("路径", &p.path),
-            ] {
+            for (key, value) in facts {
                 ui.horizontal_top(|ui| {
-                    let r = ui.allocate_exact_size(vec2(62., 19.), Sense::hover()).0;
+                    let r = ui.allocate_exact_size(vec2(74., 19.), Sense::hover()).0;
                     text(ui.painter(), r.left_center(), key, 13., c.dim);
-                    ui.add(label(value, c.fg).selectable(true));
+                    let value = RichText::new(value).size(14.).color(c.fg);
+                    ui.add(Label::new(value).wrap().selectable(true));
                 });
             }
         });
     ui.add_space(4.);
-    ui.add(label("只结束这一个实例，其他实例和保护规则会保留。", c.dim));
+}
+
+fn ending(ui: &mut Ui, c: Colors, service: bool, facts: Vec<(&str, String)>) {
+    let (first, last) = if service {
+        (
+            "将请求 Windows 正常停止以下服务。不会强制结束，也不修改启动类型。",
+            "如有正在运行的服务依赖它，则不做任何更改。停止后可在 Windows 的「服务」中重新启动。",
+        )
+    } else {
+        (
+            "将强制结束以下进程，未保存的数据可能丢失。",
+            "只结束这一个实例，其他实例和保护规则会保留。",
+        )
+    };
+    wrapped(ui, first, c.fg);
+    table(ui, c, facts);
+    wrapped(ui, last, c.dim);
+}
+
+impl Panel {
+    /// Everything the monitor knows about one process.
+    fn inspect(&self, ui: &mut Ui, c: Colors, target: &tasks::Target) {
+        let p = &target.process;
+        let mut facts = self.facts(target);
+        let detail = self.report.details.get(&tasks::key(p));
+        facts.push((
+            "归属",
+            if p.protected {
+                "在保护范围内".into()
+            } else {
+                "由已登记的应用启动，不在保护范围内".into()
+            },
+        ));
+        if let Some(time) = desktop::local_time(p.created) {
+            facts.push(("启动时间", time));
+        }
+        facts.push(("CPU", monitor::percent(detail.and_then(|d| d.cpu))));
+        facts.push(("专用内存", monitor::size(detail.and_then(|d| d.memory))));
+        table(ui, c, facts);
+        match detail.map(|d| &d.refusal) {
+            None => wrapped(ui, "它已退出或尚未核对，以上为打开时的信息。", c.amber),
+            Some(Some(reason)) => wrapped(ui, reason, c.amber),
+            Some(None) => {}
+        }
+    }
 }
