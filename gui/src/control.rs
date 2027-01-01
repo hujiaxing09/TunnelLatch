@@ -556,6 +556,8 @@ mod tests {
             };
             ensure!(e.contains(reason), "another reason");
             ensure!(!package::is(&path) || scope.is_empty() || e.contains("开始菜单"));
+            thread::sleep(Duration::from_secs(1));
+            ensure!(running(&starts)? == before, "it was started anyway");
             return Ok(());
         }
         ensure!(matches!(result?, Reply::Done(_)), "there was a choice");

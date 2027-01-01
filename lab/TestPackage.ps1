@@ -6,7 +6,9 @@ probe and are signed with a new certificate that this computer then trusts.
 #>
 $certs = @()
 
-function New-Package([string] $name, [string] $publisher, [int] $version, [string] $alias, [switch] $Twin) {
+# Every entry has an Id, and can have an Exe, a Title, a Logo and be Hidden. The
+# first one belongs to the alias.
+function New-Package([string] $name, [string] $publisher, [int] $version, [string] $alias, [hashtable[]] $Entries = @(@{ Id = 'App' })) {
     $kit = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
         Sort-Object FullName | Select-Object -Last 1 | ForEach-Object DirectoryName
     if (!$kit) { throw 'The Windows SDK is required for the MSIX part.' }
@@ -28,20 +30,33 @@ function New-Package([string] $name, [string] $publisher, [int] $version, [strin
     $source = "$work\$alias$version"
     Place "$source\main.exe"
     Place "$source\child\tlprobe.exe"
-    [IO.File]::WriteAllBytes("$source\logo.png", [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='))
-    $visual = 'DisplayName="TunnelLatch update test" Description="Test" BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png"'
-    $second = if ($Twin) { "<Application Id=`"Twin`" Executable=`"main.exe`" EntryPoint=`"Windows.FullTrustApplication`"><uap:VisualElements $visual/></Application>" }
+    Add-Type -AssemblyName System.Drawing
+    foreach ($color in 'Red', 'Blue') {
+        $picture = New-Object Drawing.Bitmap 150, 150
+        $graphics = [Drawing.Graphics]::FromImage($picture)
+        $graphics.Clear([Drawing.Color]::$color)
+        $graphics.Dispose()
+        $picture.Save("$source\$color.png")
+        $picture.Dispose()
+    }
+    $apps = foreach ($entry in $Entries) {
+        $exe = if ($entry['Exe']) { $entry['Exe'] } else { 'main.exe' }
+        $title = if ($entry['Title']) { $entry['Title'] } else { 'TunnelLatch update test' }
+        $logo = if ($entry['Logo']) { $entry['Logo'] } else { 'Red.png' }
+        $hidden = if ($entry['Hidden']) { 'AppListEntry="none"' }
+        $extension = if ($entry -eq $Entries[0]) {
+            "<Extensions><uap3:Extension Category=`"windows.appExecutionAlias`" Executable=`"$exe`" EntryPoint=`"Windows.FullTrustApplication`"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias=`"$alias.exe`"/></uap3:AppExecutionAlias></uap3:Extension></Extensions>"
+        }
+        "<Application Id=`"$($entry['Id'])`" Executable=`"$exe`" EntryPoint=`"Windows.FullTrustApplication`"><uap:VisualElements DisplayName=`"$title`" Description=`"Test`" BackgroundColor=`"transparent`" Square150x150Logo=`"$logo`" Square44x44Logo=`"$logo`" $hidden/>$extension</Application>"
+    }
     [IO.File]::WriteAllText("$source\AppxManifest.xml", @"
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap uap3 desktop rescap">
   <Identity Name="$name" Publisher="$publisher" Version="$version.0.0.0" ProcessorArchitecture="$arch"/>
-  <Properties><DisplayName>TunnelLatch update test</DisplayName><PublisherDisplayName>TunnelLatch</PublisherDisplayName><Logo>logo.png</Logo></Properties>
+  <Properties><DisplayName>TunnelLatch update test</DisplayName><PublisherDisplayName>TunnelLatch</PublisherDisplayName><Logo>Red.png</Logo></Properties>
   <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
   <Resources><Resource Language="en-us"/></Resources>
-  <Applications><Application Id="App" Executable="main.exe" EntryPoint="Windows.FullTrustApplication">
-    <uap:VisualElements $visual/>
-    <Extensions><uap3:Extension Category="windows.appExecutionAlias" Executable="main.exe" EntryPoint="Windows.FullTrustApplication"><uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="$alias.exe"/></uap3:AppExecutionAlias></uap3:Extension></Extensions>
-  </Application>$second</Applications>
+  <Applications>$apps</Applications>
   <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
 </Package>
 "@)
@@ -75,16 +90,60 @@ function Wait-Desktop {
     }
 }
 
+# An administrator who is not the user at the desktop, as one who confirms the
+# elevation with an account of their own. Windows asks nothing meanwhile.
+$uac = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$consent = $null
+function New-Administrator {
+    $password = ConvertTo-SecureString "Tl-$([guid]::NewGuid())" -AsPlainText -Force
+    New-LocalUser TLTestAdmin -Password $password | Out-Null
+    Add-LocalGroupMember -SID S-1-5-32-544 -Member TLTestAdmin
+    $script:consent = (Get-ItemProperty $uac).ConsentPromptBehaviorAdmin
+    Set-ItemProperty $uac ConsentPromptBehaviorAdmin 0
+    New-Object pscredential "$env:COMPUTERNAME\TLTestAdmin", $password
+}
+function Remove-Administrator {
+    if ($null -ne $consent) { Set-ItemProperty $uac ConsentPromptBehaviorAdmin $consent }
+    Get-LocalUser TLTestAdmin -ErrorAction SilentlyContinue | Remove-LocalUser
+}
+
+# Runs the test with the elevated rights of that account.
+function Invoke-AsAdministrator([pscredential] $account, [string] $test) {
+    $exe = cargo test --locked -p tunnellatch-gui --no-run --message-format json | ForEach-Object {
+        $line = $_ | ConvertFrom-Json
+        if ($line.reason -eq 'compiler-artifact' -and $line.executable) { $line.executable }
+    } | Select-Object -Last 1
+    Copy-Item $exe "$work\gui-test.exe" -Force
+    Remove-Item "$work\other.*"
+    $lines = @('@echo off')
+    $lines += Get-ChildItem Env:TL_TEST_* | ForEach-Object { "set `"$($_.Name)=$($_.Value)`"" }
+    $lines += "`"$work\gui-test.exe`" --ignored --exact --nocapture $test > `"$work\other.txt`" 2>&1"
+    $lines += "> `"$work\other.end`" echo %errorlevel%"
+    Set-Content "$work\other.cmd" $lines -Encoding ASCII
+    $elevate = "Start-Process cmd.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '/c $work\other.cmd'"
+    Start-Process powershell.exe "-NoProfile -Command `"$elevate`"" -Credential $account -WorkingDirectory $work
+    foreach ($i in 1..180) { if (Test-Path "$work\other.end") { break }; Start-Sleep -Milliseconds 500 }
+    Start-Sleep -Milliseconds 200
+    if (Test-Path "$work\other.txt") { Get-Content "$work\other.txt" -Encoding UTF8 | Out-Host }
+    (Test-Path "$work\other.end") -and (Get-Content "$work\other.end").Trim() -eq '0'
+}
+
 # Uses the code of the launch button and ends the new process again. It asks
 # the installed service, unless a scope is given ('-' for the exact path).
 # $Update is a package that gets installed between the last check and the start.
-function Launch([string] $path, [string] $starts, [string] $Refused, [string] $Scope, [string] $Update, [string] $What) {
+# $Offers are the entries that the user has to choose from, and $Pick is the ID
+# of the one that has to run in the end.
+function Launch([string] $path, [string] $starts, [string] $Refused, [string] $Scope, [string] $Update, [string[]] $Offers, [string] $Pick, [pscredential] $As, [string] $What) {
     $env:TL_TEST_LAUNCH = $path
     $env:TL_TEST_STARTS = $starts
     $env:TL_TEST_REFUSED = $Refused
     $env:TL_TEST_SCOPE = $Scope
     $env:TL_TEST_UPDATE = $Update
+    $env:TL_TEST_OFFERS = $Offers -join '|'
+    $env:TL_TEST_PICK = $Pick
     Wait-Desktop
-    cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture control::tests::isolated_launch_like_the_button | Out-Host
+    $test = 'control::tests::isolated_launch_like_the_button'
+    if ($As) { Check (Invoke-AsAdministrator $As $test) "launch: $What"; return }
+    cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture $test | Out-Host
     Check ($LASTEXITCODE -eq 0) "launch: $What"
 }
