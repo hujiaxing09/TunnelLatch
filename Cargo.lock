@@ -2231,6 +2231,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "image",
+ "log",
  "rfd",
  "toml",
  "tray-icon",
