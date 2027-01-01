@@ -21,6 +21,8 @@ public static class TLDesktop {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint time, out IntPtr result);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr size, StringBuilder text);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, IntPtr extra);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
@@ -61,6 +63,8 @@ public static class TLDesktop {
     public static IntPtr At(int x, int y) { return GetAncestor(WindowFromPoint(new Point(x, y)), 2); }
     public static int Owner(IntPtr window) { uint pid; GetWindowThreadProcessId(window, out pid); return (int) pid; }
     public static string Name(IntPtr window) { var text = new StringBuilder(256); GetClassName(window, text, 256); return text.ToString(); }
+    // What a message box says.
+    public static string Message(IntPtr dialog) { var text = new StringBuilder(2048); SendMessage(GetDlgItem(dialog, 0xFFFF), 0xD, (IntPtr) 2048, text); return text.ToString(); }
     public static void Move(int x, int y) { SetCursorPos(x, y); mouse_event(1, 1, 0, 0, IntPtr.Zero); mouse_event(1, -1, 0, 0, IntPtr.Zero); }
     public static void Click(int x, int y, bool right) {
         Move(x, y); Thread.Sleep(120);

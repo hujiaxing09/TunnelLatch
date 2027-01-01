@@ -12,6 +12,7 @@ mod monitor;
 mod package;
 mod picker;
 mod process;
+mod runner;
 mod style;
 mod tasks;
 mod view;
@@ -470,7 +471,7 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     };
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let result = eframe::run_native(
+    let result = runner::run(
         "TunnelLatch",
         options(),
         Box::new(|c| Ok(Box::new(Interface::new(c)?))),
@@ -480,7 +481,7 @@ fn run() -> anyhow::Result<()> {
             CoUninitialize();
         }
     }
-    result.map_err(|e| anyhow::anyhow!("{e}"))
+    result
 }
 
 fn main() {

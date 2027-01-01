@@ -2,8 +2,9 @@
 #Requires -RunAsAdministrator
 <#
 Checks that the window of the interface comes back from the tray and the
-taskbar however it was started, that there is only one, and that quitting it
-leaves the protection alone. Uses the real service, tray icon and mouse, creates
+taskbar however it was started, that there is only one, that it needs no
+processor time while nobody sees it, and that quitting it leaves the protection
+alone. Uses the real service, tray icon and mouse, creates
 a service, WFP rules, a junction and a drive letter, and removes them at the
 end. Disposable machines with a signed-in desktop only.
 #>
@@ -22,7 +23,7 @@ $home_ = "$env:ProgramFiles\TunnelLatchWindowTest"
 $link = "$env:SystemDrive\TLWindowLink"
 $drive = 'S:'
 foreach ($dir in $home_, $link, "$drive\") { if (Test-Path -LiteralPath $dir) { throw "$dir exists." } }
-New-Item -ItemType Directory -Path $home_ | Out-Null
+New-Item -ItemType Directory -Path $home_, "$home_\log" | Out-Null
 foreach ($exe in 'TunnelLatch.exe', 'tlservice.exe', 'tlctl.exe', 'tlrecover.exe', 'tlprobe.exe') { Copy-Item "$bin\$exe" $home_ }
 $script:failed = 0
 $ui = $null
@@ -60,6 +61,18 @@ function Back([string] $what, [scriptblock] $how = {}) {
 }
 function Show-ByMenu([string] $what) { Back $what { Choose-Entry $ui 0 } }
 function Show-ByIcon([string] $what) { Back $what { Click-Icon $ui } }
+# It reads the state and the processes every few seconds, which takes little. The
+# last frames while a window goes away do not count.
+function Check-Idle([string] $what) {
+    Start-Sleep 3
+    $ui.Refresh()
+    $before = $ui.TotalProcessorTime
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep 4
+    $ui.Refresh()
+    $load = 100 * ($ui.TotalProcessorTime - $before).TotalMilliseconds / $clock.ElapsedMilliseconds
+    Check ($load -lt 10) ('{0}  leaves the processor alone, {1:n1}% of a core' -f $what, $load)
+}
 # As from the start menu while the interface runs.
 function Start-Again([string] $folder, [string] $what) {
     $second = Start-Process "$folder\TunnelLatch.exe" -PassThru
@@ -91,6 +104,7 @@ kind = 53
         Start-Ui $case.Folder
         foreach ($round in 1..2) {
             Hide 'closed window'
+            if ($round -eq 1) { Check-Idle 'closed window' }
             Show-ByMenu 'menu entry'
             Hide 'closed window'
             Show-ByIcon 'click on the icon'
@@ -100,18 +114,21 @@ kind = 53
         Hide 'window that a second start has shown'
         Start-Again $home_ 'started again by the real path'
         Hide 'window that a second start has shown'
+        Check-Idle 'window that a second start has shown'
         Show-ByMenu 'menu entry after a second start'
     }
 
     Write-Host 'Started in the tray'
     foreach ($way in 'menu', 'icon', 'second start') {
         Start-Ui $link -Tray
+        Check-Idle 'started in the tray'
         switch ($way) {
             'menu' { Show-ByMenu $way }
             'icon' { Show-ByIcon $way }
             default { Start-Again $home_ $way }
         }
         Hide "window shown by $way"
+        Check-Idle "window shown by $way"
         Show-ByMenu 'menu entry'
     }
 
@@ -120,6 +137,7 @@ kind = 53
     foreach ($way in 'menu', 'icon', 'second start') {
         $null = [TLDesktop]::ShowWindow($w, 6)
         Check (Wait-For { [TLDesktop]::IsIconic($w) }) 'minimized, still in the taskbar'
+        Check-Idle 'minimized'
         switch ($way) {
             'menu' { Show-ByMenu "minimized, $way" }
             'icon' { Show-ByIcon "minimized, $way" }
@@ -130,10 +148,12 @@ kind = 53
     # The menu of the taskbar can close a minimized window.
     $null = [TLDesktop]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
     Check (Wait-For { Test-Hidden $ui }) 'closed while minimized  goes to the tray'
+    Check-Idle 'closed while minimized'
     Show-ByMenu 'closed while minimized, menu'
     $null = [TLDesktop]::ShowWindow($w, 3)
     Start-Sleep 1
     Hide 'maximized window'
+    Check-Idle 'maximized window'
     Show-ByIcon 'maximized window'
     Check ([TLDesktop]::IsZoomed($w)) 'it is still maximized'
 
@@ -148,8 +168,16 @@ kind = 53
         Check (@(Get-Process TunnelLatch).Count -eq 1) "round $round  only one interface"
     }
 
-    Write-Host 'Quit'
+    Write-Host 'Protection changes while the window is in the tray'
     Hide 'closed window'
+    foreach ($change in 'disable', 'enable') {
+        $lines = @(Get-Content "$home_\log\ui.log").Count
+        $null = Ctl $change
+        Check (Wait-For { @(Get-Content "$home_\log\ui.log").Count -gt $lines } 20) "$change  reaches the interface"
+    }
+    Check-Idle 'after the changes'
+
+    Write-Host 'Quit'
     Check (Test-Step { if (!$ui.HasExited) { Choose-Entry $ui 1 } } { $ui.HasExited }) 'the menu entry ends the interface'
     Check ((Get-Service TunnelLatch).Status -eq 'Running') 'the service keeps running'
     Check ((Ctl status).Contains('enabled = true')) 'the protection stays on'
@@ -159,6 +187,16 @@ kind = 53
     Stop-Service TunnelLatch
     $rules = & "$home_\tlrecover.exe" audit
     Check ($rules -eq 'persistent=4 boot=4') "all rules of the program are in place  $rules"
+
+    Write-Host 'No usable graphics device'
+    $env:WGPU_BACKEND = 'vulkan'
+    try { $ui = Start-Process "$home_\TunnelLatch.exe" -PassThru } finally { Remove-Item Env:WGPU_BACKEND }
+    $dialog = { [TLDesktop]::Find($ui.Id, '#32770', 'TunnelLatch') }
+    Check (Wait-For { (& $dialog) -ne [IntPtr]::Zero } 30) 'a message appears'
+    $text = [TLDesktop]::Message((& $dialog))
+    Check ($text.Length -gt 10) "it gives the reason  $($text -replace '\s+', ' ')"
+    $null = [TLDesktop]::PostMessage((& $dialog), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    Check ($ui.WaitForExit(10000)) 'the interface ends after it'
 } finally {
     Stop-Ui
     cmd /d /c "subst $drive /d" | Out-Null
