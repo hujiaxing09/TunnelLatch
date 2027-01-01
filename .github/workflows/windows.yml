@@ -1,23 +1,115 @@
 name: Windows
+# A change gets one run. Branches are checked through their pull request, so a
+# push does not start the same checks again.
+#   Draft, and main after a merge   formatting, Clippy and unit tests
+#   Pull request ready to merge     everything, for its merge with main
+#   Started by hand                 everything. On main, before a release
+# Whatever level it is, documentation alone only needs the checks of its own.
 on:
   push:
-    branches: [main, 'claude/**']
+    branches: [main]
+  # No filter for paths: a required check that never starts would block a merge.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      level:
+        description: What to check
+        type: choice
+        options: [full, quick]
+        default: full
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 defaults:
   run:
     # The scripts have to work with the PowerShell that Windows includes.
     shell: powershell
 jobs:
+  plan:
+    name: Plan and documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      level: ${{ steps.decide.outputs.level }}
+      code: ${{ steps.code.outputs.hash }}
+    steps:
+      # A pull request is checked as the merge with its target. That commit and
+      # the target are all that is needed.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - name: Documentation
+        run: pwsh -NoProfile -File scripts/Test-Docs.ps1
+      - name: What changed
+        id: code
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          LEVEL: ${{ inputs.level }}
+        run: |
+          code() { git ls-tree -r "$1" | grep -v '\.md$' | sha256sum | cut -c1-64; }
+          hash=$(code HEAD)
+          same=false
+          case "$EVENT" in
+            pull_request)
+              if [ "$DRAFT" = true ]; then LEVEL=quick; else LEVEL=full; fi
+              if [ "$(code HEAD^1)" = "$hash" ]; then same=true; fi ;;
+            push) LEVEL=quick ;;
+          esac
+          printf '%s\n' "hash=$hash" "level=$LEVEL" "same=$same" | tee -a "$GITHUB_OUTPUT"
+      # Left by the last job after a success. A run that failed or was canceled
+      # leaves nothing, so its code is checked again with the next change.
+      - name: Earlier success with the same code
+        id: earlier
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@v5
+        with:
+          path: passed
+          key: passed-${{ steps.code.outputs.level }}-${{ steps.code.outputs.hash }}
+      - name: Decide
+        id: decide
+        env:
+          LEVEL: ${{ steps.code.outputs.level }}
+          SAME: ${{ steps.code.outputs.same }}
+          EARLIER: ${{ steps.earlier.outputs.cache-hit }}
+        run: |
+          if [ "$SAME" = true ]; then
+            echo "Only documentation differs from the target branch." | tee -a "$GITHUB_STEP_SUMMARY"
+            LEVEL=docs
+          elif [ "$EARLIER" = true ]; then
+            echo "The same code passed the $LEVEL checks in $(cat passed)" | tee -a "$GITHUB_STEP_SUMMARY"
+            LEVEL=docs
+          fi
+          echo "Level: $LEVEL" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "level=$LEVEL" >> "$GITHUB_OUTPUT"
+  quick:
+    name: Quick checks
+    needs: plan
+    if: needs.plan.outputs.level == 'quick'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v5
+      # Compiled dependencies of the debug build, for all jobs that share the key.
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: debug
+      - name: Formatting, Clippy and unit tests
+        run: .\scripts\Build-Release.ps1 -ChecksOnly
   # Hosted runners are disposable VMs, so these tests may write real WFP rules
   # and open real connections. They cannot cover a restart of Windows.
   filters:
-    name: Real filters (${{ matrix.os }})
+    name: Real filters
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +122,9 @@ jobs:
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: debug
       - name: Unit tests
         run: |
           rustup target add $env:CARGO_BUILD_TARGET
@@ -66,30 +161,72 @@ jobs:
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
           .\lab\Test-Updates.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable -WithVirtualMachine:([bool] $env:TL_TEST_VM)
+  # Takes as long as all steps above together, so it runs beside them.
+  window:
+    name: Real window and tray icon
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      - name: Programs
+        run: |
+          rustup target add $env:CARGO_BUILD_TARGET
+          cargo build --locked --bins
       - name: Window and tray icon of the interface
         run: .\lab\Test-Window.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
   # Downloads Wintun, which no other check needs. Its adapter has no network
   # behind it and answers by itself.
   tunnel:
-    name: Real TUN adapter (${{ matrix.os }})
+    name: Real TUN adapter
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
       - run: |
           cargo build --locked --bins
           if ($LASTEXITCODE) { exit 1 }
-          .\lab\Test-Tunnel.ps1 -Binaries target\debug -Disposable
+          .\lab\Test-Tunnel.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
   package:
     name: Checks and installer
+    needs: plan
+    if: needs.plan.outputs.level == 'full'
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
+      # Only for the tests of a pull request. The programs of the installer are
+      # always compiled anew, and a release does not use the cache at all.
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
       - name: NSIS
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
@@ -105,6 +242,8 @@ jobs:
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
+          # This job can run again after a failure.
+          overwrite: true
       - name: Licenses in the archive
         run: |
           Expand-Archive dist\TunnelLatch-win-x64.zip "$env:TEMP\tl-zip"
@@ -116,8 +255,9 @@ jobs:
   # The earlier versions are built from their tags, so this does not depend on
   # a release that is still online.
   update:
-    name: Update from ${{ matrix.version }}
-    needs: package
+    name: Update from a release
+    needs: [plan, package]
+    if: needs.plan.outputs.level == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -134,10 +274,20 @@ jobs:
         with:
           name: TunnelLatch-x64
           path: new
+      # The tags never change. Use another number after a change of the two
+      # steps below.
+      - name: Setup program from an earlier run
+        id: old
+        uses: actions/cache@v5
+        with:
+          path: dist/old.exe
+          key: setup-${{ matrix.version }}-1
       - name: NSIS
+        if: steps.old.outputs.cache-hit != 'true'
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
       - name: Setup program of the earlier version
+        if: steps.old.outputs.cache-hit != 'true'
         run: |
           cargo build --release --workspace --locked
           if ($LASTEXITCODE) { exit 1 }
@@ -180,3 +330,46 @@ jobs:
           Copy-Item "$env:ProgramFiles\TunnelLatch\Uninstall.exe" "$env:TEMP\tl-uninstall.exe"
           Run "$env:TEMP\tl-uninstall.exe" "/S _?=$env:ProgramFiles\TunnelLatch"
           if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) { throw 'Service still installed' }
+  # The only check that a merge has to require. It always runs, compares every
+  # job with the plan, and a job that was skipped by mistake counts as a failure.
+  # A draft reports another name, so it cannot pass for the complete tests.
+  result:
+    name: ${{ github.event_name != 'pull_request' && 'Checks' || github.event.pull_request.draft && 'Draft checks' || 'Merge checks' }}
+    if: always()
+    needs: [plan, quick, filters, window, tunnel, package, update]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Compare with the plan
+        env:
+          LEVEL: ${{ needs.plan.outputs.level }}
+          RESULTS: ${{ toJSON(needs) }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$LEVEL" in
+            docs) planned='["plan"]' ;;
+            quick) planned='["plan", "quick"]' ;;
+            full) planned='["plan", "filters", "window", "tunnel", "package", "update"]' ;;
+            *) echo "There is no plan."; exit 1 ;;
+          esac
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e --argjson planned "$planned" '
+            to_entries | all(.value.result == (if IN(.key; $planned[]) then "success" else "skipped" end))
+          ' <<< "$RESULTS"
+          echo "$RUN" > passed
+      - name: Remember the success of the full checks
+        if: needs.plan.outputs.level == 'full'
+        uses: actions/cache/save@v5
+        with:
+          path: passed
+          key: passed-full-${{ needs.plan.outputs.code }}
+      # The full checks include the quick ones.
+      - name: Remember the success of the quick checks
+        if: needs.plan.outputs.level != 'docs'
+        uses: actions/cache/save@v5
+        with:
+          path: passed
+          key: passed-quick-${{ needs.plan.outputs.code }}

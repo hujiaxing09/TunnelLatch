@@ -4,6 +4,7 @@
 
 ## 构建
 
+- 运行 `scripts\Build-Release.ps1 -ChecksOnly`，应在单元测试后结束，不需要 NSIS，也不生成安装包。
 - 在普通终端运行 `scripts\Build-Release.ps1`，单元测试应全部通过，开始和结束时提示集成测试没有执行。加上 `-RequireIntegrationTests` 应立即停止。
 - 在管理员终端运行 `scripts\Build-Release.ps1 -RequireIntegrationTests`，单元测试和集成测试都应通过。
 
@@ -34,7 +35,7 @@
 
 ## 程序更新
 
-GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11（ARM64 主机，x64 程序）上自动执行以下检查。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
+GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11（ARM64 主机，x64 程序）上自动执行以下检查，运行时机见[维护计划](PLAN.md#自动检查)。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
 
 - 更新前后的版本、新增的子程序、大小写和目录联接等不同写法，首个连接均被阻断。相邻目录和名称相近的目录不受影响。
 - 含有 `ΟΔΟΣ`、`İ`、`ẞ` 等字母的目录，各种大小写写法下服务的判断与内核的实际结果一致。
