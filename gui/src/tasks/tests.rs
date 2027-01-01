@@ -73,7 +73,6 @@ fn every_doubt_keeps_the_process_running() {
             shielded: false,
             services: Some(&[]),
             managed: Some(false),
-            starting: true,
         };
         change(&mut facts);
         facts.refusal(&place)
@@ -88,12 +87,6 @@ fn every_doubt_keeps_the_process_running() {
         f.managed = Some(true);
     });
     assert_eq!(hosted, None);
-    // Its service has stopped, and none is starting that could run in it.
-    let left = with(&app, &|f| {
-        f.managed = Some(true);
-        f.starting = false;
-    });
-    assert_eq!(left, None);
 
     let refused = |p: &Process, change: &dyn Fn(&mut Facts), text: &str| {
         let reason = with(p, change).unwrap_or_default();
@@ -106,8 +99,7 @@ fn every_doubt_keeps_the_process_running() {
     refused(&app, &|f| f.critical = Some(true), "关键进程");
     refused(&app, &|f| f.services = None, "无法核对");
     refused(&app, &managed, "服务管理器");
-    let unknown = |f: &mut Facts| (f.managed, f.starting) = (None, false);
-    refused(&app, &unknown, "服务管理器");
+    refused(&app, &|f| f.managed = None, "服务管理器");
     refused(&app, &|f| f.shielded = true, "PPL");
     // One that is alone in a shared process now can get company at any time.
     let shared = services(&[("One", false)]);
@@ -832,19 +824,44 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
     println!("{}", end(&find(pid)?.0, &policy)?);
     assert!(fake.pid().is_none() && !running(pid));
 
-    // A process that outlives its service is an ordinary one from then on.
+    // A process that outlives its service looks like the next two cases.
     let fake = new("outlived")?;
     let pid = fake.pid().unwrap();
     let (target, _) = find(pid)?;
     refuses(&target, "尚未退出");
     assert!(fake.pid().is_none() && running(pid));
-    refuses(&target, "服务已变化");
+    refuses(&target, "服务管理器");
     let (target, detail) = find(pid)?;
-    assert_eq!((detail.refusal, target.service.as_ref()), (None, None));
-    println!("{}", end(&target, &policy)?);
-    assert!(!running(pid));
+    assert!(target.service.is_none() && detail.refusal.is_some());
+    refuses(&target, "服务管理器");
+    assert!(running(pid));
+    let h = open(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, "")?;
+    unsafe { TerminateProcess(h.0, 1) }?;
 
-    // But never one in which a service is starting, however long that takes.
+    // Windows leaves out a running service that administrators may not query.
+    let allow = |fake: &Fake, administrators: &str| -> Result<()> {
+        let rights = format!("D:(A;;GA;;;SY)(A;;{administrators};;;BA)");
+        let done = Command::new("sc.exe")
+            .args(["sdset", &fake.name, &rights])
+            .status()?;
+        ensure!(done.success(), "sc sdset failed");
+        Ok(())
+    };
+    let hidden = new("hidden")?;
+    let pid = hidden.pid().unwrap();
+    let (before, detail) = find(pid)?;
+    assert!(before.service.is_some() && detail.refusal.is_none());
+    allow(&hidden, "CCSWRC")?;
+    assert!(!hosts()?.values().flatten().any(|s| s.name == hidden.name));
+    let (target, detail) = find(pid)?;
+    assert!(target.service.is_none() && detail.refusal.is_some());
+    for target in [target, before] {
+        refuses(&target, "服务管理器");
+    }
+    assert_eq!(hidden.pid(), Some(pid));
+    assert_eq!(status(&hidden.sc)?.dwCurrentState, SERVICE_RUNNING);
+
+    // Nor is there always one while it is starting, however long that takes.
     let before: Vec<_> = process::snapshot()?.iter().map(|(pid, ..)| *pid).collect();
     let seen = std::thread::scope(|scope| -> Result<usize> {
         let start = scope.spawn(|| Fake::new(&agent, "lazy", &[], "", "LocalSystem"));
@@ -859,12 +876,9 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
                     process: p,
                     service: None,
                 };
-                let hosts = hosts()?;
-                let named = hosts.contains_key(&target.process.pid);
-                ensure!(named || hosts.contains_key(&0), "taken for a leftover");
                 let e = end(&target, &policy).unwrap_err();
                 if seen == 0 {
-                    println!("while starting, named {named}: {e:#}");
+                    println!("while starting: {e:#}");
                 }
                 seen += 1;
             }
@@ -933,11 +947,7 @@ fn isolated_services_and_their_processes_end_only_as_asked() -> Result<()> {
     // A service can keep even administrators from stopping it.
     let locked = new("locked")?;
     let pid = locked.pid();
-    let rights = "D:(A;;GA;;;SY)(A;;CCLCSWLOCRRC;;;BA)";
-    let done = Command::new("sc.exe")
-        .args(["sdset", &locked.name, rights])
-        .status()?;
-    ensure!(done.success(), "sc sdset failed");
+    allow(&locked, "CCLCSWLOCRRC")?;
     refuses(&find(pid.unwrap())?.0, "权限不足");
     assert_eq!(locked.pid(), pid);
     assert!(bystander.pid().is_some());

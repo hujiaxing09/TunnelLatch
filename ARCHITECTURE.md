@@ -156,7 +156,7 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 
 1. 向后台服务重新取得保护列表。打开进程并一直持有句柄，在此期间 Windows 不会把这个 PID 分给别的进程。核对创建时间和完整路径与用户看到的一致。
 2. 重新枚举进程，确认它在保护范围内，或能沿父子关系追溯到在保护范围内的进程。父进程的创建时间必须早于子进程。经过资源管理器、`svchost.exe` 等系统进程的关系不算，它们会启动任何程序。父进程已退出、无法追溯的进程不能结束。
-3. 从[服务管理器](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw)读取每个进程承载的服务。没有服务的是普通进程，只结束这一个实例。
+3. 从[服务管理器](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw)读取每个进程承载的服务。没有服务、也不是由服务管理器启动的是普通进程，只结束这一个实例。
 4. 恰好承载一个服务，且服务类型为独占进程时，用 [ControlService](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-controlservice) 请求正常停止。界面和用户确认时显示的服务必须一致，不会把停止服务变成结束进程，也不会反过来。
 
 | 情况 | 处理 |
@@ -164,8 +164,7 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 | [关键进程](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocesscritical)、Windows 目录中的系统进程、Windows 自带程序承载的服务 | 拒绝 |
 | TunnelLatch 界面自身和后台服务 | 拒绝 |
 | 共享进程（服务类型为共享，或承载多个服务），即使当前只剩一个服务 | 拒绝，列出服务名 |
-| 由服务管理器启动、没有承载服务，且有服务正在启动但尚未给出 PID | 拒绝，等待服务完成启动 |
-| 服务已停止，原进程没有退出 | 按普通进程处理，可以结束 |
+| 由服务管理器启动，但服务列表中没有它承载的服务 | 拒绝。服务可能正在启动或已停止，也可能仍在运行但不允许当前账户查询，[Windows 会直接略过这类服务](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw#remarks)，不报告错误 |
 | 受 Windows [进程保护](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_protection_level_information)（PPL）的进程 | 拒绝，说明管理员也不能结束 |
 | 其他已登录用户桌面中的进程 | 拒绝，提示切换用户 |
 | 服务列表、会话、关键进程标志中任何一项读取失败 | 拒绝 |

@@ -136,8 +136,6 @@ struct Facts<'a> {
     services: Option<&'a [Service]>,
     /// Started by the service manager.
     managed: Option<bool>,
-    /// A service is about to run, and Windows does not say yet in which process.
-    starting: bool,
 }
 
 impl Facts<'_> {
@@ -176,10 +174,11 @@ impl Facts<'_> {
             _ => {}
         }
         match services {
-            [] if self.managed.is_none() || self.managed == Some(true) && self.starting => {
-                no("它由 Windows 服务管理器启动，可能有服务正在其中启动，请稍后刷新")
-            }
-            // Also what is left of a service that has stopped.
+            // No service in the list does not mean that it has stopped. Windows
+            // leaves out those that the user may not query, without a word.
+            [] if self.managed != Some(false) => no(
+                "它由 Windows 服务管理器启动，但无法确认其中的服务，不能结束。服务可能正在启动、刚刚停止，或不允许查询",
+            ),
             [] => None,
             _ if within(path, &place.windows) => {
                 no("这是 Windows 自带程序承载的服务，不能在这里停止")
@@ -245,8 +244,7 @@ impl Drop for Sc {
     }
 }
 
-/// Which services run in which process. Those that Windows is starting can have
-/// the PID 0.
+/// Which services run in which process, as far as the user may query them.
 type Hosts = HashMap<u32, Vec<Service>>;
 
 fn service_manager() -> Result<Sc> {
@@ -480,8 +478,6 @@ fn end_within(
         .filter(|row| row.created == created && row.path == path)
         .context("它已不属于已登记的应用，请刷新")?;
     let entries = process::snapshot()?;
-    // Read after the process was there. Windows names a service as starting
-    // before it starts the process.
     let hosts = hosts()?;
     let services = hosts.get(&p.pid).map(Vec::as_slice).unwrap_or_default();
     let facts = Facts {
@@ -492,7 +488,6 @@ fn end_within(
         shielded: shielded(&h),
         services: Some(services),
         managed: managed(&entries, current.parent),
-        starting: hosts.contains_key(&0),
     };
     if let Some(reason) = facts.refusal(&place) {
         bail!("{reason}");
@@ -693,7 +688,6 @@ impl Meter {
                 shielded: shielded(&h),
                 services,
                 managed: managed(&entries, p.parent),
-                starting: hosts.as_ref().is_none_or(|hosts| hosts.contains_key(&0)),
             };
             details.insert(
                 key(p),
