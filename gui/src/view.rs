@@ -128,6 +128,25 @@ pub(super) fn tile(icons: &mut app_icon::Icons, p: &Painter, pos: Pos2, path: &s
     }
 }
 
+/// The icon that Windows shows for the entry, or else that of its program.
+pub(super) fn entry_tile(
+    icons: &mut app_icon::Icons,
+    p: &Painter,
+    pos: Pos2,
+    entry: &package::Entry,
+    size: f32,
+) {
+    let path = format!("{}{}", app_icon::ENTRIES, entry.id);
+    if let Some(id) = icons.get(p.ctx(), &path) {
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        p.image(id, center(pos, size, size), whole, WHITE);
+    } else if entry.exe.is_empty() {
+        tile(icons, p, pos, &entry.title, size);
+    } else {
+        tile(icons, p, pos, &entry.exe, size);
+    }
+}
+
 impl Panel {
     pub fn draw(&mut self, ctx: &Context) {
         let c = Colors::new(self.dark);
@@ -757,13 +776,16 @@ impl Panel {
                     "暂不能启动\n请先退出本组的旧实例，等待授权\n{}",
                     s.waiting_note
                 ),
+                Status::Active if package::is(path) => {
+                    "从开始菜单登记的入口启动，有多个入口时由你选择".into()
+                }
                 Status::Active => "启动一个新实例".into(),
                 Status::Blocked => format!("暂不能启动，当前仅保留阻断\n{}", s.reason),
                 _ => "暂不能启动\n保护未开启，请先点击上方的「开启保护」".into(),
             })
             .clicked()
             {
-                self.next = Some(Action::Launch(path.clone()));
+                self.next = Some(Action::Launch(path.clone(), None));
             }
             if button_with_id(
                 ui,

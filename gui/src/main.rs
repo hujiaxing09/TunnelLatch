@@ -18,7 +18,7 @@ mod tasks;
 mod view;
 
 use anyhow::Context as _;
-use control::{Action, Report, Status, Tone, Update};
+use control::{Action, Reply, Report, Status, Tone, Update};
 use desktop::Ask;
 use eframe::egui::*;
 use std::{
@@ -46,6 +46,7 @@ enum Dialog {
     Confirm(String, String, Action),
     End(tasks::Target, Option<owner::Owner>),
     Process(tasks::Target, Option<owner::Owner>),
+    Launch(package::Choice),
     Loopback(loopback::Edit),
     Coverage(coverage::Edit),
     Details(String),
@@ -94,6 +95,12 @@ impl Panel {
                     .iter()
                     .map(|p| tunnellatch::wfp::lower(&p.path)),
             );
+        }
+        if let Some(Dialog::Launch(choice)) = &self.dialog {
+            for entry in &choice.entries {
+                let icon = format!("{}{}", app_icon::ENTRIES, entry.id);
+                paths.extend([&icon, &entry.exe].map(|p| tunnellatch::wfp::lower(p)));
+            }
         }
         self.icons.retain(&paths);
     }
@@ -239,9 +246,10 @@ impl Panel {
         if let Some(reply) = update.reply {
             self.busy = false;
             match reply {
-                Ok(s) if !s.is_empty() => self.message(s, false),
+                Ok(Reply::Done(s)) if s.is_empty() => {}
+                Ok(Reply::Done(s)) => self.message(s, false),
+                Ok(Reply::Choose(choice)) => self.dialog = Some(Dialog::Launch(choice)),
                 Err(e) => self.message(format!("{e:#}"), true),
-                _ => {}
             }
         }
     }

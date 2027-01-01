@@ -15,6 +15,7 @@ impl Panel {
             }
             Dialog::End(t, _) => (Id::new(("end", t.process.pid)), "结束这个进程？"),
             Dialog::Process(t, _) => (Id::new(("process", t.process.pid)), "进程详细信息"),
+            Dialog::Launch(d) => (Id::new(("entries", &d.path)), "选择要启动的入口"),
             Dialog::Loopback(d) => (Id::new(("loopback", &d.path)), "本机回环访问"),
             Dialog::Coverage(d) => (Id::new(("coverage", &d.path)), "保护范围"),
         };
@@ -58,7 +59,7 @@ impl Panel {
 
                 let footer = !matches!(
                     dialog,
-                    Dialog::Adapter | Dialog::Details(_) | Dialog::Process(..)
+                    Dialog::Adapter | Dialog::Details(_) | Dialog::Process(..) | Dialog::Launch(_)
                 );
                 let height = (screen.height() - if footer { 216. } else { 156. }).clamp(90., 454.);
                 ui.spacing_mut().scroll = eframe::egui::style::ScrollStyle::solid();
@@ -74,6 +75,7 @@ impl Panel {
                         match &mut dialog {
                             Dialog::Adapter => self.adapters(ui, c),
                             Dialog::Source(a) => close |= self.sources(ui, c, a),
+                            Dialog::Launch(d) => close |= self.entries(ui, c, d),
                             Dialog::Loopback(d) => d.show(ui, c),
                             Dialog::Coverage(d) => d.show(ui, c),
                             Dialog::End(t, owner) => {
@@ -129,6 +131,9 @@ impl Panel {
         if !close && !dismissed && self.dialog.is_none() {
             self.dialog = Some(dialog);
         } else {
+            if matches!(dialog, Dialog::Launch(_)) {
+                self.prune_icons();
+            }
             ctx.request_repaint();
         }
     }
@@ -279,6 +284,51 @@ impl Panel {
                 self.dialog = Some(Dialog::Source(a.clone()));
             }
         }
+    }
+
+    /// Nothing is marked from the start, so that no key can start the wrong one.
+    fn entries(&mut self, ui: &mut Ui, c: Colors, choice: &package::Choice) -> bool {
+        let note = "此应用在开始菜单中登记了多个入口，请选择一个。将以当前登录用户的身份启动。";
+        wrapped(ui, note, c.dim);
+        for entry in &choice.entries {
+            let reason = if self.busy {
+                Some(BUSY)
+            } else {
+                entry.refusal.as_deref()
+            };
+            let on = reason.is_none();
+            let r = rect(ui, 62.);
+            let response = hit_with_id(ui, Id::new(("entry", &entry.id)), r, on);
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, &entry.title));
+            let p = ui.painter();
+            let hover = on && (response.hovered() || response.has_focus());
+            p.rect_filled(r, 10, if hover { c.soft } else { c.bg });
+            if response.has_focus() {
+                p.rect_stroke(r, 10, (1.5, c.blue), StrokeKind::Inside);
+            }
+            let icon = r.left_center() + vec2(33., 0.);
+            view::entry_tile(&mut self.icons, p, icon, entry, 38.);
+            let area = slot(r, 66., 18.);
+            let fg = if on { c.fg } else { c.dim };
+            let above = area.translate(vec2(0., -11.));
+            line(p, above, &entry.title, 14.5, fg, true);
+            // Two entries can have the same name.
+            let app = entry.id.split_once('!').map_or("", |(_, app)| app);
+            let (below, color) = match &entry.refusal {
+                Some(reason) => (format!("{app}  ·  {reason}"), c.amber),
+                None => (format!("{app}  ·  {}", process::name(&entry.exe)), c.dim),
+            };
+            let place = area.translate(vec2(0., 11.));
+            line(p, place, &below, 12., color, false);
+            let clicked = response.clicked();
+            response.on_hover_text(reason.unwrap_or(&entry.exe));
+            if clicked {
+                let id = Some(entry.id.clone());
+                self.next = Some(Action::Launch(choice.path.clone(), id));
+                return true;
+            }
+        }
+        false
     }
 
     fn sources(&mut self, ui: &mut Ui, c: Colors, a: &Adapter) -> bool {

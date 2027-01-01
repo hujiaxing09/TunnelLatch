@@ -579,7 +579,7 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     panel.receive(
         Update {
             report,
-            reply: Some(Ok(String::new())),
+            reply: Some(Ok(Reply::Done(String::new()))),
         },
         None,
     );
@@ -1138,6 +1138,90 @@ fn a_service_is_stopped_and_what_must_stay_cannot_be_ended() {
     assert!(panel.dialog.is_none() && panel.next.is_none());
 }
 
+const PACKAGE: &str = r"C:\Program Files\WindowsApps\Vendor.Suite_2.0.0.0_x64__0123456789abc";
+
+fn choice() -> package::Choice {
+    let entry = |app: &str, title: &str, exe: &str, refusal: Option<&str>| package::Entry {
+        id: format!("Vendor.Suite_0123456789abc!{app}"),
+        title: title.into(),
+        exe: match exe {
+            "" => String::new(),
+            exe => format!(r"{PACKAGE}\{exe}"),
+        },
+        refusal: refusal.map(str::to_owned),
+    };
+    package::Choice {
+        path: format!(r"{PACKAGE}\Viewer.exe"),
+        entries: vec![
+            entry("Viewer", "Vendor 查看器", "Viewer.exe", None),
+            entry("Editor", "Vendor 编辑器", r"bin\Editor.exe", None),
+            entry("Web", "Vendor Web", "", Some("无法确认它启动的程序")),
+        ],
+    }
+}
+
+#[test]
+fn several_entries_are_a_question_that_only_a_choice_answers() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    panel.busy = true;
+    let ask = |panel: &mut Panel| {
+        let update = Update {
+            report: panel.report.clone(),
+            reply: Some(Ok(Reply::Choose(choice()))),
+        };
+        panel.receive(update, None);
+    };
+    ask(&mut panel);
+    assert!(!panel.busy && panel.next.is_none());
+    let shown = look(&ctx, &mut panel, vec2(1080., 720.));
+    for text in [
+        "Vendor 查看器",
+        "Vendor 编辑器",
+        "Vendor Web",
+        "Viewer  ·  Viewer.exe",
+        "Editor  ·  Editor.exe",
+        "Web  ·  无法确认它启动的程序",
+    ] {
+        assert!(shown.iter().any(|(t, _)| t == text), "{text}");
+    }
+    let row = |ctx: &Context, n: usize| {
+        let id = Id::new(("entry", &choice().entries[n].id));
+        ctx.read_response(id).unwrap()
+    };
+    // No key answers by itself, and the one that cannot start stays.
+    for key in [Key::Enter, Key::Space] {
+        key_press(&ctx, &mut panel, key, Modifiers::NONE);
+        assert!(panel.next.is_none() && panel.dialog.is_some());
+    }
+    click(&ctx, &mut panel, row(&ctx, 2).rect.center());
+    assert!(panel.next.is_none() && panel.dialog.is_some());
+    let wanted = choice().entries[1].id.clone();
+    for by_key in [false, true] {
+        settle(&ctx, &mut panel);
+        if by_key {
+            row(&ctx, 1).request_focus();
+            key_press(&ctx, &mut panel, Key::Enter, Modifiers::NONE);
+        } else {
+            click(&ctx, &mut panel, row(&ctx, 1).rect.center());
+        }
+        assert!(panel.dialog.is_none());
+        let Some(Action::Launch(path, Some(id))) = panel.next.take() else {
+            panic!("nothing was chosen");
+        };
+        assert_eq!((path, &id), (choice().path, &wanted));
+        ask(&mut panel);
+    }
+    // Leaving it starts nothing. Nothing can be chosen while something runs.
+    panel.busy = true;
+    settle(&ctx, &mut panel);
+    click(&ctx, &mut panel, row(&ctx, 1).rect.center());
+    assert!(panel.next.is_none());
+    key_press(&ctx, &mut panel, Key::Escape, Modifiers::NONE);
+    assert!(panel.dialog.is_none() && panel.next.is_none());
+}
+
 #[test]
 fn rows_and_confirmations_say_whose_process_it_is() {
     let ctx = Context::default();
@@ -1310,6 +1394,7 @@ impl eframe::App for Gallery {
             "unknown",
             "blocked",
             "end",
+            "entries",
         ];
         if self.1 >= names.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1422,6 +1507,7 @@ impl eframe::App for Gallery {
                     s.reason = "所选网卡已断开".into();
                     self.0.report.adapters = Some(Vec::new());
                 }
+                17 => self.0.dialog = Some(Dialog::Launch(choice())),
                 16 => {
                     self.0.page = Page::Processes;
                     let main = self.0.report.groups.as_ref().unwrap()[0].main.clone();

@@ -1,5 +1,7 @@
 use crate::{
-    owner, package, process,
+    owner,
+    package::{self, Launch},
+    process,
     tasks::{self, Target},
 };
 use anyhow::{Context, Result, ensure};
@@ -239,11 +241,20 @@ impl Report {
     }
 }
 
+/// What came of an action.
+#[derive(Debug)]
+pub enum Reply {
+    Done(String),
+    /// Nothing was started yet.
+    Choose(package::Choice),
+}
+
 #[derive(Clone)]
 pub enum Action {
     Edit(String),
     Batch(String),
-    Launch(String),
+    /// The second part is the entry of a package that the user has chosen.
+    Launch(String, Option<String>),
     End(Target),
     /// Show a file in its folder.
     Locate(String),
@@ -274,13 +285,13 @@ impl Action {
         }
     }
 
-    fn apply(&self) -> Result<String> {
-        match self {
-            Self::Batch(command) => crate::batch::submit(command, pipe::request),
+    fn apply(&self) -> Result<Reply> {
+        let done = match self {
+            Self::Batch(command) => crate::batch::submit(command, pipe::request)?,
             Self::Edit(cmd) => {
                 let (op, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
                 pipe::request(cmd)?;
-                Ok(match op {
+                match op {
                     "add" => format!("已添加 {}", process::name(arg)),
                     "cover" => format!("已更新 {} 的保护范围", process::name(arg)),
                     "remove-path" => format!("已移除 {}", process::name(arg)),
@@ -292,30 +303,34 @@ impl Action {
                     "loopback" => "已更新本机回环访问设置".into(),
                     "disable" => "已停用保护，程序可直接联网".into(),
                     _ => "已提交保护策略，请查看各程序的授权状态".into(),
-                })
+                }
             }
-            Self::Launch(path) => {
+            Self::Launch(path, entry) => {
                 let state = pipe::request(&format!("prepare {path}"))?;
                 let state: Snapshot = toml::from_str(&state)?;
                 if package::is(path) {
-                    package::launch(path, &state)?;
+                    match package::launch(path, entry.as_deref(), &state)? {
+                        Launch::Started(title) => format!("已请求启动 {title}"),
+                        Launch::Choose(choice) => return Ok(Reply::Choose(choice)),
+                    }
                 } else {
                     let image = current_image(&state, path)?;
                     process::launch(&image).context("资源管理器未能启动程序")?;
+                    format!("已请求启动 {}", process::name(path))
                 }
-                Ok(format!("已请求启动 {}", process::name(path)))
             }
             Self::End(target) => {
                 let now: Snapshot = toml::from_str(&pipe::request("snapshot")?)?;
-                tasks::end(target, &now)
+                tasks::end(target, &now)?
             }
             Self::Locate(path) => {
                 process::locate(path).context("无法打开文件位置")?;
-                Ok(String::new())
+                String::new()
             }
-            Self::Done(result) => result.clone().map_err(anyhow::Error::msg),
-            Self::Refresh | Self::Network => Ok(String::new()),
-        }
+            Self::Done(result) => result.clone().map_err(anyhow::Error::msg)?,
+            Self::Refresh | Self::Network => String::new(),
+        };
+        Ok(Reply::Done(done))
     }
 }
 
@@ -336,7 +351,7 @@ fn current_image(state: &Snapshot, path: &str) -> Result<String> {
 
 pub struct Update {
     pub report: Report,
-    pub reply: Option<Result<String>>,
+    pub reply: Option<Result<Reply>>,
 }
 
 fn network_changed(pending: &AtomicBool, wake: &Sender<Action>) {
@@ -373,7 +388,11 @@ pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Up
                 Ok(action @ Action::End(_)) => {
                     let back = back.clone();
                     thread::spawn(move || {
-                        let result = action.apply().map_err(|e| format!("{e:#}"));
+                        let result = match action.apply() {
+                            Ok(Reply::Done(text)) => Ok(text),
+                            Ok(Reply::Choose(_)) => Ok(String::new()),
+                            Err(e) => Err(format!("{e:#}")),
+                        };
                         let _ = back.send(Action::Done(result));
                     });
                     None
@@ -473,11 +492,15 @@ mod tests {
             get("TL_TEST_REFUSED"),
             get("TL_TEST_SCOPE"),
         );
+        // `id=name=color` of every entry that has to be offered, and the ID of
+        // the one that the user picks.
+        let (offers, pick) = (get("TL_TEST_OFFERS"), get("TL_TEST_PICK"));
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
         let scope = scope.trim_end_matches('*');
-        let result = if scope.is_empty() {
-            Action::Launch(path.clone()).apply()
-        } else {
+        let launch = |entry: Option<&str>| -> Result<Reply> {
+            if scope.is_empty() {
+                return Action::Launch(path.clone(), entry.map(str::to_owned)).apply();
+            }
             let state = Snapshot {
                 paths: vec![path.clone()],
                 scopes: vec![scope.trim_matches('-').into()],
@@ -494,16 +517,40 @@ mod tests {
                     assert!(done.unwrap().success(), "the update was not installed");
                 }
             };
-            package::launch_after(&path, &state, install).map(|()| String::new())
+            package::launch_after(&path, entry, &state, install).map(|launch| match launch {
+                Launch::Started(title) => Reply::Done(title),
+                Launch::Choose(choice) => Reply::Choose(choice),
+            })
         };
-        println!("{result:?}");
+        let before = running(&starts)?;
+        let clock = Instant::now();
+        let mut result = launch(None);
+        println!("{result:#?} after {} ms", clock.elapsed().as_millis());
+        if !offers.is_empty() {
+            let Ok(Reply::Choose(choice)) = result else {
+                anyhow::bail!("there was no choice");
+            };
+            let mut found = Vec::new();
+            for entry in &choice.entries {
+                let app = entry.id.split_once('!').unwrap().1;
+                found.push(format!("{app}={}={}", entry.title, color(&entry.id)));
+            }
+            found.sort();
+            ensure!(found == offers.split('|').collect::<Vec<_>>(), "{found:?}");
+            thread::sleep(Duration::from_secs(1));
+            ensure!(running(&starts)? == before, "started without a choice");
+            let wanted = format!("!{pick}");
+            let entry = choice.entries.iter().find(|e| e.id.ends_with(&wanted));
+            result = launch(Some(&entry.context("no such entry")?.id));
+            println!("{result:?}");
+        }
         if !refused.is_empty() {
             let e = format!("{:#}", result.err().context("it was started")?);
             let reason = match refused.as_str() {
                 "permit" => "未获得该程序的联网授权",
                 "waiting" => "旧实例",
                 "scope" => "只保护当前版本",
-                "entries" => "多个入口",
+                "hidden" => "没有登记此应用的入口",
                 "missing" => "没有安装此应用包",
                 _ => anyhow::bail!("unknown reason {refused}"),
             };
@@ -511,7 +558,7 @@ mod tests {
             ensure!(!package::is(&path) || scope.is_empty() || e.contains("开始菜单"));
             return Ok(());
         }
-        result?;
+        ensure!(matches!(result?, Reply::Done(_)), "there was a choice");
         for _ in 0..100 {
             thread::sleep(Duration::from_millis(100));
             let rows = process::list(std::slice::from_ref(&starts), &[])?.rows;
@@ -529,10 +576,38 @@ mod tests {
                 };
                 println!("{}", tasks::end(&target, &state)?);
                 ensure!(identity.is_some() == package::is(&path), "package identity");
+                ensure!(pick.is_empty() || identity.unwrap().ends_with(&format!("!{pick}")));
                 return Ok(());
             }
         }
         anyhow::bail!("{starts} is not running")
+    }
+    /// Programs that were started from the folder of this one.
+    fn running(program: &str) -> Result<usize> {
+        let Some((folder, _)) = program.rsplit_once('\\') else {
+            return Ok(0);
+        };
+        let tree = tunnellatch::wfp::lower(&format!("{folder}\\"));
+        let trees = [(tree, tunnellatch::wfp::lower(program))];
+        let rows = process::list(&[program.to_owned()], &trees)?.rows;
+        Ok(rows.iter().filter(|p| p.protected).count())
+    }
+    /// The color in the middle of the icon that Windows has for the entry.
+    fn color(entry: &str) -> &'static str {
+        let entry = entry.to_owned();
+        let icon = thread::spawn(move || crate::app_icon::load(&entry));
+        let Some(icon) = icon.join().unwrap() else {
+            return "none";
+        };
+        let [w, h] = icon.size;
+        match icon[(w / 2, h / 2)].to_array() {
+            [200..=255, 0..=50, 0..=50, 255] => "red",
+            [0..=50, 0..=50, 200..=255, 255] => "blue",
+            other => {
+                println!("{other:?}");
+                "other"
+            }
+        }
     }
     #[test]
     fn unreadable_processes_are_never_reported_as_stopped() {
