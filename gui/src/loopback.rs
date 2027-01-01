@@ -21,11 +21,11 @@ const MODES: [(&str, &str); 3] = [
     ("自定义端口", "只允许访问登记的 127.0.0.0/8 端口"),
 ];
 
-pub fn describe(mode: &Loopback) -> String {
+pub fn label(mode: &Loopback) -> &'static str {
     match mode {
-        Loopback::Strict => "严格".into(),
-        Loopback::Compatible => "兼容".into(),
-        Loopback::Ports(_) => format!("端口 {mode}"),
+        Loopback::Strict => "严格",
+        Loopback::Compatible => "兼容",
+        Loopback::Ports(_) => "自定义",
     }
 }
 

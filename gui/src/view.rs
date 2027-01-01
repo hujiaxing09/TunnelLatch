@@ -17,12 +17,10 @@ const NAV: [(Page, &str, &str); 4] = [
 
 pub const BUSY: &str = "正在处理上一个操作，请稍候";
 
-/// Empty for the strict default. A wider mode is always visible in the list.
+/// The ports stay in the dialog that changes them.
 fn loopback_note(s: &policy::Snapshot, path: &str) -> String {
-    s.loopback_of(path)
-        .filter(|mode| !mode.is_strict())
-        .map(|mode| format!("本机回环 {}", loopback::describe(mode)))
-        .unwrap_or_default()
+    let mode = s.loopback_of(path).map_or("严格", loopback::label);
+    format!("本机回环 {mode}")
 }
 
 // Offscreen rows can disappear between key-down and activation. A path
@@ -39,8 +37,9 @@ fn loopback_button(
     locked: Option<&str>,
 ) -> Response {
     let note = loopback_note(s, path);
-    let state = if note.is_empty() {
-        "本机回环 严格。点击修改".into()
+    let strict = s.loopback_of(path).is_none_or(|mode| mode.is_strict());
+    let state = if strict {
+        format!("{note}。点击修改")
     } else if !s.enabled {
         format!("{note}\n保护开启后生效")
     } else if !s.loopback_issue.is_empty() {
@@ -50,11 +49,7 @@ fn loopback_button(
     } else {
         format!("{note}\n已授权，与所选网卡是否在线无关")
     };
-    let kind = if note.is_empty() {
-        Kind::Ghost
-    } else {
-        Kind::Soft
-    };
+    let kind = if strict { Kind::Ghost } else { Kind::Soft };
     button_with_id(
         ui,
         protection_id(path, "loopback"),
@@ -617,25 +612,14 @@ impl Panel {
                 c.fg,
                 true,
             );
-            let note = loopback_note(s, path);
             let scope = s.scope_of(path);
             let place = match scope {
-                Some(scope) => format!("更新后仍受保护  ·  {}", scope::label(scope)),
+                Some(scope) => scope::label(scope),
                 None => format!("仅此路径  ·  {path}"),
             };
-            let detail = if note.is_empty() {
-                place
-            } else {
-                format!("{note}  ·  {place}")
-            };
-            line(
-                p,
-                area.translate(vec2(0., 12.)),
-                &detail,
-                12.5,
-                if note.is_empty() { c.dim } else { c.amber },
-                false,
-            );
+            let detail = format!("{}  ·  {place}", loopback_note(s, path));
+            let below = area.translate(vec2(0., 12.));
+            line(p, below, &detail, 12.5, c.dim, false);
             let running = self.report.running(path);
             let waiting = s.group_waiting(path);
             let hint = format!("{path}\n仅统计已加入保护列表的实例。点击查看进程。");
@@ -845,20 +829,9 @@ impl Panel {
                     c.fg,
                     true,
                 );
-                let note = loopback_note(s, child);
-                let detail = if note.is_empty() {
-                    child.clone()
-                } else {
-                    format!("{note}  ·  {child}")
-                };
-                line(
-                    p,
-                    area.translate(vec2(0., 10.)),
-                    &detail,
-                    12.,
-                    if note.is_empty() { c.dim } else { c.amber },
-                    false,
-                );
+                let detail = format!("{}  ·  {child}", loopback_note(s, child));
+                let below = area.translate(vec2(0., 10.));
+                line(p, below, &detail, 12., c.dim, false);
                 ui.interact(area, protection_id(child, "child-details"), Sense::hover())
                     .on_hover_text(child);
                 if loopback_button(

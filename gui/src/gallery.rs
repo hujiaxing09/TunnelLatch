@@ -92,6 +92,32 @@ fn fixture() -> Panel {
     p
 }
 
+/// Every text on the screen and its color.
+fn texts(output: FullOutput) -> Vec<(String, Color32)> {
+    let text = |shape| match shape {
+        Shape::Text(text) => {
+            let color = text.galley.job.sections[0].format.color;
+            Some((text.galley.job.text.clone(), color))
+        }
+        _ => None,
+    };
+    let shapes = output.shapes.into_iter();
+    shapes.filter_map(|s| text(s.shape)).collect()
+}
+
+/// What a window of this size shows, once it has measured itself.
+fn look(ctx: &Context, panel: &mut Panel, size: Vec2) -> Vec<(String, Color32)> {
+    let mut shown = Vec::new();
+    for _ in 0..3 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        shown = texts(ctx.run(input, |ctx| panel.draw(ctx)));
+    }
+    shown
+}
+
 fn only(process: Process) -> Target {
     Target {
         process,
@@ -344,6 +370,41 @@ fn bulk_add_lists_every_image_and_submits_only_the_checked_ones() {
     assert!(panel.dialog.is_none());
     assert!(matches!(panel.next.take(), Some(Action::Batch(cmd))
         if cmd == r"add-children C:\Apps\Browser\Browser.exe|C:\Other\Renderer.exe"));
+}
+
+#[test]
+fn the_list_names_scope_and_loopback_in_plain_text() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = grouped_fixture();
+    let s = panel.report.policy.as_mut().unwrap();
+    let root = s.paths[0].clone();
+    s.scopes = vec![String::new(); s.paths.len()];
+    s.scopes[1] = r"D:\工作目录\测试程序 A\".into();
+    s.loopback = ["8080,9000", "compatible", "strict", "strict", "443"]
+        .map(|mode| mode.parse().unwrap())
+        .into();
+    s.loopback_granted = true;
+    panel.expanded_families.insert(root.clone());
+    let shown = look(&ctx, &mut panel, vec2(1500., 1000.));
+    let dim = style::Colors::new(false).dim;
+    for text in [
+        format!("本机回环 自定义  ·  仅此路径  ·  {root}"),
+        r"本机回环 兼容  ·  D:\工作目录\测试程序 A\*".into(),
+        r"本机回环 严格  ·  仅此路径  ·  C:\Program Files\TunnelLatch\tlprobe.exe".into(),
+        r"本机回环 自定义  ·  D:\Shared Tools\Renderer.exe".into(),
+    ] {
+        let found = shown.contains(&(text.clone(), dim));
+        assert!(found, "{text} not in {shown:#?}");
+    }
+    for (text, _) in &shown {
+        for gone in ["8080", "443", "更新后仍受保护"] {
+            assert!(!text.contains(gone), "{text}");
+        }
+    }
+    // The number of wider rules is still said above the list.
+    let risk = "3 条规则可访问本机回环";
+    assert!(shown.iter().any(|(t, _)| t.contains(risk)));
 }
 
 #[test]
