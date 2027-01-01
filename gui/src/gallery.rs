@@ -1070,6 +1070,10 @@ fn render_gallery() {
 }
 struct Gallery(Panel, usize, usize);
 impl eframe::App for Gallery {
+    fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
+        style::backdrop(visuals)
+    }
+
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let names = [
             "overview",

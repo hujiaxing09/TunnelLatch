@@ -3,7 +3,6 @@ use crate::{
     tasks::{self, Target},
 };
 use anyhow::{Context, Result, ensure};
-use eframe::egui::Context as Gui;
 use std::{
     sync::{
         Arc,
@@ -132,6 +131,26 @@ impl Report {
             Status::Blocked => "仅保留阻断",
             Status::Active => "保护已开启",
         }
+    }
+
+    /// Whether anything but the usage of the processes is different. Programs
+    /// that are at work change that all the time.
+    pub fn differs(&self, old: &Self) -> bool {
+        let Self {
+            installed,
+            policy,
+            error,
+            adapters,
+            groups,
+            unreadable,
+            details: _,
+        } = self;
+        *installed != old.installed
+            || *policy != old.policy
+            || *error != old.error
+            || *adapters != old.adapters
+            || *groups != old.groups
+            || *unreadable != old.unreadable
     }
 
     /// Protected instances of a main program and its saved children.
@@ -322,9 +341,8 @@ fn network_changed(pending: &AtomicBool, wake: &Sender<Action>) {
     }
 }
 
-/// `notify` runs after every update. The window may be hidden, and then
-/// requesting a repaint does nothing.
-pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Update>) {
+/// `notify` runs after every update.
+pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Update>) {
     let (commands, jobs) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let wake = commands.clone();
@@ -373,7 +391,6 @@ pub fn start(ctx: Gui, notify: impl Fn() + Send + 'static) -> (Sender<Action>, R
                     break;
                 }
                 notify();
-                ctx.request_repaint();
             }
         }
         if com.is_ok() {
@@ -406,6 +423,15 @@ mod tests {
         pending.store(false, Ordering::Relaxed);
         network_changed(&pending, &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::Network)));
+    }
+    #[test]
+    fn usage_alone_makes_no_difference_outside_the_monitor() {
+        let old = Report::default();
+        let mut new = old.clone();
+        new.details.insert((1, 1), Default::default());
+        assert!(new != old && !new.differs(&old));
+        new.groups = Some(Vec::new());
+        assert!(new.differs(&old));
     }
     #[test]
     fn launches_the_updated_version_inside_the_same_scope_only() {
