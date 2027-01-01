@@ -95,6 +95,39 @@ try {
             Get-Content -LiteralPath $license.FullName -Raw -Encoding UTF8 | Add-Content -LiteralPath $notices -Encoding UTF8
         }
     }
+    # Parts of these two are in the programs as well, but they are no packages.
+    # Their own files go into the archive, and as text into the list for the
+    # installed version.
+    $originals = New-Item -ItemType Directory -Path (Join-Path $stage 'licenses')
+    $docs = Join-Path (rustc --print sysroot) 'share\doc\rust'
+    $page = Get-Item -LiteralPath (Join-Path $docs 'COPYRIGHT-library.html')
+    $html = Get-Content -LiteralPath $page.FullName -Raw -Encoding UTF8
+    $named = [regex]::Matches($html, '<b>License:</b>([^<]*)') | ForEach-Object { $_.Groups[1].Value -split '[\s/()]+' } | Sort-Object -Unique
+    # The rest of this folder is about the compiler.
+    $texts = @(Get-ChildItem -LiteralPath (Join-Path $docs 'licenses') -File | Where-Object { $_.BaseName -in $named })
+    foreach ($name in 'MIT','Apache-2.0') { if ($name -notin $texts.BaseName) { throw "The Rust toolchain has no text of the license $name." } }
+    $library = New-Item -ItemType Directory -Path (Join-Path $originals.FullName 'rust-library')
+    @($page) + $texts | Copy-Item -Destination $library.FullName
+    $text = $html -replace '(?s)^.*?<body>' -replace '<a href="(http[^"]*)">\1</a>', '$1' -replace '<a href="(http[^"]*)">([^<]*)</a>', '$2 ($1)' -replace '<[^>]+>'
+    $text = [Net.WebUtility]::HtmlDecode($text) -replace '(?m)^[ \t]+(?=\r?$)' -replace '(\r?\n){3,}', "`r`n`r`n"
+    Add-Content -LiteralPath $notices -Encoding UTF8 -Value "=== Rust standard library, $(rustc --version) [MIT OR Apache-2.0, parts under the licenses below] ===", $text
+    foreach ($license in $texts) {
+        Add-Content -LiteralPath $notices -Encoding UTF8 -Value "--- $($license.BaseName) ---", (Get-Content -LiteralPath $license.FullName -Raw -Encoding UTF8)
+    }
+    if (!$ZipOnly) {
+        $version = (& $nsis /VERSION).TrimStart('v')
+        $copying = Join-Path (Split-Path $nsis) 'COPYING'
+        $text = Get-Content -LiteralPath $copying -Raw -Encoding UTF8
+        if ($text -notmatch 'SPECIAL EXCEPTION FOR LZMA COMPRESSION MODULE') { throw "$copying lacks the exception for the LZMA module." }
+        Copy-Item -LiteralPath $copying -Destination (Join-Path $originals.FullName "NSIS-$version-COPYING.txt")
+        Add-Content -LiteralPath $notices -Encoding UTF8 -Value @(
+            "=== NSIS $version [zlib/libpng, LZMA module under CPL-1.0 with an exception for linking] ==="
+            'TunnelLatch-Setup-x64.exe and Uninstall.exe contain unchanged parts of NSIS. TunnelLatch itself does not.'
+            "Source code: https://sourceforge.net/projects/nsis/files/NSIS%203/$version/nsis-$version-src.tar.bz2/download"
+            ''
+            $text
+        )
+    }
     $archive = Join-Path $dist $ArchiveName
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
     $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash

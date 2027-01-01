@@ -194,7 +194,9 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 
 ### 依赖的许可证
 
-本项目自有代码采用 AGPL-3.0-only。依赖的 Rust 包只使用 MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、Zlib、BSL-1.0、Unicode-3.0、CC0-1.0、Unlicense 和 0BSD，都是宽松许可证，可以用于 AGPL-3.0 的程序，原有的版权和许可声明保留在 `THIRD_PARTY.txt` 中。其中 Apache-2.0 只与第 3 版的 GPL 和 AGPL 兼容。`Build-Release.ps1` 遇到名单以外的许可证会停止，需要先核对是否兼容。字体和图标字体读取自 Windows，不随程序分发。安装包的外壳由 NSIS 生成，只负责解压和运行安装脚本，它和其中的 LZMA 模块（CPL-1.0，附带允许与其他代码链接的例外）保留各自的许可证。
+本项目自有代码采用 AGPL-3.0-only。依赖的 Rust 包只使用 MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、Zlib、BSL-1.0、Unicode-3.0、CC0-1.0、Unlicense 和 0BSD，都是宽松许可证，可以用于 AGPL-3.0 的程序，原有的版权和许可声明保留在 `THIRD_PARTY.txt` 中。其中 Apache-2.0 只与第 3 版的 GPL 和 AGPL 兼容。`Build-Release.ps1` 遇到名单以外的许可证会停止，需要先核对是否兼容。字体和图标字体读取自 Windows，不随程序分发。
+
+`THIRD_PARTY.txt` 还包含另外两项的声明。Rust 标准库链接在程序中，声明取自构建所用工具链的 `COPYRIGHT-library.html` 和许可文件。安装包的外壳由 NSIS 生成，只负责解压和运行安装脚本，与 TunnelLatch 是相互独立的程序，声明取自构建所用的 NSIS，并写明对应版本的源码地址。其中的 LZMA 模块采用 CPL-1.0，[NSIS 许可的最后一节](https://nsis.sourceforge.io/Docs/AppendixI.html)允许其他代码与它链接而不受 CPL 约束。ZIP 的 `licenses` 目录附有这些文件的原件。
 
 ## Microsoft 依据
 
