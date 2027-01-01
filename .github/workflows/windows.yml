@@ -95,32 +95,87 @@ jobs:
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
       - name: Build-Release.ps1
         run: .\scripts\Build-Release.ps1 -RequireIntegrationTests
-      # Starts from the published 1.0.0, so an update is tested as users see it.
-      - name: Update from 1.0.0, repair and uninstall
+      # Exactly what a release would contain. The next job installs it, and so can
+      # anyone who tries out this commit.
+      - uses: actions/upload-artifact@v6
+        with:
+          name: TunnelLatch-x64
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Licenses in the archive
         run: |
-          $setup = (Resolve-Path dist\TunnelLatch-Setup-x64.exe).Path
+          Expand-Archive dist\TunnelLatch-win-x64.zip "$env:TEMP\tl-zip"
+          foreach ($file in 'LICENSE', 'THIRD_PARTY.txt', 'licenses\NSIS-*-COPYING.txt', 'licenses\rust-library\COPYRIGHT-library.html', 'licenses\rust-library\MIT.txt', 'licenses\rust-library\Apache-2.0.txt') {
+              $found = @(Get-Item "$env:TEMP\tl-zip\$file")
+              "$($found[0].Name)  $($found[0].Length) bytes"
+              if ($found.Count -ne 1 -or !$found[0].Length) { throw "The archive lacks $file" }
+          }
+  # The earlier versions are built from their tags, so this does not depend on
+  # a release that is still online.
+  update:
+    name: Update from ${{ matrix.version }}
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.0.0', '1.1.0']
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      OLD: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: v${{ matrix.version }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: TunnelLatch-x64
+          path: new
+      - name: NSIS
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+      - name: Setup program of the earlier version
+        run: |
+          cargo build --release --workspace --locked
+          if ($LASTEXITCODE) { exit 1 }
+          $stage = (New-Item -ItemType Directory dist\stage).FullName
+          $hashes = [ordered]@{}
+          foreach ($file in 'tlctl.exe', 'tlservice.exe', 'tlrecover.exe', 'TunnelLatch.exe', 'tlprobe.exe') {
+              Copy-Item "target\release\$file" $stage
+              $hashes[$file] = (Get-FileHash "$stage\$file").Hash
+          }
+          $hashes | ConvertTo-Json | Set-Content "$stage\binaries.json" -Encoding ASCII
+          Copy-Item scripts\Install.ps1, scripts\Uninstall.ps1 $stage
+          Copy-Item LICENSE "$stage\THIRD_PARTY.txt"
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DSTAGE=$stage" "/DOUTPUT=$pwd\dist\old.exe" "/DVERSION=$env:OLD" scripts\TunnelLatch.nsi
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Update, repair and uninstall
+        run: |
           function Run($exe, $list) {
               $p = Start-Process $exe $list -PassThru -Wait
               if ($p.ExitCode) { Get-ChildItem "$env:ProgramFiles\TunnelLatch\log" -ErrorAction SilentlyContinue | Get-Content; throw "$exe failed with $($p.ExitCode)" }
           }
-          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v1.0.0/TunnelLatch-Setup-x64.exe"
-          $old = "$env:TEMP\tl-1.0.0.exe"
-          Invoke-WebRequest $url -OutFile $old -UseBasicParsing
-          Run $old '/S'
+          function Get-Entry { Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch }
+          $setup = (Resolve-Path new\TunnelLatch-Setup-x64.exe).Path
+          Run (Resolve-Path dist\old.exe).Path '/S'
           & "$env:ProgramFiles\TunnelLatch\tlctl.exe" add "$env:SystemRoot\System32\curl.exe"
-          if ($LASTEXITCODE) { throw 'Could not prepare 1.0.0' }
+          if ($LASTEXITCODE -or (Get-Entry).DisplayVersion -ne $env:OLD) { throw "Could not prepare $env:OLD" }
           foreach ($step in 'update', 'repair') {
               Run $setup '/S'
               if ((Get-Service TunnelLatch).Status -ne 'Running') { throw "Service is not running after $step" }
               $status = & "$env:ProgramFiles\TunnelLatch\tlctl.exe" status | Out-String
               if ($LASTEXITCODE -or $status -notmatch 'curl\.exe') { throw "Service lost its list after ${step}: $status" }
-              $entry = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TunnelLatch
-              if ($entry.DisplayVersion -eq '1.0.0' -or $entry.DisplayName -ne 'TunnelLatch') { throw 'Registration was not updated' }
+              $entry = Get-Entry
+              if ($entry.DisplayVersion -eq $env:OLD -or $entry.DisplayName -ne 'TunnelLatch') { throw 'Registration was not updated' }
               $notices = Get-Content "$env:ProgramFiles\TunnelLatch\THIRD_PARTY.txt" -Raw -Encoding UTF8
-              if ($notices -notmatch '^=== TunnelLatch [\d.]+ \[AGPL-3\.0-only\]') { throw 'The installed notices do not start with our license' }
-              foreach ($text in 'GNU AFFERO GENERAL PUBLIC LICENSE', '=== winit ', '=== egui ', 'Apache License') {
+              if ($notices -notmatch "^=== TunnelLatch $([regex]::Escape($entry.DisplayVersion)) \[AGPL-3\.0-only\]") { throw 'The installed notices do not start with our license' }
+              foreach ($text in 'GNU AFFERO GENERAL PUBLIC LICENSE', '=== winit ', '=== egui ', 'Apache License', '=== Rust standard library, rustc ', 'The Rust Project Developers', '=== NSIS 3', 'SPECIAL EXCEPTION FOR LZMA COMPRESSION MODULE', '-src.tar.bz2') {
                   if (!$notices.Contains($text)) { throw "The installed notices lack $text" }
               }
+              "$step  from $env:OLD to $($entry.DisplayVersion)"
           }
           Copy-Item "$env:ProgramFiles\TunnelLatch\Uninstall.exe" "$env:TEMP\tl-uninstall.exe"
           Run "$env:TEMP\tl-uninstall.exe" "/S _?=$env:ProgramFiles\TunnelLatch"
