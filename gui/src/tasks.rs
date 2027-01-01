@@ -1,7 +1,7 @@
 //! Ends what the process monitor shows: one process, or one Windows service
 //! through the service manager. The list on the screen only offers it, every
 //! fact is read again right before anything happens.
-use crate::process::{self, Handle, Process, ProcessGroup, identity, name};
+use crate::process::{self, Handle, Listing, Process, ProcessGroup, identity, name};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     collections::HashMap,
@@ -22,6 +22,8 @@ use windows::{
 
 /// How long to wait for a service that was asked to stop.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+const CHANGED: &str = "进程已退出或已更换，请刷新后重新选择";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Service {
@@ -129,6 +131,8 @@ struct Facts<'a> {
     /// None whenever Windows did not say.
     session: Option<u32>,
     critical: Option<bool>,
+    /// Windows keeps it from everyone, as it does with antivirus programs.
+    shielded: bool,
     services: Option<&'a [Service]>,
     /// Started by the service manager.
     managed: Option<bool>,
@@ -156,6 +160,9 @@ impl Facts<'_> {
         if self.critical.is_none() {
             return no("无法确认它是否为 Windows 关键进程，不能结束");
         }
+        if self.shielded {
+            return no("它受 Windows 进程保护（PPL），管理员也不能结束");
+        }
         if !self.related {
             return no("无法确认它属于已登记的应用，不能结束");
         }
@@ -167,9 +174,11 @@ impl Facts<'_> {
             _ => {}
         }
         match services {
-            [] if self.managed != Some(false) => {
-                no("它由 Windows 服务管理器启动，服务正在启动或已停止，请稍后刷新")
-            }
+            // No service in the list does not mean that it has stopped. Windows
+            // leaves out those that the user may not query, without a word.
+            [] if self.managed != Some(false) => no(
+                "它由 Windows 服务管理器启动，但无法确认其中的服务，不能结束。服务可能正在启动、刚刚停止，或不允许查询",
+            ),
             [] => None,
             _ if within(path, &place.windows) => {
                 no("这是 Windows 自带程序承载的服务，不能在这里停止")
@@ -200,6 +209,17 @@ fn critical(h: &Handle) -> Option<bool> {
     Some(critical.as_bool())
 }
 
+/// Only explains a refusal. Windows itself enforces it.
+fn shielded(h: &Handle) -> bool {
+    let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
+    let size = size_of_val(&info) as u32;
+    let read = unsafe {
+        let info = (&raw mut info).cast();
+        GetProcessInformation(h.0, ProcessProtectionLevelInfo, info, size)
+    };
+    read.is_ok() && info.ProtectionLevel != PROTECTION_LEVEL_NONE
+}
+
 /// Whether the service manager started it. Only names are needed for this, a
 /// standard user cannot open that process. It never exits, so its PID stays
 /// its own. A program that imitates it only makes us more careful.
@@ -224,7 +244,7 @@ impl Drop for Sc {
     }
 }
 
-/// Which services run in which process.
+/// Which services run in which process, as far as the user may query them.
 type Hosts = HashMap<u32, Vec<Service>>;
 
 fn service_manager() -> Result<Sc> {
@@ -263,7 +283,7 @@ fn hosts() -> Result<Hosts> {
                 PCWSTR::null(),
             )
         };
-        let more = matches!(&result, Err(e) if e.code() == ERROR_MORE_DATA.to_hresult());
+        let more = matches!(&result, Err(e) if is(e, ERROR_MORE_DATA));
         if !more || count == 0 {
             result.context("无法读取 Windows 服务列表")?;
         }
@@ -325,7 +345,7 @@ fn dependents(service: &Sc) -> Result<Vec<String>> {
                 let list = unsafe { std::slice::from_raw_parts(records, count as usize) };
                 return Ok(list.iter().map(|s| text(s.lpDisplayName)).collect());
             }
-            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => {
+            Err(e) if is(&e, ERROR_MORE_DATA) => {
                 buffer = vec![0; needed as usize / 8 + 1];
             }
             Err(e) => return Err(e).context("无法核对依赖它的服务"),
@@ -334,9 +354,13 @@ fn dependents(service: &Sc) -> Result<Vec<String>> {
     bail!("无法核对依赖它的服务")
 }
 
+fn is(e: &windows::core::Error, code: WIN32_ERROR) -> bool {
+    e.code() == code.to_hresult()
+}
+
 /// Says what is missing instead of only "access denied".
 fn denied(e: windows::core::Error, what: &str) -> anyhow::Error {
-    if e.code() != ERROR_ACCESS_DENIED.to_hresult() {
+    if !is(&e, ERROR_ACCESS_DENIED) {
         return anyhow::Error::from(e).context(what.to_owned());
     }
     if unsafe { IsUserAnAdmin() }.as_bool() {
@@ -346,12 +370,13 @@ fn denied(e: windows::core::Error, what: &str) -> anyhow::Error {
     }
 }
 
-/// Lets this thread open the programs of LocalSystem, which administrators may
-/// otherwise only look at. The Task Manager works the same way.
+/// Lets this thread open programs whose settings keep administrators out, as
+/// those of services and of other accounts do. The Task Manager works the same
+/// way. Windows starts the interface with this privilege, but not in use.
 struct Debugging;
 impl Debugging {
     fn start() -> Result<Self> {
-        let privilege = "没有调试权限（SeDebugPrivilege），无法结束系统账户的进程";
+        let privilege = "当前账户没有调试权限（SeDebugPrivilege），组策略可能取消了它";
         unsafe {
             ImpersonateSelf(SecurityImpersonation)?;
             let this = Self;
@@ -378,20 +403,34 @@ impl Drop for Debugging {
     }
 }
 
-fn open_to_end(pid: u32, session: u32) -> Result<Handle> {
-    let open =
-        || unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) }.map(Handle);
-    let refused = match open() {
-        Ok(h) => return Ok(h),
-        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => e,
-        Err(e) => return Err(e).context("进程已退出"),
+/// Only for reading. Without the privilege, some programs stay unknown.
+fn reading() -> Option<Debugging> {
+    Debugging::start().ok()
+}
+
+/// What the monitor shows, also programs that keep administrators out.
+pub fn list(policy: &Snapshot) -> Result<Listing> {
+    let _reading = reading();
+    process::list(&policy.paths, &policy.trees())
+}
+
+/// Uses the privilege only if Windows refuses without it.
+fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS, what: &str) -> Result<Handle> {
+    let attempt = || unsafe { OpenProcess(access, false, pid) }.map(Handle);
+    let explain = |e| {
+        if is(&e, ERROR_INVALID_PARAMETER) {
+            anyhow!(CHANGED)
+        } else {
+            denied(e, what)
+        }
     };
-    // On a desktop such a refusal is meant for this user.
-    if session != 0 || !unsafe { IsUserAnAdmin() }.as_bool() {
-        return Err(denied(refused, "无法结束此进程"));
+    match attempt() {
+        Ok(h) => return Ok(h),
+        Err(e) if is(&e, ERROR_ACCESS_DENIED) && unsafe { IsUserAnAdmin() }.as_bool() => {}
+        Err(e) => return Err(explain(e)),
     }
-    let _debugging = Debugging::start()?;
-    open().map_err(|e| denied(e, "无法结束此进程"))
+    let _debugging = Debugging::start().with_context(|| format!("{what}，权限不足"))?;
+    attempt().map_err(explain)
 }
 
 /// Whether the process ended in time.
@@ -411,23 +450,26 @@ fn end_within(
     patience: Duration,
     ready: impl FnOnce(),
 ) -> Result<String> {
-    const CHANGED: &str = "进程已退出或已更换，请刷新后重新选择";
     let p = &target.process;
     // Nothing else can get this PID while the handle is open.
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-    let h = unsafe { OpenProcess(access, false, p.pid) }.map_err(|e| {
-        if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
-            anyhow!(CHANGED)
-        } else {
-            denied(e, "无法核对此进程")
-        }
-    })?;
-    let h = Handle(h);
+    let h = open(p.pid, access, "无法核对此进程")?;
     // Windows can keep an ended process for a while, but not its path.
     let known = identity(h.0);
     ensure!(!ended(&h, Duration::ZERO), CHANGED);
     let (path, created) = known.context("无法核对此进程的路径")?;
-    ensure!(created == p.created && path == p.path, CHANGED);
+    ensure!(
+        created == p.created,
+        "PID {} 已属于另一个进程，所选{CHANGED}",
+        p.pid
+    );
+    ensure!(
+        path == p.path,
+        "PID {} 的程序文件与所选的不同，{CHANGED}",
+        p.pid
+    );
+    // Windows opens the process again to tell its session.
+    let reading = reading();
     let place = Place::read()?;
     let rows = process::list(&policy.paths, &policy.trees())?.rows;
     let rows: HashMap<_, _> = rows.iter().map(|row| (row.pid, row)).collect();
@@ -438,24 +480,33 @@ fn end_within(
     let entries = process::snapshot()?;
     let hosts = hosts()?;
     let services = hosts.get(&p.pid).map(Vec::as_slice).unwrap_or_default();
-    let session = session(p.pid);
     let facts = Facts {
         process: current,
         related: related(&rows, current, &place.windows),
-        session,
+        session: session(p.pid),
         critical: critical(&h),
+        shielded: shielded(&h),
         services: Some(services),
         managed: managed(&entries, current.parent),
     };
     if let Some(reason) = facts.refusal(&place) {
         bail!("{reason}");
     }
+    drop(reading);
     match (services, &target.service) {
         ([], None) => {
-            let own = open_to_end(p.pid, session.unwrap_or_default())?;
-            unsafe { TerminateProcess(own.0, 1) }.map_err(|e| denied(e, "无法结束此进程"))?;
+            let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+            let own = open(p.pid, access, "无法结束此进程")?;
+            let asked = unsafe { TerminateProcess(own.0, 1) };
+            let gone = ended(&own, Duration::from_secs(5));
+            // Windows also refuses this for a process that is exiting.
+            if let Err(e) = asked
+                && !gone
+            {
+                return Err(denied(e, "无法结束此进程"));
+            }
             ensure!(
-                ended(&own, Duration::from_secs(5)),
+                gone,
                 "已请求结束 {}，但 PID {} 尚未退出，请稍后刷新查看",
                 name(&path),
                 p.pid
@@ -514,13 +565,23 @@ fn stop(
     // this call may follow, which leaves only that moment.
     unchanged(&sc, title, pid, process)?;
     let mut reply = SERVICE_STATUS::default();
-    unsafe { ControlService(sc.0, SERVICE_CONTROL_STOP, &mut reply) }.map_err(|e| {
-        if e.code() == ERROR_DEPENDENT_SERVICES_RUNNING.to_hresult() {
-            anyhow!("有正在运行的服务依赖 {title}，未做任何更改")
-        } else {
-            denied(e, &format!("服务 {title} 没有接受停止请求"))
+    match unsafe { ControlService(sc.0, SERVICE_CONTROL_STOP, &mut reply) } {
+        Ok(()) => {}
+        Err(e) if is(&e, ERROR_DEPENDENT_SERVICES_RUNNING) => {
+            bail!("有正在运行的服务依赖 {title}，未做任何更改")
         }
-    })?;
+        Err(e)
+            if is(&e, ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
+                || is(&e, ERROR_INVALID_SERVICE_CONTROL) =>
+        {
+            bail!("服务 {title} 目前不接受停止请求，未做任何更改")
+        }
+        // It has the request and can still follow it.
+        Err(e) if is(&e, ERROR_SERVICE_REQUEST_TIMEOUT) => {}
+        // Some services exit instead of answering.
+        Err(_) if ended(process, Duration::from_secs(1)) => {}
+        Err(e) => return Err(denied(e, &format!("服务 {title} 没有接受停止请求"))),
+    }
     let start = Instant::now();
     let after = loop {
         let now = status(&sc)?;
@@ -576,6 +637,7 @@ impl Meter {
             *self = Self::default();
             return details;
         }
+        let _reading = reading();
         let hosts = hosts().ok();
         let entries = process::snapshot().unwrap_or_default();
         // Two reads in a row would measure next to nothing.
@@ -585,18 +647,23 @@ impl Meter {
         let mut samples = HashMap::new();
         for p in rows.values() {
             let access = PROCESS_QUERY_LIMITED_INFORMATION;
-            let usage = unsafe { OpenProcess(access, false, p.pid) }
-                .ok()
-                .map(Handle)
-                .and_then(|h| Some((processor_time(&h, p.created)?, h)));
-            let Some((time, h)) = usage else {
-                let refusal = Some("无法读取此进程，它可能已退出，请刷新".into());
-                let detail = Detail {
-                    refusal,
-                    ..Default::default()
-                };
-                details.insert(key(p), detail);
-                continue;
+            let usage = match unsafe { OpenProcess(access, false, p.pid) }.map(Handle) {
+                Ok(h) => processor_time(&h, p.created)
+                    .map(|time| (time, h))
+                    .ok_or_else(|| "它已退出，PID 已属于另一个进程，请刷新".to_owned()),
+                Err(e) if is(&e, ERROR_INVALID_PARAMETER) => Err("它已退出，请刷新".into()),
+                Err(e) => Err(format!("{:#}", denied(e, "无法读取此进程"))),
+            };
+            let (time, h) = match usage {
+                Ok(usage) => usage,
+                Err(reason) => {
+                    let detail = Detail {
+                        refusal: Some(reason),
+                        ..Default::default()
+                    };
+                    details.insert(key(p), detail);
+                    continue;
+                }
             };
             let last = self.last.get(&key(p)).copied();
             let cpu = match (last, elapsed) {
@@ -618,6 +685,7 @@ impl Meter {
                 related: related(&rows, p, &place.windows),
                 session: session(p.pid),
                 critical: critical(&h),
+                shielded: shielded(&h),
                 services,
                 managed: managed(&entries, p.parent),
             };

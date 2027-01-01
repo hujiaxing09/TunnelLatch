@@ -214,7 +214,7 @@ impl Report {
                 return Ok(());
             }
             let trees = snapshot.trees();
-            let listing = process::list(&snapshot.paths, &trees);
+            let listing = tasks::list(&snapshot);
             let families = snapshot.families.clone();
             report.policy = Some(snapshot);
             let listing = listing.context("进程列表读取失败，运行状态未知")?;

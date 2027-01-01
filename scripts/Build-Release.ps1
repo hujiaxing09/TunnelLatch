@@ -6,7 +6,9 @@ param(
     [switch] $ZipOnly,
     [switch] $SkipAdapterProbe,
     # For a release: fail at once if the integration tests cannot run.
-    [switch] $RequireIntegrationTests
+    [switch] $RequireIntegrationTests,
+    # Formatting, Clippy and unit tests, for a change that is still in progress.
+    [switch] $ChecksOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -17,13 +19,13 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = ([Security.Principal.WindowsPrincipal] $identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $command = 'cargo test --locked --lib -- --ignored --nocapture elevated_'
 $missing = "Integration tests NOT RUN, they need administrator rights. Run this as administrator before publishing: $command"
-if (!$admin) {
+if (!$admin -and !$ChecksOnly) {
     if ($RequireIntegrationTests) { throw $missing }
     Write-Warning $missing
 }
 Push-Location -LiteralPath $root
 try {
-    if (!$ZipOnly) {
+    if (!$ZipOnly -and !$ChecksOnly) {
         $nsis = @("$root\target\nsis\makensis.exe", "${env:ProgramFiles(x86)}\NSIS\makensis.exe") |
             Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         if (!$nsis) { $nsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source }
@@ -40,6 +42,10 @@ try {
         cargo test --locked --workspace
     }
     if ($LASTEXITCODE) { throw 'Unit tests failed.' }
+    if ($ChecksOnly) {
+        Write-Host 'Quick checks passed. They include no integration tests and no build for a release.'
+        return
+    }
     if ($admin) {
         cargo test --locked --lib -- --ignored --nocapture elevated_
         if ($LASTEXITCODE) { throw 'Integration tests failed.' }

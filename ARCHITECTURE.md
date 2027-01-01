@@ -156,7 +156,7 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 
 1. 向后台服务重新取得保护列表。打开进程并一直持有句柄，在此期间 Windows 不会把这个 PID 分给别的进程。核对创建时间和完整路径与用户看到的一致。
 2. 重新枚举进程，确认它在保护范围内，或能沿父子关系追溯到在保护范围内的进程。父进程的创建时间必须早于子进程。经过资源管理器、`svchost.exe` 等系统进程的关系不算，它们会启动任何程序。父进程已退出、无法追溯的进程不能结束。
-3. 从[服务管理器](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw)读取每个进程承载的服务。没有服务的是普通进程，只结束这一个实例。
+3. 从[服务管理器](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw)读取每个进程承载的服务。没有服务、也不是由服务管理器启动的是普通进程，只结束这一个实例。
 4. 恰好承载一个服务，且服务类型为独占进程时，用 [ControlService](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-controlservice) 请求正常停止。界面和用户确认时显示的服务必须一致，不会把停止服务变成结束进程，也不会反过来。
 
 | 情况 | 处理 |
@@ -164,12 +164,14 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 | [关键进程](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocesscritical)、Windows 目录中的系统进程、Windows 自带程序承载的服务 | 拒绝 |
 | TunnelLatch 界面自身和后台服务 | 拒绝 |
 | 共享进程（服务类型为共享，或承载多个服务），即使当前只剩一个服务 | 拒绝，列出服务名 |
-| 由服务管理器启动，但当前没有对应的运行中服务 | 拒绝，等待服务完成启动或停止 |
+| 由服务管理器启动，但服务列表中没有它承载的服务 | 拒绝。服务可能正在启动或已停止，也可能仍在运行但不允许当前账户查询，[Windows 会直接略过这类服务](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw#remarks)，不报告错误 |
+| 受 Windows [进程保护](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_protection_level_information)（PPL）的进程 | 拒绝，说明管理员也不能结束 |
 | 其他已登录用户桌面中的进程 | 拒绝，提示切换用户 |
 | 服务列表、会话、关键进程标志中任何一项读取失败 | 拒绝 |
 | 有正在运行的服务依赖它 | 不做更改，列出这些服务 |
 | 服务不接受停止请求，或正在切换状态 | 不做更改 |
 | 服务 20 秒内没有停止 | 说明仍在停止，不强制结束 |
+| 服务收到停止请求后直接退出，没有答复 | 核对服务已停止、进程已退出后，按停止成功报告，并列出错误代码 |
 | 核对后、发送停止请求前，服务更换了进程、停止或改变状态 | 不发送请求 |
 | 停止后服务由另一个进程运行 | 说明新的 PID 和可能的原因，不再次停止 |
 
@@ -179,7 +181,15 @@ WSL 2 和 Hyper-V 的虚拟机内存显示为 `vmmemWSL`、`vmmem` 等进程，�
 
 停止后核对服务状态和原进程是否退出，再报告结果。不修改启动类型、恢复设置和依赖关系。等待服务停止时使用单独的线程，保护状态照常刷新。
 
-界面以管理员身份运行，但会话 0 中系统账户的进程默认不允许管理员结束。只在直接打开被拒绝、且进程位于会话 0 时，为当前线程临时启用 [SeDebugPrivilege](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants)，打开后立即恢复，与任务管理器的做法相同。仍被拒绝时说明权限不足，可能的原因是进程受 Windows 或安全软件保护，或服务自身的权限设置。停止服务不使用这项权限。
+界面以管理员身份运行，但进程自身的权限设置可以把管理员排除在外。LocalService、NetworkService 和服务专用账户的进程默认只允许管理员读取基本信息，不允许等待或结束。有些程序会进一步收紧，连路径、创建时间和会话都读不到。任务管理器借助 [SeDebugPrivilege](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants) 处理这些进程。管理员令牌带有这项权限，但从桌面启动的程序默认没有启用它。
+
+- 读取进程列表、用量和身份时，为当前线程临时启用，读完立即恢复。账户没有这项权限时照常读取，读不到的进程显示为未知。
+- 核对和结束进程时先直接打开，只在被拒绝后才临时启用并重试，打开后立即恢复。结束的对象始终是上面核对过的那个实例。
+- 它不影响 Windows 的进程保护，停止服务时也不使用。服务的权限设置不允许管理员停止时，不绕过。
+
+权限不足时分别说明：没有以管理员身份运行、账户没有这项权限，或者 Windows、安全软件或它自身的设置不允许。PID 已属于另一个进程、程序文件与所选的不同，以及服务不接受停止请求，也各有单独的提示。
+
+Windows PowerShell 会启用这项权限，并传给它启动的程序。测试先关闭它，权限才与从桌面打开的界面一致。
 
 ## 参考实现与许可
 

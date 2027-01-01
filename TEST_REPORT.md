@@ -4,6 +4,7 @@
 
 ## 构建
 
+- 运行 `scripts\Build-Release.ps1 -ChecksOnly`，应在单元测试后结束，不需要 NSIS，也不生成安装包。
 - 在普通终端运行 `scripts\Build-Release.ps1`，单元测试应全部通过，开始和结束时提示集成测试没有执行。加上 `-RequireIntegrationTests` 应立即停止。
 - 在管理员终端运行 `scripts\Build-Release.ps1 -RequireIntegrationTests`，单元测试和集成测试都应通过。
 
@@ -34,7 +35,7 @@
 
 ## 程序更新
 
-GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11（ARM64 主机，x64 程序）上自动执行以下检查。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
+GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2025 和 Windows 11（ARM64 主机，x64 程序）上自动执行以下检查，运行时机见[维护计划](PLAN.md#自动检查)。也可在一次性的测试机上运行 `lab\Test-Updates.ps1 -Binaries target\debug -Disposable`。
 
 - 更新前后的版本、新增的子程序、大小写和目录联接等不同写法，首个连接均被阻断。相邻目录和名称相近的目录不受影响。
 - 含有 `ΟΔΟΣ`、`İ`、`ẞ` 等字母的目录，各种大小写写法下服务的判断与内核的实际结果一致。
@@ -61,12 +62,16 @@ GitHub Actions 的 `Windows` 工作流在 Windows Server 2022、Windows Server 2
 
 GitHub Actions 用测试程序自身创建临时服务和进程，自动执行以下检查。也可在一次性的测试机上，把环境变量 `TL_TEST_SERVICES` 设为 `1`，以管理员身份运行 `cargo test --locked -p tunnellatch-gui -- --ignored --nocapture isolated_services`。
 
-- 以 LocalSystem、LocalService 和 NetworkService 运行的独立服务都能显示，并正常停止。启动类型不变，其他服务不受影响。
+- 测试先关闭从 PowerShell 继承的调试权限（SeDebugPrivilege），使权限与从桌面打开的界面一致。
+- 以 LocalSystem、LocalService、NetworkService 和服务专用账户运行的独立服务都能显示，并正常停止。启动类型不变，其他服务不受影响。
+- 程序把自己的权限设置改为不允许任何人访问后，它和子进程仍能显示用量并结束，桌面程序和会话 0 中的服务都一样。服务以 LocalSystem 身份放到用户桌面上的后台程序也能结束。
+- 账户没有调试权限时，提示缺少这项权限，不结束任何进程。受 Windows 进程保护的进程不提供结束。
 - 服务在会话 0 启动的范围外子进程可以单独结束，服务继续运行。服务停止后留下的子进程无法追溯归属，不能结束。
 - PID、创建时间、路径、归属或服务有一项与确认时不一致，就不做任何更改。
 - 共享进程不能结束，只剩一个服务时也一样。依赖它的服务正在运行时不停止，并列出名称。
 - 核对完依赖之后、发送停止请求之前，服务更换进程、崩溃、停止或正在停止时，都不发送请求，新进程继续运行。
-- 服务不接受停止请求、停止较慢、一直不停止，或权限设置不允许管理员停止时，都有对应的提示，不会强制结束。
+- 服务不接受停止请求、收到请求后不理会、停止较慢、一直不停止，或权限设置不允许管理员停止时，都有对应的提示，不会强制结束。服务收到请求后直接退出时，按已停止报告。
+- 服务管理器启动的进程，在列表中查不到对应的服务时始终不能结束。包括服务不允许管理员查询状态但仍在运行、启动较慢尚未连接服务管理器，以及已停止但进程没有退出。
 - 本机所有系统进程和 Windows 自带的服务都不提供结束或停止（只读检查，也包含在 `Build-Release.ps1` 的集成测试中）。
 - 已安装的 TunnelLatch 服务不能从界面停止。
 - 使用真实 TUN 网卡时，从启动按钮的代码启动普通程序和 MSIX 测试包，更新后打开新版本，并经 TUN 联网。没有授权、旧实例未退出、包中有两个相同入口、包已卸载时都不启动，并说明原因。
