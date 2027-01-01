@@ -265,7 +265,7 @@ impl Window {
         style::fonts(ctx)?;
         let inbox = desktop::Inbox::new()?;
         let send = inbox.sender();
-        let (jobs, updates) = control::start(ctx.clone(), move || send(Ask::Wake));
+        let (jobs, updates) = control::start(move || send(Ask::Wake));
         let (tx, quit) = mpsc::channel();
         let tray = desktop::tray(tx, inbox.sender());
         let mut panel = Panel {
@@ -298,11 +298,17 @@ impl Window {
 
 impl Window {
     /// Everything that must go on while the window is hidden in the tray.
-    fn pump(&mut self) {
+    /// Tells whether the window shows any of it.
+    fn pump(&mut self) -> bool {
         if self.quit.try_recv().is_ok() {
             self.quit();
         }
+        let mut shown = false;
         while let Ok(update) = self.updates.try_recv() {
+            // A frame can take a while to draw without a graphics card.
+            shown |= self.panel.page == Page::Processes
+                || update.reply.is_some()
+                || update.report.differs(&self.panel.report);
             self.panel.receive(update, self.tray.as_ref());
         }
         let tone = self.panel.report.tone();
@@ -315,6 +321,7 @@ impl Window {
             // update tries again.
             self.tray_tone = tone;
         }
+        shown
     }
 
     /// Settings are saved as they change and the service runs on its own, so
@@ -349,8 +356,8 @@ impl Interface {
                     desktop::show(main, &ctx);
                 }
                 // While a file dialog is open, the frame that opened it still
-                // holds the window and handles the updates afterwards.
-                if let Some(window) = shared.upgrade()
+                // holds the window. The next one handles the updates.
+                let shown = if let Some(window) = shared.upgrade()
                     && let Ok(mut window) = window.try_borrow_mut()
                 {
                     match ask {
@@ -358,7 +365,12 @@ impl Interface {
                         Ask::Show => window.start_hidden = false,
                         Ask::Wake => {}
                     }
-                    window.pump();
+                    window.pump()
+                } else {
+                    true
+                };
+                if shown {
+                    ctx.request_repaint();
                 }
             });
         }
@@ -389,6 +401,10 @@ impl eframe::App for Interface {
             && !ctx.input(|i| i.focused)
             && desktop::exposed(frame, ctx);
         window.update(ctx);
+    }
+
+    fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
+        style::backdrop(visuals)
     }
 
     // Runs before the graphics device is torn down, which can take a while.
@@ -435,6 +451,13 @@ fn options() -> eframe::NativeOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         device_descriptor: std::sync::Arc::new(|_| wgpu::DeviceDescriptor {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
+            required_limits: wgpu::Limits {
+                // Direct3D reserves room for all of them when it starts. For the
+                // million that wgpu asks for, this is 61 MB without a graphics
+                // card. A texture takes two, and every icon is one.
+                max_non_sampler_bindings: 1 << 14,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         ..Default::default()

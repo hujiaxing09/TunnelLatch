@@ -3,8 +3,8 @@
 <#
 Checks that the window of the interface comes back from the tray and the
 taskbar however it was started, that there is only one, that it needs no
-processor time while nobody sees it, and that quitting it leaves the protection
-alone. Uses the real service, tray icon and mouse, creates
+processor time while nobody sees it and no more memory the longer it is used, and
+that quitting it leaves the protection alone. Uses the real service, tray icon and mouse, creates
 a service, WFP rules, a junction and a drive letter, and removes them at the
 end. Disposable machines with a signed-in desktop only.
 #>
@@ -63,15 +63,31 @@ function Show-ByMenu([string] $what) { Back $what { Choose-Entry $ui 0 } }
 function Show-ByIcon([string] $what) { Back $what { Click-Icon $ui } }
 # It reads the state and the processes every few seconds, which takes little. The
 # last frames while a window goes away do not count.
-function Check-Idle([string] $what) {
+function Check-Idle([string] $what, [int] $seconds = 4) {
     Start-Sleep 3
     $ui.Refresh()
     $before = $ui.TotalProcessorTime
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    Start-Sleep 4
+    Start-Sleep $seconds
     $ui.Refresh()
     $load = 100 * ($ui.TotalProcessorTime - $before).TotalMilliseconds / $clock.ElapsedMilliseconds
     Check ($load -lt 10) ('{0}  leaves the processor alone, {1:n1}% of a core' -f $what, $load)
+}
+function Get-Usage {
+    $ui.Refresh()
+    @{ Private = $ui.PrivateMemorySize64 / 1MB; Shared = $ui.WorkingSet64 / 1MB; Handles = $ui.HandleCount }
+}
+function Show-Usage($usage) { '{0:n1} MB private, {1:n1} MB working set, {2} handles' -f $usage.Private, $usage.Shared, $usage.Handles }
+function Open-Page([int] $y) {
+    $r = [TLDesktop]::Place((Get-Main $ui))
+    [TLDesktop]::Click($r.Left + 108, $r.Top + 31 + $y, $false)
+    Start-Sleep -Milliseconds 250
+}
+# It reads the state every few seconds and logs every change.
+function Set-Protection([string] $change) {
+    $lines = @(Get-Content "$home_\log\ui.log").Count
+    $null = Ctl $change
+    Check (Wait-For { @(Get-Content "$home_\log\ui.log").Count -gt $lines } 20) "$change  reaches the interface"
 }
 # As from the start menu while the interface runs.
 function Start-Again([string] $folder, [string] $what) {
@@ -168,13 +184,67 @@ kind = 53
         Check (@(Get-Process TunnelLatch).Count -eq 1) "round $round  only one interface"
     }
 
+    Write-Host 'Memory'
+    Start-Ui $home_
+    $pages = 177, 229, 281, 125
+    foreach ($y in $pages) { Open-Page $y }
+    $start = Get-Usage
+    # A driver of a graphics card takes memory of its own, which says nothing
+    # about the interface.
+    if (!(Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\*' })) {
+        Check ($start.Private -lt 100) "it takes little  $(Show-Usage $start)"
+    }
+    $back = $true
+    foreach ($round in 1..10) {
+        foreach ($y in $pages + $pages) { Open-Page $y }
+        $back = $back -and (Test-Step { if (!(Test-Hidden $ui)) { Close-Window $ui } } { Test-Hidden $ui })
+        $back = $back -and (Test-Step { if (!(Test-Shown $ui)) { Click-Icon $ui } } { Test-Shown $ui })
+    }
+    Check $back 'it comes back from the tray 10 times'
+    Start-Sleep 2
+    $end = Get-Usage
+    Check ($end.Private -lt $start.Private + 12 -and $end.Handles -lt $start.Handles + 40) "80 changes of the page and 10 of the window take no more  $(Show-Usage $end)"
+
+    Write-Host 'A listed program that is at work'
+    Add-Type -OutputAssembly "$home_\TLBusy.exe" -OutputType ConsoleApplication @'
+class TLBusy {
+    static void Main() {
+        var random = new System.Random();
+        while (true) {
+            int work = random.Next(5, 90);
+            for (int i = 0; i < 10; i++) {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (clock.ElapsedMilliseconds < work) { }
+                System.Threading.Thread.Sleep(100 - work);
+            }
+        }
+    }
+}
+'@
+    $null = Ctl add "$home_\TLBusy.exe"
+    # While the adapter is missing, the edge of every page flashes.
+    Set-Protection disable
+    $busy = Start-Process "$home_\TLBusy.exe" -PassThru -WindowStyle Hidden
+    Open-Page 177
+    Start-Sleep 6
+    foreach ($round in 1..3) {
+        $before = [TLDesktop]::Look((Get-Main $ui))
+        Check (Wait-For { [TLDesktop]::Differ($before, [TLDesktop]::Look((Get-Main $ui))) -gt 0 } 15) "round $round  the process page shows its usage"
+    }
+    Open-Page 281
+    # Long enough for three updates. It may draw once for something else, such as
+    # losing the focus to a console.
+    Check-Idle 'another page' 12
+    $busy.Kill()
+    $busy.WaitForExit()
+    $null = Ctl remove 2
+    Set-Protection enable
+    Open-Page 125
+
     Write-Host 'Protection changes while the window is in the tray'
     Hide 'closed window'
-    foreach ($change in 'disable', 'enable') {
-        $lines = @(Get-Content "$home_\log\ui.log").Count
-        $null = Ctl $change
-        Check (Wait-For { @(Get-Content "$home_\log\ui.log").Count -gt $lines } 20) "$change  reaches the interface"
-    }
+    Set-Protection disable
+    Set-Protection enable
     Check-Idle 'after the changes'
 
     Write-Host 'Quit'
@@ -201,6 +271,7 @@ kind = 53
     Check ($ui.WaitForExit(10000)) 'the interface ends after it'
 } finally {
     Stop-Ui
+    Get-Process TLBusy -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill(); $_.WaitForExit() }
     cmd /d /c "subst $drive /d" | Out-Null
     if (Test-Path -LiteralPath $link) { cmd /d /c rmdir $link }
     if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {

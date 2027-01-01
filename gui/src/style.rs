@@ -1,6 +1,50 @@
 use crate::hero::gradient;
 use eframe::egui::{self, *};
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ},
+        System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY},
+    },
+    core::PCWSTR,
+};
+
+/// The five fonts take 37 MB, and egui copies what it is given as a buffer. A
+/// mapped file takes no memory of this process. Windows reads the parts that
+/// are drawn and shares them with other programs.
+fn map(path: &Path) -> std::io::Result<&'static [u8]> {
+    // The bytes must never change. Nobody can write to the file as long as it
+    // is open here, which is until the program ends.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .open(path)?;
+    let size = file.metadata()?.len() as usize;
+    unsafe {
+        let section = CreateFileMappingW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            PAGE_READONLY,
+            0,
+            0,
+            PCWSTR::null(),
+        )?;
+        let view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+        let error = std::io::Error::last_os_error();
+        let _ = CloseHandle(section);
+        if view.Value.is_null() {
+            return Err(error);
+        }
+        std::mem::forget(file);
+        Ok(std::slice::from_raw_parts(view.Value.cast(), size))
+    }
+}
 
 pub fn fonts(ctx: &Context) -> anyhow::Result<()> {
     let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("Fonts");
@@ -12,10 +56,10 @@ pub fn fonts(ctx: &Context) -> anyhow::Result<()> {
         ("chinese", "msyh.ttc"),
         ("bold", "msyhbd.ttc"),
     ] {
-        let data = fs::read(dir.join(file))
+        let data = map(&dir.join(file))
             .map_err(|e| anyhow::anyhow!("无法读取字体 {file}，请安装简体中文字体。{e}"))?;
         defs.font_data
-            .insert(name.into(), Arc::new(FontData::from_owned(data)));
+            .insert(name.into(), Arc::new(FontData::from_static(data)));
     }
     let normal = vec!["ui".into(), "chinese".into()];
     defs.families
@@ -104,6 +148,13 @@ impl Colors {
             red: c(0xc51f3e, 0xff8492),
         }
     }
+}
+
+/// Every frame starts in this color at no cost. If there is no graphics card, a
+/// page that fills the window with it once more keeps a slow processor busy for
+/// 0.3 s.
+pub fn backdrop(visuals: &Visuals) -> [f32; 4] {
+    Colors::new(visuals.dark_mode).bg.to_normalized_gamma_f32()
 }
 
 pub fn rect(ui: &mut Ui, height: f32) -> Rect {
@@ -320,4 +371,47 @@ pub fn button_with_id(
     }
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fonts_are_drawn_from_their_files_without_a_copy() {
+        let ctx = Context::default();
+        fonts(&ctx).unwrap();
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| ui.label("应用网络保护"));
+        });
+        ctx.fonts_mut(|fonts| {
+            assert!(fonts.has_glyphs(&FontId::proportional(14.), "TunnelLatch 应用网络保护"));
+            let data = &fonts.definitions().font_data;
+            assert_eq!(data.len(), 5);
+            for (name, font) in data {
+                assert!(matches!(font.font, std::borrow::Cow::Borrowed(_)), "{name}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_mapped_file_cannot_change() {
+        let path = std::env::temp_dir().join(format!("tl-map-{}", std::process::id()));
+        assert!(map(&path).is_err());
+        fs::write(&path, "").unwrap();
+        assert!(map(&path).is_err());
+        fs::write(&path, "first").unwrap();
+        let data = map(&path).unwrap();
+        assert_eq!(data, b"first");
+        assert!(fs::write(&path, "other").is_err());
+        assert!(fs::OpenOptions::new().append(true).open(&path).is_err());
+        // An update of Windows puts a new file in its place.
+        let old = path.with_extension("old");
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, "other").unwrap();
+        assert_eq!(data, b"first");
+        fs::remove_file(&path).unwrap();
+        // Windows may keep it until this process ends.
+        let _ = fs::remove_file(&old);
+    }
 }

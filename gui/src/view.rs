@@ -255,9 +255,8 @@ impl Panel {
             });
         CentralPanel::default()
             .frame(
-                Frame::NONE
-                    .fill(c.bg)
-                    .inner_margin(Margin::symmetric(if compact { 22 } else { 32 }, 24)),
+                // See `backdrop`.
+                Frame::NONE.inner_margin(Margin::symmetric(if compact { 22 } else { 32 }, 24)),
             )
             .show(ctx, |ui| {
                 let corner = ui.max_rect().right_top();
