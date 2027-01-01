@@ -4,7 +4,7 @@ name: Windows
 #   Draft, and main after a merge   formatting, Clippy and unit tests
 #   Pull request ready to merge     everything, for its merge with main
 #   Started by hand                 everything. On main, before a release
-# Whatever level it is, documentation alone only needs the checks of its own.
+# If only documentation differs from the target, it only needs its own checks.
 on:
   push:
     branches: [main]
@@ -63,15 +63,16 @@ jobs:
             push) LEVEL=quick ;;
           esac
           printf '%s\n' "hash=$hash" "level=$LEVEL" "same=$same" | tee -a "$GITHUB_OUTPUT"
-      # Left by the last job after a success. A run that failed or was canceled
-      # leaves nothing, so its code is checked again with the next change.
-      - name: Earlier success with the same code
+      # Left by the last job after a success, so that a later change of the
+      # documentation does not repeat the quick checks. Anything that can write to
+      # the cache can leave it, so the complete tests never rely on it.
+      - name: Earlier quick checks of the same code
         id: earlier
-        if: github.event_name != 'workflow_dispatch'
+        if: steps.code.outputs.level == 'quick' && github.event_name != 'workflow_dispatch'
         uses: actions/cache/restore@v5
         with:
           path: passed
-          key: passed-${{ steps.code.outputs.level }}-${{ steps.code.outputs.hash }}
+          key: passed-quick-${{ steps.code.outputs.hash }}
       - name: Decide
         id: decide
         env:
@@ -82,8 +83,8 @@ jobs:
           if [ "$SAME" = true ]; then
             echo "Only documentation differs from the target branch." | tee -a "$GITHUB_STEP_SUMMARY"
             LEVEL=docs
-          elif [ "$EARLIER" = true ]; then
-            echo "The same code passed the $LEVEL checks in $(cat passed)" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$LEVEL" = quick ] && [ "$EARLIER" = true ]; then
+            echo "The same code passed the quick checks in $(cat passed)" | tee -a "$GITHUB_STEP_SUMMARY"
             LEVEL=docs
           fi
           echo "Level: $LEVEL" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -360,12 +361,6 @@ jobs:
             to_entries | all(.value.result == (if IN(.key; $planned[]) then "success" else "skipped" end))
           ' <<< "$RESULTS"
           echo "$RUN" > passed
-      - name: Remember the success of the full checks
-        if: needs.plan.outputs.level == 'full'
-        uses: actions/cache/save@v5
-        with:
-          path: passed
-          key: passed-full-${{ needs.plan.outputs.code }}
       # The full checks include the quick ones.
       - name: Remember the success of the quick checks
         if: needs.plan.outputs.level != 'docs'
