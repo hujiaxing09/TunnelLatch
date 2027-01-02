@@ -601,20 +601,16 @@ impl Panel {
                 let glyph = if row.open { "\u{E70D}" } else { "\u{E76C}" };
                 icon(painter, left + vec2(20., 0.), glyph, 13., c.blue);
             }
-            tile(&mut self.icons, painter, left + vec2(54., 0.), &p.path, 34.);
+            let at = left + vec2(54., 0.);
+            tile(&mut self.icons, painter, at, (&p.path, None), 34.);
         } else {
             let x = left.x + 20.;
             let bottom = if row.last { left.y } else { r.bottom() };
             painter.vline(x, r.top() - 8.0..=bottom, (1.5, c.line));
             painter.hline(x..=x + 22. + indent, left.y, (1.5, c.line));
             painter.rect_filled(slot(r, 44. + indent, 0.), 10, c.card);
-            tile(
-                &mut self.icons,
-                painter,
-                left + vec2(68. + indent, 0.),
-                &p.path,
-                26.,
-            );
+            let at = left + vec2(68. + indent, 0.);
+            tile(&mut self.icons, painter, at, (&p.path, None), 26.);
         }
         if hovered {
             let frame = if row.header {

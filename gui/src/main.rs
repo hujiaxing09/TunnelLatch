@@ -84,25 +84,24 @@ struct Panel {
 
 impl Panel {
     fn prune_icons(&mut self) {
-        let mut paths = std::collections::HashSet::new();
-        if let Some(policy) = &self.report.policy {
-            paths.extend(policy.paths.iter().map(|p| tunnellatch::wfp::lower(p)));
-        }
-        for group in self.report.groups.iter().flatten() {
-            paths.extend(
-                group
-                    .others
-                    .iter()
-                    .map(|p| tunnellatch::wfp::lower(&p.path)),
-            );
-        }
+        let (Some(policy), Some(groups)) = (&self.report.policy, &self.report.groups) else {
+            // A failed read says nothing about what is still there.
+            return;
+        };
+        // After an update, the file that runs is not the one in the rule.
+        let processes = groups.iter().flat_map(|g| g.others.iter().chain([&g.main]));
+        let mut paths: std::collections::HashSet<_> = processes
+            .map(|p| &p.path)
+            .chain(&policy.paths)
+            .map(|path| tunnellatch::wfp::lower(path))
+            .collect();
         if let Some(Dialog::Launch(choice)) = &self.dialog {
             for entry in &choice.entries {
                 let icon = format!("{}{}", app_icon::ENTRIES, entry.id);
                 paths.extend([&icon, &entry.exe].map(|p| tunnellatch::wfp::lower(p)));
             }
         }
-        self.icons.retain(&paths);
+        self.icons.keep(paths);
     }
 
     fn clock(&mut self, ctx: &Context, animated: bool) -> f64 {

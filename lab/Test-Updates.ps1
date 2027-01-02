@@ -329,9 +329,16 @@ kind = 53
     Update-Entries 5 $entries
     Launch $rule $main -Scope $scope -Offers $offers -Pick App -What 'the first of two entries, a hidden one is not offered'
     Launch $rule $tool -Scope $scope -Offers $offers -Pick Tool -What 'the second of two entries'
-    # The interface belongs to another user than the desktop. Only the icons of
-    # somebody else cannot be read.
+    # The rule still has the path of version 1, which is gone.
+    $oldTool = "$(Split-Path $rule)\child\tlprobe.exe"
+    Check (!(Test-Path -LiteralPath (Split-Path $rule))) 'nothing is left of version 1'
+    Icon $rule red -What 'a program after the update of its package'
+    Icon $oldTool blue -What 'another program of it, which has its own'
+    # The interface belongs to another user than the desktop. What Explorer has
+    # for somebody else cannot be read, but the files of the package can.
     $other = New-Administrator
+    Icon $rule red -As $other -What 'by another administrator'
+    Icon $oldTool blue -As $other -What 'another program of it, by another administrator'
     Launch $rule $tool -Scope $scope -Offers ($offers -replace '=\w+$', '=none') -Pick Tool -As $other -What 'the second of two entries, by another administrator'
     $next = New-Package $name $publisher 6 tlupdate $entries
     Launch $rule ($tool -replace '_5\.0\.0\.0_', '_6.0.0.0_') -Scope $scope -Offers $offers -Pick Tool -Update $next -What 'an entry that is updated after it was chosen'

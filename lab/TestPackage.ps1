@@ -128,6 +128,12 @@ function Invoke-AsAdministrator([pscredential] $account, [string] $test) {
     (Test-Path "$work\other.end") -and (Get-Content "$work\other.end").Trim() -eq '0'
 }
 
+function Invoke-Test([string] $test, [pscredential] $As) {
+    if ($As) { return Invoke-AsAdministrator $As $test }
+    cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture $test | Out-Host
+    $LASTEXITCODE -eq 0
+}
+
 # Uses the code of the launch button and ends the new process again. It asks
 # the installed service, unless a scope is given ('-' for the exact path).
 # $Update is a package that gets installed between the last check and the start.
@@ -142,8 +148,12 @@ function Launch([string] $path, [string] $starts, [string] $Refused, [string] $S
     $env:TL_TEST_OFFERS = $Offers -join '|'
     $env:TL_TEST_PICK = $Pick
     Wait-Desktop
-    $test = 'control::tests::isolated_launch_like_the_button'
-    if ($As) { Check (Invoke-AsAdministrator $As $test) "launch: $What"; return }
-    cargo test --locked -p tunnellatch-gui -- --ignored --exact --nocapture $test | Out-Host
-    Check ($LASTEXITCODE -eq 0) "launch: $What"
+    Check (Invoke-Test 'control::tests::isolated_launch_like_the_button' $As) "launch: $What"
+}
+
+# The color that the list shows for a program of a package.
+function Icon([string] $path, [string] $color, [pscredential] $As, [string] $What) {
+    $env:TL_TEST_ICON = $path
+    $env:TL_TEST_COLOR = $color
+    Check (Invoke-Test 'control::tests::isolated_icon_of_a_package' $As) "icon: $What"
 }

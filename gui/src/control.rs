@@ -533,7 +533,8 @@ mod tests {
             let mut found = Vec::new();
             for entry in &choice.entries {
                 let app = entry.id.split_once('!').unwrap().1;
-                found.push(format!("{app}={}={}", entry.title, color(&entry.id)));
+                let icon = format!("{}{}", crate::app_icon::ENTRIES, entry.id);
+                found.push(format!("{app}={}={}", entry.title, color(&icon)));
             }
             found.sort();
             ensure!(found == offers.split('|').collect::<Vec<_>>(), "{found:?}");
@@ -594,10 +595,21 @@ mod tests {
         let rows = process::list(&[program.to_owned()], &trees)?.rows;
         Ok(rows.iter().filter(|p| p.protected).count())
     }
-    /// The color in the middle of the icon that Windows has for the entry.
-    fn color(entry: &str) -> &'static str {
-        let entry = entry.to_owned();
-        let icon = thread::spawn(move || crate::app_icon::load(&entry));
+    /// The tile of a listed program, whose file can be that of an old version.
+    #[test]
+    #[ignore = "disposable Windows desktop only, see lab/TestPackage.ps1"]
+    fn isolated_icon_of_a_package() -> Result<()> {
+        let path = std::env::var("TL_TEST_ICON")?;
+        let clock = Instant::now();
+        let color = color(&path);
+        println!("{path} is {color} after {} ms", clock.elapsed().as_millis());
+        ensure!(color == std::env::var("TL_TEST_COLOR")?);
+        Ok(())
+    }
+    /// The color in the middle of the icon.
+    fn color(path: &str) -> &'static str {
+        let path = path.to_owned();
+        let icon = thread::spawn(move || crate::app_icon::load(&path));
         let Some(icon) = icon.join().unwrap() else {
             return "none";
         };
