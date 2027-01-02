@@ -980,6 +980,12 @@ impl Panel {
                 Some(self.close_to_tray),
             ),
             (
+                4,
+                "节能托盘模式",
+                "收起到托盘后关闭整个界面，只留下托盘图标，再次打开时重新加载",
+                Some(self.light_tray),
+            ),
+            (
                 2,
                 "开机自启动",
                 "安装账户登录后以管理员权限启动到托盘。后台服务随系统启动",
@@ -1018,6 +1024,12 @@ impl Panel {
                         1 => {
                             self.close_to_tray = !self.close_to_tray;
                             if let Err(e) = desktop::save("CloseToTray", self.close_to_tray) {
+                                self.message(e.to_string(), true);
+                            }
+                        }
+                        4 => {
+                            self.light_tray = !self.light_tray;
+                            if let Err(e) = desktop::save(LIGHT_TRAY, self.light_tray) {
                                 self.message(e.to_string(), true);
                             }
                         }

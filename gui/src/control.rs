@@ -192,7 +192,8 @@ impl Report {
         self.error.push_str(&error);
     }
 
-    fn read(cached: Option<&Self>, meter: &mut tasks::Meter) -> Self {
+    /// `light` leaves out the processes, which only the window shows.
+    fn read(cached: Option<&Self>, meter: &mut tasks::Meter, light: bool) -> Self {
         let mut report = Self::default();
         let result = (|| -> Result<()> {
             report.installed = pipe::service_status()?.is_some();
@@ -202,6 +203,10 @@ impl Report {
             );
             let snapshot: Snapshot = toml::from_str(&pipe::request("snapshot")?)
                 .context("界面与后台服务的版本不一致，请重新运行安装程序")?;
+            if light {
+                report.policy = Some(snapshot);
+                return Ok(());
+            }
             if let Some(old) = cached
                 && old.error.is_empty()
                 && old.groups.is_some()
@@ -360,8 +365,11 @@ fn network_changed(pending: &AtomicBool, wake: &Sender<Action>) {
     }
 }
 
-/// `notify` runs after every update.
-pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Update>) {
+/// `notify` runs after every update. `light` can change at any time.
+pub fn start(
+    light: Arc<AtomicBool>,
+    notify: impl Fn() + Send + 'static,
+) -> (Sender<Action>, Receiver<Update>) {
     let (commands, jobs) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let wake = commands.clone();
@@ -401,12 +409,13 @@ pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Up
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            let light = light.load(Ordering::Relaxed);
             let report = if reply.is_some() || Instant::now() >= next_full {
-                let report = Report::read(None, &mut meter);
+                let report = Report::read(None, &mut meter, light);
                 next_full = Instant::now() + Duration::from_secs(4);
                 report
             } else {
-                Report::read(previous.as_ref(), &mut meter)
+                Report::read(previous.as_ref(), &mut meter, light)
             };
             if reply.is_some() || previous.as_ref() != Some(&report) {
                 previous = Some(report.clone());

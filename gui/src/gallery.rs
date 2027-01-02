@@ -166,13 +166,18 @@ fn key_press(ctx: &Context, panel: &mut Panel, key: Key, modifiers: Modifiers) {
 #[test]
 fn closing_hides_but_minimizing_stays_on_the_taskbar() {
     let commands = |close, minimized, enabled, startup| {
+        let mut closed = false;
         let mut input = RawInput::default();
         let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
         viewport.minimized = Some(minimized);
         if close {
             viewport.events.push(ViewportEvent::Close);
         }
-        let output = Context::default().run(input, |ctx| tray_visibility(ctx, startup, enabled));
+        let output = Context::default().run(input, |ctx| {
+            closed = tray_visibility(ctx, startup, enabled);
+        });
+        // Only this makes room for a tray icon without the interface.
+        assert_eq!(closed, close && enabled);
         output.viewport_output[&ViewportId::ROOT].commands.clone()
     };
     let hide = ViewportCommand::Visible(false);
@@ -771,6 +776,46 @@ fn a_failed_adapter_read_is_not_a_disconnect() {
     assert_eq!(read(Some(Vec::new())), (Link::Missing, 2));
 }
 
+/// The next process reads everything again, which is no news.
+#[test]
+fn a_process_that_takes_over_only_reports_changes() {
+    let mut old = fixture();
+    old.page = Page::Events;
+    let state = relay::State::new(&old, None);
+    let mut new = Panel {
+        resumed: true,
+        report: Report {
+            installed: state.installed,
+            policy: state.policy.clone(),
+            ..Default::default()
+        },
+        logs: state.logs.into(),
+        ..Default::default()
+    };
+    let count = new.logs.len();
+    assert!(count > 1 && state.page == Page::Events);
+    let mut light = old.report.clone();
+    light.groups = None;
+    let mut receive = |report: &Report| {
+        let report = report.clone();
+        new.receive(
+            Update {
+                report,
+                reply: None,
+            },
+            None,
+        );
+        new.logs.len()
+    };
+    assert_eq!(receive(&light), count);
+    // The processes come with the window.
+    assert_eq!(receive(&old.report), count);
+    light.adapters = Some(Vec::new());
+    assert_eq!(receive(&light), count + 1);
+    light.policy.as_mut().unwrap().granted = false;
+    assert_eq!(receive(&light), count + 2);
+}
+
 /// An update keeps the rule with its old path, and another file runs.
 #[test]
 fn a_running_new_version_and_a_failed_read_cost_no_icon() {
@@ -1055,6 +1100,8 @@ fn a_posted_wakeup_reaches_the_handler_without_a_window_frame() {
     assert_eq!(*seen.borrow(), [Ask::Wake]);
     desktop::quit_others();
     pump();
+    // It says so more than once, for one that has just started.
+    seen.borrow_mut().dedup();
     assert_eq!(*seen.borrow(), [Ask::Wake, Ask::Quit]);
     // The same request that a second start sends.
     inbox.sender()(Ask::Show);

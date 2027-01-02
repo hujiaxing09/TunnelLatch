@@ -6,12 +6,14 @@ mod coverage;
 mod desktop;
 mod dialogs;
 mod hero;
+mod light;
 mod loopback;
 mod monitor;
 mod owner;
 mod package;
 mod picker;
 mod process;
+mod relay;
 mod runner;
 mod style;
 mod tasks;
@@ -26,13 +28,17 @@ use std::{
     collections::VecDeque,
     io::Write,
     rc::Rc,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 use tunnellatch::{event_log::EventLog, network::Adapter, pipe, policy};
 use windows::Win32::{System::Com::*, UI::Shell::IsUserAnAdmin};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Page {
     #[default]
     Home,
@@ -51,6 +57,13 @@ enum Dialog {
     Coverage(coverage::Edit),
     Details(String),
 }
+/// The setting that `light_tray` keeps.
+const LIGHT_TRAY: &str = "LightTray";
+
+fn tooltip(report: &Report) -> String {
+    format!("TunnelLatch · {}", report.label())
+}
+
 #[derive(Default)]
 struct Panel {
     brand: Option<(Tone, TextureHandle)>,
@@ -74,6 +87,10 @@ struct Panel {
     exposed: bool,
     animation: hero::Clock,
     close_to_tray: bool,
+    /// The window goes with its whole process, see `relay`.
+    light_tray: bool,
+    /// Another process has told about the adapters before.
+    resumed: bool,
     startup: Option<bool>,
     dialog: Option<Dialog>,
     next: Option<Action>,
@@ -184,7 +201,7 @@ impl Panel {
                 || !r.error.is_empty()
                 || !loopback.is_empty();
             if let Some(t) = tray {
-                let _ = t.set_tooltip(Some(format!("TunnelLatch · {}", r.label())));
+                let _ = t.set_tooltip(Some(tooltip(&r)));
                 if warning && (previous != Status::Offline || r.status() == Status::Blocked) {
                     desktop::notify(t, &info);
                 }
@@ -195,8 +212,9 @@ impl Panel {
             && self.adapters != *adapters
         {
             let known = std::mem::replace(&mut self.adapters, adapters.clone());
+            let told = std::mem::take(&mut self.resumed);
             for a in adapters {
-                if !known.contains(a) {
+                if !known.contains(a) && !told {
                     self.log(
                         format!(
                             "{}  ·  {}  {}",
@@ -258,55 +276,108 @@ struct Window {
     panel: Panel,
     jobs: Sender<Action>,
     updates: Receiver<Update>,
+    /// Whether the processes are left out of the updates.
+    light: Arc<AtomicBool>,
     tray: Option<tray_icon::TrayIcon>,
     tray_tone: Tone,
     window_tone: Tone,
-    quit: Receiver<()>,
+    quit: (Sender<()>, Receiver<()>),
     start_hidden: bool,
     inbox: Option<desktop::Inbox>,
+    /// The main window, once there is one.
+    main: Option<isize>,
+    /// Where the last one was.
+    place: Option<desktop::Place>,
+    /// Comes to the front after the first frame.
+    raise: bool,
+    /// Somebody wants to see the window since the last frame.
+    wanted: bool,
+    successor: Option<relay::Successor>,
 }
 
 impl Window {
-    fn new(ctx: &Context, software: bool) -> anyhow::Result<Self> {
-        style::fonts(ctx)?;
+    /// `state` is from the process that had the tray icon before.
+    fn new(light: bool, state: Option<relay::State>) -> anyhow::Result<Self> {
+        let start_hidden = !light && argument("--tray");
         let inbox = desktop::Inbox::new()?;
         let send = inbox.sender();
-        let (jobs, updates) = control::start(move || send(Ask::Wake));
-        let (tx, quit) = mpsc::channel();
-        let tray = desktop::tray(tx, inbox.sender());
+        let light = Arc::new(AtomicBool::new(light));
+        let (jobs, updates) = control::start(light.clone(), move || send(Ask::Wake));
         let mut panel = Panel {
             event_log: policy::directory()
                 .ok()
                 .and_then(|dir| EventLog::desktop(&dir)),
             dark: desktop::preference("Dark", true),
             motion: desktop::preference("Motion", true),
-            software,
             close_to_tray: desktop::preference("CloseToTray", true),
-            startup: desktop::startup(None).ok(),
+            light_tray: desktop::preference(LIGHT_TRAY, false),
+            resumed: state.is_some(),
             ..Default::default()
         };
-        if let Err(e) = &tray {
-            panel.log(format!("无法创建托盘图标  {e}"), true);
-        }
-        Ok(Self {
+        let state = state.unwrap_or_default();
+        panel.page = state.page;
+        panel.logs = state.logs.into();
+        panel.report = Report {
+            installed: state.installed,
+            policy: state.policy,
+            error: state.error,
+            ..Default::default()
+        };
+        let mut window = Self {
             panel,
             jobs,
             updates,
-            tray: tray.ok(),
+            light,
+            tray: None,
             tray_tone: Tone::Idle,
             window_tone: Tone::Idle,
-            quit,
-            start_hidden: std::env::args().any(|a| a == "--tray"),
+            quit: mpsc::channel(),
+            start_hidden,
             inbox: Some(inbox),
-        })
+            main: None,
+            place: state.place,
+            raise: false,
+            wanted: false,
+            successor: None,
+        };
+        window.show_tray();
+        Ok(window)
     }
-}
 
-impl Window {
+    fn show_tray(&mut self) {
+        let Some(inbox) = &self.inbox else { return };
+        // Another process may have shown the same a moment ago.
+        let tone = self.panel.report.tone();
+        let text = tooltip(&self.panel.report);
+        match desktop::tray(tone, &text, self.quit.0.clone(), inbox.sender()) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.tray_tone = tone;
+            }
+            Err(e) => self.panel.log(format!("无法创建托盘图标  {e}"), true),
+        }
+    }
+
+    /// Waits a moment for the processes, which are being read since the window was
+    /// asked for. The first frame would call their state unknown.
+    fn catch_up(&mut self) {
+        let end = Instant::now() + Duration::from_millis(500);
+        while let Ok(update) = self
+            .updates
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            let complete = update.reply.is_some();
+            self.panel.receive(update, self.tray.as_ref());
+            if complete {
+                break;
+            }
+        }
+    }
+
     /// Everything that must go on while the window is hidden in the tray.
     /// Tells whether the window shows any of it.
     fn pump(&mut self) -> bool {
-        if self.quit.try_recv().is_ok() {
+        if self.quit.1.try_recv().is_ok() {
             self.quit();
         }
         let mut shown = false;
@@ -327,6 +398,16 @@ impl Window {
             // update tries again.
             self.tray_tone = tone;
         }
+        match self.successor.as_ref().and_then(relay::Successor::ready) {
+            Some(false) => {
+                self.successor = None;
+                self.panel
+                    .log("节能托盘未能启动，界面保留在内存中".into(), true);
+            }
+            // What the user has started before gets its answer first.
+            Some(true) if !self.panel.busy => self.hand_over(),
+            _ => {}
+        }
         shown
     }
 
@@ -334,10 +415,48 @@ impl Window {
     /// nothing is left to finish. Closing the window instead would need a
     /// frame, which a hidden window never gets.
     fn quit(&mut self) -> ! {
+        self.successor = None;
         if let Some(tray) = self.tray.take() {
             desktop::remove_tray(tray);
         }
         std::process::exit(0);
+    }
+
+    /// The window is hidden and stays as it is until the new process answers, so
+    /// it can come back at once.
+    fn leave(&mut self) {
+        let Some(inbox) = &self.inbox else { return };
+        let send = inbox.sender();
+        match relay::Successor::start(move || send(Ask::Wake)) {
+            Ok(successor) => self.successor = Some(successor),
+            Err(e) => self
+                .panel
+                .log(format!("节能托盘未能启动，界面保留在内存中  {e:#}"), true),
+        }
+    }
+
+    /// Ends this process. Its tray icon stays for the next one, which replaces
+    /// it. Does nothing if the user wants the window back.
+    fn hand_over(&mut self) {
+        if self.inbox.as_ref().is_some_and(desktop::Inbox::asked) {
+            return;
+        }
+        let Some(successor) = self.successor.take() else {
+            return;
+        };
+        let place = self.main.and_then(desktop::Place::of);
+        let state = relay::State::new(&self.panel, place.or(self.place.take()));
+        match successor.give(&state) {
+            Ok(()) => {
+                // The graphics driver can take a while to end. Whoever asks for
+                // the window meanwhile has to find the next process.
+                self.inbox = None;
+                std::process::exit(0);
+            }
+            Err(e) => self
+                .panel
+                .log(format!("节能托盘未能启动，界面保留在内存中  {e:#}"), true),
+        }
     }
 }
 
@@ -345,14 +464,37 @@ impl Window {
 struct Interface(Rc<RefCell<Window>>);
 
 impl Interface {
-    fn new(cc: &eframe::CreationContext) -> anyhow::Result<Self> {
+    /// `window` has kept the tray icon until now.
+    fn new(
+        cc: &eframe::CreationContext,
+        window: Option<Rc<RefCell<Window>>>,
+    ) -> anyhow::Result<Self> {
+        style::fonts(&cc.egui_ctx)?;
         let software = cc
             .wgpu_render_state
             .as_ref()
             .is_some_and(|state| state.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
-        let window = Rc::new(RefCell::new(Window::new(&cc.egui_ctx, software)?));
-        let shared = Rc::downgrade(&window);
         let main = desktop::handle(cc).context("无法取得窗口")?;
+        let window = match window {
+            Some(window) => {
+                window.borrow_mut().catch_up();
+                window
+            }
+            None => Rc::new(RefCell::new(Window::new(false, None)?)),
+        };
+        // These can wait for other programs, so nothing may be borrowed here.
+        let startup = desktop::startup(None).ok();
+        let place = window.borrow_mut().place.take();
+        if let Some(place) = place {
+            place.apply(main);
+        }
+        {
+            let mut window = window.borrow_mut();
+            window.main = Some(main);
+            window.panel.software = software;
+            window.panel.startup = startup;
+        }
+        let shared = Rc::downgrade(&window);
         let ctx = cc.egui_ctx.clone();
         if let Some(inbox) = &window.borrow().inbox {
             inbox.handle(move |ask| {
@@ -368,7 +510,11 @@ impl Interface {
                 {
                     match ask {
                         Ask::Quit => window.quit(),
-                        Ask::Show => window.start_hidden = false,
+                        Ask::Show => {
+                            window.start_hidden = false;
+                            window.successor = None;
+                            window.wanted = true;
+                        }
                         Ask::Wake => {}
                     }
                     window.pump()
@@ -385,9 +531,10 @@ impl Interface {
 }
 
 // Leave minimize/restore to Windows. A failed tray must never cancel the close
-// request or leave an unreachable hidden window.
-fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
-    if close_to_tray && ctx.input(|i| i.viewport().close_requested()) {
+// request or leave an unreachable hidden window. Tells whether it was hidden.
+fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) -> bool {
+    let closed = close_to_tray && ctx.input(|i| i.viewport().close_requested());
+    if closed {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         // winit skips a request to hide a window that it takes for hidden, which
         // happens if something else has shown it.
@@ -396,6 +543,7 @@ fn tray_visibility(ctx: &Context, start_hidden: bool, close_to_tray: bool) {
     } else if start_hidden {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
+    closed
 }
 
 impl eframe::App for Interface {
@@ -416,6 +564,7 @@ impl eframe::App for Interface {
     // Runs before the graphics device is torn down, which can take a while.
     fn on_exit(&mut self) {
         let mut window = self.0.borrow_mut();
+        window.successor = None;
         window.inbox = None;
         if let Some(tray) = window.tray.take() {
             desktop::remove_tray(tray);
@@ -426,12 +575,22 @@ impl eframe::App for Interface {
 impl Window {
     fn update(&mut self, ctx: &Context) {
         self.pump();
-        if self.tray.is_some() {
-            tray_visibility(
-                ctx,
-                std::mem::take(&mut self.start_hidden),
-                self.panel.close_to_tray,
-            );
+        // Closing takes effect in a frame, which can come after a later request
+        // to show the window.
+        if std::mem::take(&mut self.wanted) && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if self.tray.is_some() {
+            let hidden = std::mem::take(&mut self.start_hidden);
+            let closed = tray_visibility(ctx, hidden, self.panel.close_to_tray);
+            if closed && self.panel.light_tray {
+                self.leave();
+            }
+        }
+        // eframe shows the window after this frame, and the message comes later.
+        if std::mem::take(&mut self.raise)
+            && let Some(inbox) = &self.inbox
+        {
+            inbox.sender()(Ask::Show);
         }
         let tone = self.panel.report.tone();
         if self.window_tone != tone {
@@ -485,10 +644,58 @@ fn options() -> eframe::NativeOptions {
     }
 }
 
+fn open(window: Option<Rc<RefCell<Window>>>) -> anyhow::Result<()> {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = runner::run(
+        "TunnelLatch",
+        options(),
+        Box::new(|c| Ok(Box::new(Interface::new(c, window)?))),
+    );
+    if com.is_ok() {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+/// Loads the interface when it is wanted, and not before.
+fn run_light(state: Option<relay::State>) -> anyhow::Result<()> {
+    desktop::use_real_pixels();
+    let window = Rc::new(RefCell::new(Window::new(true, state)?));
+    light::wait(&window);
+    {
+        let mut window = window.borrow_mut();
+        window.raise = true;
+        window.light.store(false, Ordering::Relaxed);
+        // See `catch_up`.
+        let _ = window.jobs.send(Action::Refresh);
+    }
+    if let Err(e) = open(Some(window.clone())) {
+        complain(&e);
+        // The icon stays. An event loop cannot start twice in one process.
+        let successor = relay::Successor::start(|| {})?;
+        if successor.wait() {
+            let mut window = window.borrow_mut();
+            window.successor = Some(successor);
+            window.hand_over();
+        }
+    }
+    Ok(())
+}
+
+fn argument(name: &str) -> bool {
+    std::env::args().skip(1).any(|a| a == name)
+}
+
 fn run() -> anyhow::Result<()> {
-    if std::env::args().any(|a| a == "--quit") {
+    if argument("--quit") {
         desktop::quit_others();
         return Ok(());
+    }
+    if argument(relay::ARGUMENT) {
+        let _claim = desktop::share_claim();
+        return relay::receive().map_or(Ok(()), |state| run_light(Some(state)));
     }
     if desktop::reveal() {
         return Ok(());
@@ -499,27 +706,23 @@ fn run() -> anyhow::Result<()> {
     let desktop::Start::First(_claim) = desktop::claim(Duration::from_secs(15)) else {
         return Ok(());
     };
-    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let result = runner::run(
-        "TunnelLatch",
-        options(),
-        Box::new(|c| Ok(Box::new(Interface::new(c)?))),
-    );
-    if com.is_ok() {
-        unsafe {
-            CoUninitialize();
-        }
+    if argument("--tray") && desktop::preference(LIGHT_TRAY, false) {
+        return run_light(None);
     }
-    result
+    open(None)
+}
+
+fn complain(e: &anyhow::Error) {
+    rfd::MessageDialog::new()
+        .set_title("TunnelLatch")
+        .set_description(format!("{e:#}"))
+        .set_level(rfd::MessageLevel::Error)
+        .show();
 }
 
 fn main() {
     if let Err(e) = run() {
-        rfd::MessageDialog::new()
-            .set_title("TunnelLatch")
-            .set_description(format!("{e:#}"))
-            .set_level(rfd::MessageLevel::Error)
-            .show();
+        complain(&e);
     }
 }
 #[cfg(test)]

@@ -171,6 +171,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025, windows-11-arm]
+        # Both need the desktop for themselves.
+        script: [Test-Window, Test-LightTray]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -186,7 +188,7 @@ jobs:
           rustup target add $env:CARGO_BUILD_TARGET
           cargo build --locked --bins
       - name: Window and tray icon of the interface
-        run: .\lab\Test-Window.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
+        run: .\lab\${{ matrix.script }}.ps1 -Binaries "target\$env:CARGO_BUILD_TARGET\debug" -Disposable
   # Downloads Wintun, which no other check needs. Its adapter has no network
   # behind it and answers by itself.
   tunnel:
