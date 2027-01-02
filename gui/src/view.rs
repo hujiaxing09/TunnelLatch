@@ -102,12 +102,19 @@ fn subtitle(r: &Report) -> String {
     }
 }
 
-pub(super) fn tile(icons: &mut app_icon::Icons, p: &Painter, pos: Pos2, path: &str, size: f32) {
+/// The icon of a program. `scope` is what its rule covers, if it has one.
+pub(super) fn tile(
+    icons: &mut app_icon::Icons,
+    p: &Painter,
+    pos: Pos2,
+    (path, scope): (&str, Option<&str>),
+    size: f32,
+) {
     let r = center(pos, size, size);
     if !p.clip_rect().intersects(r) {
         return;
     }
-    if let Some(id) = icons.get(p.ctx(), path) {
+    if let Some(id) = icons.get(p.ctx(), path, scope) {
         p.image(id, r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), WHITE);
         return;
     }
@@ -137,13 +144,13 @@ pub(super) fn entry_tile(
     size: f32,
 ) {
     let path = format!("{}{}", app_icon::ENTRIES, entry.id);
-    if let Some(id) = icons.get(p.ctx(), &path) {
+    if let Some(id) = icons.get(p.ctx(), &path, None) {
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
         p.image(id, center(pos, size, size), whole, WHITE);
     } else if entry.exe.is_empty() {
-        tile(icons, p, pos, &entry.title, size);
+        tile(icons, p, pos, (&entry.title, None), size);
     } else {
-        tile(icons, p, pos, &entry.exe, size);
+        tile(icons, p, pos, (&entry.exe, None), size);
     }
 }
 
@@ -615,13 +622,9 @@ impl Panel {
             let right = r.right_center();
             let p = ui.painter();
             panel(p, r, c);
-            tile(
-                &mut self.icons,
-                p,
-                r.left_center() + vec2(37., 0.),
-                path,
-                38.,
-            );
+            let scope = s.scope_of(path);
+            let at = r.left_center() + vec2(37., 0.);
+            tile(&mut self.icons, p, at, (path, scope), 38.);
             let area = slot(r, 70., if members.is_some() { 468. } else { 356. });
             line(
                 p,
@@ -631,7 +634,6 @@ impl Panel {
                 c.fg,
                 true,
             );
-            let scope = s.scope_of(path);
             let place = match scope {
                 Some(scope) => scope::label(scope),
                 None => format!("仅此路径  ·  {path}"),
@@ -831,7 +833,8 @@ impl Panel {
                 let p = ui.painter();
                 let left = row.left_center();
                 p.rect_filled(slot(row, 30., 0.), 10, c.card);
-                tile(&mut self.icons, p, left + vec2(58., 0.), child, 28.);
+                let face = (child.as_str(), s.scope_of(child));
+                tile(&mut self.icons, p, left + vec2(58., 0.), face, 28.);
                 let area = slot(row, 84., 122.);
                 line(
                     p,
@@ -977,6 +980,12 @@ impl Panel {
                 Some(self.close_to_tray),
             ),
             (
+                4,
+                "节能托盘模式",
+                "收起到托盘后关闭整个界面，只留下托盘图标，再次打开时重新加载",
+                Some(self.light_tray),
+            ),
+            (
                 2,
                 "开机自启动",
                 "安装账户登录后以管理员权限启动到托盘。后台服务随系统启动",
@@ -1015,6 +1024,12 @@ impl Panel {
                         1 => {
                             self.close_to_tray = !self.close_to_tray;
                             if let Err(e) = desktop::save("CloseToTray", self.close_to_tray) {
+                                self.message(e.to_string(), true);
+                            }
+                        }
+                        4 => {
+                            self.light_tray = !self.light_tray;
+                            if let Err(e) = desktop::save(LIGHT_TRAY, self.light_tray) {
                                 self.message(e.to_string(), true);
                             }
                         }

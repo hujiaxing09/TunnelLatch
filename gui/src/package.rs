@@ -11,7 +11,7 @@ use crate::{
     process::{self, name},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use tunnellatch::{policy::Snapshot, scope};
 use windows::{
     Management::Deployment::PackageManager,
@@ -150,8 +150,15 @@ fn listed(shell: &IShellDispatch2, family: &str) -> Result<Vec<(String, String)>
     Ok(found)
 }
 
-/// IDs of all entries of a package, and the program of each below its folder.
-fn programs(folder: &str) -> Result<Vec<(String, String)>> {
+/// An entry in the manifest of a package. Files are named below its folder.
+struct Program {
+    id: String,
+    exe: String,
+    logo: String,
+}
+
+/// All entries of a package, with the hidden ones.
+fn programs(folder: &str) -> Result<Vec<Program>> {
     let file = HSTRING::from(Path::new(folder).join("AppxManifest.xml").as_path());
     let mut found = Vec::new();
     unsafe {
@@ -161,12 +168,16 @@ fn programs(folder: &str) -> Result<Vec<(String, String)>> {
         let list = factory.CreateManifestReader(&stream)?.GetApplications()?;
         while list.GetHasCurrent()?.as_bool() {
             let entry = list.GetCurrent()?;
-            // Some are web pages or run in a program of another package.
-            let exe = entry.GetStringValue(w!("Executable")).ok().and_then(take);
-            found.push((
-                take(entry.GetAppUserModelId()?).context("应用没有标识")?,
-                exe.unwrap_or_default().replace('/', "\\"),
-            ));
+            let value = |name| {
+                let text = entry.GetStringValue(name).ok().and_then(take);
+                text.unwrap_or_default().replace('/', "\\")
+            };
+            found.push(Program {
+                id: take(entry.GetAppUserModelId()?).context("应用没有标识")?,
+                // Some are web pages or run in a program of another package.
+                exe: value(w!("Executable")),
+                logo: value(w!("Square44x44Logo")),
+            });
             let _ = list.MoveNext()?;
         }
     }
@@ -182,6 +193,106 @@ fn real_file(folder: &str, exe: &str) -> Option<String> {
     let file = std::fs::canonicalize(Path::new(folder).join(exe)).ok()?;
     let path = file.to_str().filter(|_| file.is_file())?;
     Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned())
+}
+
+/// Pixels of a picture that stands for `stem.png`, such as
+/// `stem.targetsize-48.png`. Packages have one for every size and contrast.
+fn pixels(file: &str, stem: &str) -> Option<u32> {
+    let (named, kind) = file.rsplit_once('.')?;
+    let rest = named
+        .get(..stem.len())
+        .filter(|s| s.eq_ignore_ascii_case(stem));
+    let rest = rest.map(|_| named[stem.len()..].to_ascii_lowercase())?;
+    if !kind.eq_ignore_ascii_case("png") || rest.contains("contrast") {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(44);
+    }
+    let number = |key: &str| -> Option<u32> {
+        let text = rest
+            .strip_prefix('.')?
+            .split('_')
+            .find_map(|part| part.strip_prefix(key))?;
+        text.parse().ok()
+    };
+    number("targetsize-").or_else(|| Some(44 * number("scale-")? / 100))
+}
+
+/// The file that fits a tile best.
+fn logo(folder: &str, logo: &str) -> Option<PathBuf> {
+    let logo = Path::new(logo);
+    // Never follow a name out of the package.
+    if !logo
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let stem = logo.file_stem()?.to_str()?;
+    let files = std::fs::read_dir(Path::new(folder).join(logo.parent()?)).ok()?;
+    let sizes = files.flatten().filter_map(|file| {
+        let size = pixels(file.file_name().to_str()?, stem)?;
+        let fits = if size < 48 { u32::MAX - size } else { size };
+        Some((fits, file.path()))
+    });
+    Some(sizes.min()?.1)
+}
+
+/// The entry that looks like the program `inner` of a package, and whether it is
+/// the one that starts it. None if that is not certain. `there` tells whether the
+/// installed version has such a file.
+fn likeness<'a>(programs: &'a [Program], inner: &str, there: bool) -> Option<(&'a Program, bool)> {
+    // Several can have the same picture, and then it does not matter which one.
+    let common = |found: &[&'a Program]| {
+        let (first, more) = found.split_first()?;
+        let same = |p: &&Program| !p.logo.is_empty() && p.logo.eq_ignore_ascii_case(&first.logo);
+        more.iter().all(same).then_some(*first)
+    };
+    let pick = |fits: &dyn Fn(&Program) -> bool| -> Vec<_> {
+        programs.iter().filter(|p| fits(p)).collect()
+    };
+    let mut own = pick(&|p| p.exe.eq_ignore_ascii_case(inner));
+    if own.is_empty() && !there {
+        // An update can move a program into another folder.
+        own = pick(&|p| name(&p.exe).eq_ignore_ascii_case(name(inner)));
+    }
+    if own.is_empty() {
+        // A helper without an icon belongs to the application, if there is one.
+        return Some((common(&pick(&|_| true))?, false));
+    }
+    Some((common(&own)?, true))
+}
+
+/// What a program of a package looks like in the version that is installed now.
+/// This has only what is certain.
+#[derive(Default)]
+pub struct Face {
+    pub id: Option<String>,
+    /// Whether the entry starts this program, and not another one.
+    pub own: bool,
+    pub file: Option<String>,
+    pub logo: Option<PathBuf>,
+}
+
+/// The folder in `path` may be that of an old version, which is gone.
+pub fn face(path: &str) -> Option<Face> {
+    let (family, inner) = split(path)?;
+    let folder = installed(&desktop_user().ok()?, &family).ok()?;
+    let programs = programs(&folder).ok()?;
+    let file = real_file(&folder, inner);
+    let Some((entry, own)) = likeness(&programs, inner, file.is_some()) else {
+        return Some(Face {
+            file,
+            ..Default::default()
+        });
+    };
+    Some(Face {
+        id: Some(entry.id.clone()),
+        own,
+        file: file.or_else(|| real_file(&folder, &entry.exe).filter(|_| own)),
+        logo: logo(&folder, &entry.logo),
+    })
 }
 
 /// Compares what an entry starts with the rule of `path`. Its name or order
@@ -266,8 +377,8 @@ fn find(path: &str, state: &Snapshot) -> Result<(IShellDispatch2, Vec<Entry>)> {
     let shell = process::desktop().context("无法连接资源管理器")?;
     let listed = listed(&shell, &family).context("无法读取开始菜单中登记的应用")?;
     let entries = listed.into_iter().map(|(id, title)| {
-        let program = programs.iter().find(|(p, _)| p.eq_ignore_ascii_case(&id));
-        let exe = program.and_then(|(_, exe)| real_file(&folder, exe));
+        let program = programs.iter().find(|p| p.id.eq_ignore_ascii_case(&id));
+        let exe = program.and_then(|p| real_file(&folder, &p.exe));
         let exe = exe.unwrap_or_default();
         Entry {
             refusal: refusal(path, &id, &exe, state),
@@ -429,6 +540,99 @@ mod tests {
         ] {
             fails(id, &exe, &all, "无法确认应用的标识");
         }
+    }
+
+    #[test]
+    fn a_picture_is_only_shown_if_it_is_certain() {
+        let entry = |id: &str, exe: &str, logo: &str| Program {
+            id: id.into(),
+            exe: exe.into(),
+            logo: logo.into(),
+        };
+        let find = |programs: &[Program], inner: &str, there: bool| {
+            likeness(programs, inner, there).map(|(p, own)| (p.id.clone(), own))
+        };
+        let found = |id: &str, own: bool| Some((id.to_owned(), own));
+        let one = [entry("App", r"bin\Main.exe", "a.png")];
+        let two = [
+            entry("App", r"bin\Main.exe", "a.png"),
+            entry("Tool", r"tool\Tool.exe", "b.png"),
+        ];
+        assert_eq!(find(&two, r"BIN\main.exe", true), found("App", true));
+        assert_eq!(find(&two, r"tool\tool.exe", true), found("Tool", true));
+        // Moved by an update, or another file of the same name.
+        assert_eq!(find(&two, r"old\tool.exe", false), found("Tool", true));
+        assert_eq!(find(&two, r"old\tool.exe", true), None);
+        // A helper belongs to the package, and not to one of several entries.
+        for there in [true, false] {
+            assert_eq!(find(&one, "helper.exe", there), found("App", false));
+            assert_eq!(find(&two, "helper.exe", there), None);
+            assert_eq!(find(&[], "helper.exe", there), None);
+        }
+        // Two entries start the same file, or files of the same name.
+        for (path, there) in [("main.exe", true), (r"old\main.exe", false)] {
+            let twins = |logo: &str, folder: &str| {
+                [
+                    entry("App", "main.exe", "a.png"),
+                    entry("Twin", &format!("{folder}main.exe"), logo),
+                ]
+            };
+            assert_eq!(find(&twins("b.png", ""), path, there), None);
+            assert_eq!(find(&twins("A.png", ""), path, there), found("App", true));
+            if !there {
+                assert_eq!(find(&twins("b.png", r"x\"), path, there), None);
+            }
+        }
+        // What is not in the manifest is not the same.
+        let unknown = ["App", "Twin"].map(|id| entry(id, "main.exe", ""));
+        assert_eq!(find(&unknown, "main.exe", true), None);
+        assert_eq!(find(&unknown[..1], "main.exe", true), found("App", true));
+    }
+
+    #[test]
+    fn a_tile_gets_the_smallest_picture_that_fills_it() {
+        let dir = std::env::temp_dir().join(format!("TL logo {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        let folder = dir.to_str().unwrap();
+        let find = |name: &str| logo(folder, name)?.file_name()?.to_str().map(str::to_owned);
+        // In this order, every one is a better choice than those before it.
+        for file in [
+            "Small.scale-100.png",
+            "Small.png",
+            "Small.targetsize-256.png",
+            "SMALL.scale-200.png",
+            "small.targetsize-48_altform-unplated.png",
+        ] {
+            std::fs::write(dir.join("Assets").join(file), "").unwrap();
+            let found = find(r"Assets\Small.png").unwrap();
+            assert!(
+                found.eq_ignore_ascii_case(file) || file == "Small.png",
+                "{found}"
+            );
+        }
+        for other in [
+            "Small.targetsize-48_contrast-white.png",
+            "Small.targetsize-48.jpg",
+            "Smaller.targetsize-48.png",
+        ] {
+            std::fs::write(dir.join("Assets").join(other), "").unwrap();
+        }
+        assert_eq!(
+            find(r"Assets\Small.png").unwrap(),
+            "small.targetsize-48_altform-unplated.png"
+        );
+        for outside in [
+            r"..\Small.png",
+            r"C:\Small.png",
+            r"\\server\a\Small.png",
+            "",
+        ] {
+            assert!(
+                logo(&format!(r"{folder}\Assets"), outside).is_none(),
+                "{outside}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

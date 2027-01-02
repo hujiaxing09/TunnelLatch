@@ -61,7 +61,8 @@ impl Picker {
             let p = ui.painter();
             let hover = !added && (res.hovered() || res.has_focus());
             p.rect_filled(r, 10, if hover { c.soft } else { c.bg });
-            tile(icons, p, r.left_center() + vec2(30., 0.), &app.path, 38.);
+            let at = r.left_center() + vec2(30., 0.);
+            tile(icons, p, at, (&app.path, None), 38.);
             let area = slot(r, 62., 154.);
             line(
                 p,

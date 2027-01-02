@@ -192,7 +192,8 @@ impl Report {
         self.error.push_str(&error);
     }
 
-    fn read(cached: Option<&Self>, meter: &mut tasks::Meter) -> Self {
+    /// `light` leaves out the processes, which only the window shows.
+    fn read(cached: Option<&Self>, meter: &mut tasks::Meter, light: bool) -> Self {
         let mut report = Self::default();
         let result = (|| -> Result<()> {
             report.installed = pipe::service_status()?.is_some();
@@ -202,6 +203,10 @@ impl Report {
             );
             let snapshot: Snapshot = toml::from_str(&pipe::request("snapshot")?)
                 .context("界面与后台服务的版本不一致，请重新运行安装程序")?;
+            if light {
+                report.policy = Some(snapshot);
+                return Ok(());
+            }
             if let Some(old) = cached
                 && old.error.is_empty()
                 && old.groups.is_some()
@@ -360,8 +365,11 @@ fn network_changed(pending: &AtomicBool, wake: &Sender<Action>) {
     }
 }
 
-/// `notify` runs after every update.
-pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Update>) {
+/// `notify` runs after every update. `light` can change at any time.
+pub fn start(
+    light: Arc<AtomicBool>,
+    notify: impl Fn() + Send + 'static,
+) -> (Sender<Action>, Receiver<Update>) {
     let (commands, jobs) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let wake = commands.clone();
@@ -401,12 +409,13 @@ pub fn start(notify: impl Fn() + Send + 'static) -> (Sender<Action>, Receiver<Up
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            let light = light.load(Ordering::Relaxed);
             let report = if reply.is_some() || Instant::now() >= next_full {
-                let report = Report::read(None, &mut meter);
+                let report = Report::read(None, &mut meter, light);
                 next_full = Instant::now() + Duration::from_secs(4);
                 report
             } else {
-                Report::read(previous.as_ref(), &mut meter)
+                Report::read(previous.as_ref(), &mut meter, light)
             };
             if reply.is_some() || previous.as_ref() != Some(&report) {
                 previous = Some(report.clone());
@@ -533,7 +542,8 @@ mod tests {
             let mut found = Vec::new();
             for entry in &choice.entries {
                 let app = entry.id.split_once('!').unwrap().1;
-                found.push(format!("{app}={}={}", entry.title, color(&entry.id)));
+                let icon = format!("{}{}", crate::app_icon::ENTRIES, entry.id);
+                found.push(format!("{app}={}={}", entry.title, color(&icon)));
             }
             found.sort();
             ensure!(found == offers.split('|').collect::<Vec<_>>(), "{found:?}");
@@ -594,10 +604,21 @@ mod tests {
         let rows = process::list(&[program.to_owned()], &trees)?.rows;
         Ok(rows.iter().filter(|p| p.protected).count())
     }
-    /// The color in the middle of the icon that Windows has for the entry.
-    fn color(entry: &str) -> &'static str {
-        let entry = entry.to_owned();
-        let icon = thread::spawn(move || crate::app_icon::load(&entry));
+    /// The tile of a listed program, whose file can be that of an old version.
+    #[test]
+    #[ignore = "disposable Windows desktop only, see lab/TestPackage.ps1"]
+    fn isolated_icon_of_a_package() -> Result<()> {
+        let path = std::env::var("TL_TEST_ICON")?;
+        let clock = Instant::now();
+        let color = color(&path);
+        println!("{path} is {color} after {} ms", clock.elapsed().as_millis());
+        ensure!(color == std::env::var("TL_TEST_COLOR")?);
+        Ok(())
+    }
+    /// The color in the middle of the icon.
+    fn color(path: &str) -> &'static str {
+        let path = path.to_owned();
+        let icon = thread::spawn(move || crate::app_icon::load(&path));
         let Some(icon) = icon.join().unwrap() else {
             return "none";
         };

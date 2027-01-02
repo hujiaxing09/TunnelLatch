@@ -37,6 +37,7 @@ public static class TLDesktop {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr window, int x, int y, int width, int height, bool paint);
     static TLDesktop() { SetProcessDPIAware(); }
     public static IntPtr Find(int pid, string name, string title) {
         var found = IntPtr.Zero;
@@ -89,10 +90,15 @@ public static class TLDesktop {
         }
         return list.ToArray();
     }
+    // The end of a fade can be rounded to the next value, which nobody sees.
+    static bool Same(int a, int b) {
+        for (int i = 0; i < 32; i += 8) if (Math.Abs((a >> i & 255) - (b >> i & 255)) > 2) return false;
+        return true;
+    }
     public static double Differ(int[] a, int[] b) {
         if (a.Length != b.Length || a.Length == 0) return 1;
         int n = 0;
-        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) n++;
+        for (int i = 0; i < a.Length; i++) if (!Same(a[i], b[i])) n++;
         return (double) n / a.Length;
     }
 }
@@ -229,4 +235,112 @@ function Choose-Entry($process, [int] $entry) {
         Start-Sleep 1
     }
     throw 'The menu of the tray icon does not stay open.'
+}
+
+# The interface with its own service. The scripts that use it set $Binaries and
+# $home_, the folder that holds the programs until the end.
+$script:failed = 0
+$ui = $null
+# Before anything that Remove-Lab or Stop-Ui could harm.
+function Confirm-Free {
+    if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) { throw 'TunnelLatch is already installed.' }
+    if (Get-Process TunnelLatch -ErrorAction SilentlyContinue) { throw 'The interface is already running.' }
+}
+function Install-Lab {
+    $bin = (Resolve-Path -LiteralPath $Binaries).Path
+    New-Item -ItemType Directory -Path $home_, "$home_\log" | Out-Null
+    foreach ($exe in 'TunnelLatch.exe', 'tlservice.exe', 'tlctl.exe', 'tlrecover.exe', 'tlprobe.exe') { Copy-Item "$bin\$exe" $home_ }
+    [IO.File]::WriteAllText("$home_\policy.toml", @'
+version = 1
+enabled = false
+apps = []
+
+[interface]
+guid = "d1381089-d71d-4eb6-9b83-4e459c00f667"
+description = "TL lab missing device"
+kind = 53
+'@)
+    New-Service -Name TunnelLatch -BinaryPathName "`"$home_\tlservice.exe`"" -DependsOn BFE -StartupType Manual | Out-Null
+    Start-Service TunnelLatch
+    $null = Ctl add "$home_\tlprobe.exe"
+    $null = Ctl enable
+}
+function Remove-Lab {
+    if (Get-Service TunnelLatch -ErrorAction SilentlyContinue) {
+        Stop-Service TunnelLatch -ErrorAction Continue
+        & "$home_\tlrecover.exe" cleanup --confirm
+        & "$env:SystemRoot\System32\sc.exe" delete TunnelLatch | Out-Null
+    }
+    Start-Sleep 1
+    Remove-Item -Recurse -Force -LiteralPath $home_ -ErrorAction Continue
+}
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Host "  ok    $what"; return }
+    $script:failed++
+    $w = if ($ui -and !$ui.HasExited) { Get-Main $ui } else { [IntPtr]::Zero }
+    Write-Host "  FAIL  $what  (visible $([TLDesktop]::IsWindowVisible($w)), minimized $([TLDesktop]::IsIconic($w)), in front $(Get-Front $w), interfaces $(@(Get-Process TunnelLatch -ErrorAction SilentlyContinue).Count))"
+}
+function Ctl {
+    $out = & "$home_\tlctl.exe" @args 2>&1 | Out-String
+    if ($LASTEXITCODE) { throw "tlctl $args failed: $out" }
+    $out
+}
+function Stop-Ui {
+    Get-Process TunnelLatch -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill(); $_.WaitForExit() }
+}
+function Start-Ui([string] $folder, [switch] $Tray) {
+    Stop-Ui
+    $script:ui = if ($Tray) { Start-Process "$folder\TunnelLatch.exe" '--tray' -PassThru } else { Start-Process "$folder\TunnelLatch.exe" -PassThru }
+    if (!(Wait-For { (Get-Tray $ui) -ne [IntPtr]::Zero } 60)) { throw 'The interface did not start.' }
+    if ($Tray) { Start-Sleep 4; Check (Test-Hidden $ui) 'started in the tray without a window' }
+    else { Check (Wait-For { Test-Shown $ui } 30) 'started with a window'; Start-Sleep 2 }
+}
+function Hide([string] $what) {
+    Check (Test-Step { if (!(Test-Hidden $ui)) { Close-Window $ui } } { Test-Hidden $ui }) "$what  goes to the tray"
+    Start-Sleep -Milliseconds 700
+}
+function Back([string] $what, [scriptblock] $how = {}) {
+    Check (Test-Step { if (!(Test-Shown $ui)) { & $how } } { Test-Shown $ui }) "$what  is visible"
+    Check (Test-Step { if (!(Test-Live $ui)) { throw 'It does not react.' } } { $true }) "$what  is in front and reacts"
+}
+function Show-ByMenu([string] $what) { Back $what { Choose-Entry $ui 0 } }
+function Show-ByIcon([string] $what) { Back $what { Click-Icon $ui } }
+# Percent of one core.
+function Get-Load([double] $seconds) {
+    $ui.Refresh()
+    $before = $ui.TotalProcessorTime
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Milliseconds (1000 * $seconds)
+    $ui.Refresh()
+    100 * ($ui.TotalProcessorTime - $before).TotalMilliseconds / $clock.ElapsedMilliseconds
+}
+# It reads the state and the processes every few seconds, which takes little. The
+# last frames while a window goes away do not count.
+function Check-Idle([string] $what, [int] $seconds = 4) {
+    Start-Sleep 3
+    $load = Get-Load $seconds
+    Check ($load -lt 10) ('{0}  leaves the processor alone, {1:n1}% of a core' -f $what, $load)
+}
+function Get-Usage {
+    $ui.Refresh()
+    @{ Private = $ui.PrivateMemorySize64 / 1MB; Shared = $ui.WorkingSet64 / 1MB; Handles = $ui.HandleCount }
+}
+function Show-Usage($usage) { '{0:n1} MB private, {1:n1} MB working set, {2} handles' -f $usage.Private, $usage.Shared, $usage.Handles }
+function Open-Page([int] $y) {
+    $r = [TLDesktop]::Place((Get-Main $ui))
+    [TLDesktop]::Click($r.Left + 108, $r.Top + 31 + $y, $false)
+    Start-Sleep -Milliseconds 250
+}
+# It reads the state every few seconds and logs every change.
+function Set-Protection([string] $change) {
+    $lines = @(Get-Content "$home_\log\ui.log").Count
+    $null = Ctl $change
+    Check (Wait-For { @(Get-Content "$home_\log\ui.log").Count -gt $lines } 20) "$change  reaches the interface"
+}
+# As from the start menu while the interface runs.
+function Start-Again([string] $folder, [string] $what) {
+    $second = Start-Process "$folder\TunnelLatch.exe" -PassThru
+    Check ($second.WaitForExit(20000)) "$what  the second start ends"
+    Back $what
+    Check (@(Get-Process TunnelLatch).Count -eq 1) "$what  only one interface"
 }

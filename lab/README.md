@@ -60,7 +60,7 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 .\lab\Test-Updates.ps1 -Binaries target\debug -Disposable
 ```
 
-脚本还用启动按钮的代码打开测试包，核对新进程的版本、包身份和所属用户，因此需要登录的桌面和资源管理器。检查另一个管理员账户时，它会创建临时的管理员 `TLTestAdmin`，并暂时关闭提升权限时的确认提示，结束后恢复。共用的函数在 `TestPackage.ps1`。
+脚本还用启动按钮的代码打开测试包，核对新进程的版本、包身份和所属用户，并检查更新后列表中的图标，因此需要登录的桌面和资源管理器。检查另一个管理员账户时，它会创建临时的管理员 `TLTestAdmin`，并暂时关闭提升权限时的确认提示，结束后恢复。共用的函数在 `TestPackage.ps1`。
 
 在支持 WSL 2 的测试机上，先运行 `.\lab\Start-Wsl.ps1 -Disposable` 启动一个小型虚拟机，再给上面的命令加上 `-WithVirtualMachine`，检查 `vmmemWSL` 不会延长等待。`.\lab\Test-StandardUser.ps1 -Disposable` 创建一个临时的标准用户，并以其身份运行全部单元测试。
 
@@ -76,6 +76,12 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 
 ```powershell
 .\lab\Test-Window.ps1 -Binaries target\debug -Disposable
+```
+
+`Test-LightTray.ps1` 以同样的方式检查节能托盘模式，并输出窗口打开、隐藏和只有图标时的内存、CPU 和句柄占用。它会改写当前账户的界面设置，创建一个计划任务，并暂时通过注册表的映像劫持选项（`Image File Execution Options`）用替身代替新进程，结束时全部恢复。
+
+```powershell
+.\lab\Test-LightTray.ps1 -Binaries target\debug -Disposable
 ```
 
 以下测试另外检查授权只在指定网卡上生效。`TL_TEST_TARGET` 须为可经默认路由访问的 IPv4 服务器，同时提供该 TCP 端口和 UDP 53 端口的 DNS 服务。
