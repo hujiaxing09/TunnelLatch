@@ -255,16 +255,19 @@ jobs:
               "$($found[0].Name)  $($found[0].Length) bytes"
               if ($found.Count -ne 1 -or !$found[0].Length) { throw "The archive lacks $file" }
           }
-  # The earlier versions are built from their tags, so this does not depend on
-  # a release that is still online.
+  # Pin the original commits so upgrade tests survive removal of releases and tags.
   update:
-    name: Update from a release
+    name: Update from a release (${{ matrix.version }})
     needs: [plan, package]
     if: needs.plan.outputs.level == 'full'
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.0.0', '1.1.0']
+        include:
+          - version: '1.0.0'
+            commit: '71747d180f91f8e06a70a330f2fed67deb3c4824'
+          - version: '1.1.0'
+            commit: '65417868290509eb6641bc81a17e693d9d267ca6'
     runs-on: windows-2025
     timeout-minutes: 40
     env:
@@ -272,19 +275,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: v${{ matrix.version }}
+          ref: ${{ matrix.commit }}
       - uses: actions/download-artifact@v7
         with:
           name: TunnelLatch-x64
           path: new
-      # The tags never change. Use another number after a change of the two
-      # steps below.
+      # Bump the suffix if the setup build steps change.
       - name: Setup program from an earlier run
         id: old
         uses: actions/cache@v5
         with:
           path: dist/old.exe
-          key: setup-${{ matrix.version }}-1
+          key: setup-${{ matrix.version }}-${{ matrix.commit }}-1
       - name: NSIS
         if: steps.old.outputs.cache-hit != 'true'
         run: |

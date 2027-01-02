@@ -4,7 +4,7 @@
 
 TunnelLatch 是基于 Rust 和 Windows Filtering Platform（WFP）的应用级网络访问控制工具。你可以为指定应用选择网络接口；接口断开或指定 IPv4 地址失效时，阻止保护范围内的应用建立新的直连。无需自有内核驱动，不改变系统路由，也不影响未纳入保护范围的普通应用。
 
-[下载最新版本](https://github.com/hujiaxing09/TunnelLatch/releases/latest) · [使用与维护指南](https://github.com/hujiaxing09/TunnelLatch/blob/main/USER_GUIDE.md) · [技术架构](ARCHITECTURE.md)
+[下载 Windows x64 安装包](https://github.com/hujiaxing09/TunnelLatch/releases/latest/download/TunnelLatch-Setup-x64.exe) · [v1.2.2 发布说明与校验值](https://github.com/hujiaxing09/TunnelLatch/releases/tag/v1.2.2) · [使用与维护指南](https://github.com/hujiaxing09/TunnelLatch/blob/main/USER_GUIDE.md) · [技术架构](ARCHITECTURE.md)
 
 ## 核心功能
 
@@ -18,9 +18,9 @@ TunnelLatch 是基于 Rust 和 Windows Filtering Platform（WFP）的应用级�
 
 ## 安装与快速上手
 
-- 目标平台：Windows 10（2004 及以上）及 Windows 11，x64；1.1.0 已在 Windows 11 x64 实机验证，Windows 10 实机验证尚未完成。
-- 下载 Release 中的 `TunnelLatch-Setup-x64.exe`，以管理员权限安装。首次安装默认关闭保护；后台服务随系统启动。
-- EXE 安装的 1.0.0 和 1.1.0 可直接运行新版安装包更新，保留配置；从更早版本升级、ZIP 安装或卸载请参阅使用与维护指南。
+- **系统要求**　Windows 10（2004 及以上）或 Windows 11，x64。Windows 10 实机验证尚未完成。
+- **首次安装**　运行 `TunnelLatch-Setup-x64.exe`，按提示授予管理员权限。后台服务随系统启动，首次安装默认关闭保护。
+- **从 v1.2.1 升级**　使用 EXE 安装的用户可直接运行 v1.2.2 安装包，保留配置。更新期间受保护的应用会短暂断网。ZIP 用户请先查看[更新说明](https://github.com/hujiaxing09/TunnelLatch/blob/main/USER_GUIDE.md#更新)。
 
 1. 完全退出目标应用及其后台进程，确认要使用的网络接口已连接。
 2. 打开 **保护中心 → 添加应用**，选择主程序及合适的保护范围。
@@ -38,7 +38,7 @@ TunnelLatch 是基于 Rust 和 Windows Filtering Platform（WFP）的应用级�
 | MSIX 包名目录 | 同名 MSIX 包的版本目录，如 `WindowsApps\Vendor.Tool_*`；不区分发布者 |
 | 仅此 EXE 文件 | 路径稳定的单个程序，或多个应用共用的目录 |
 
-**从 1.0.0 升级：** 原来的 EXE 规则不会自动扩大。请在保护中心点击对应应用的循环箭头图标，确认新范围；扩大范围时，回环权限会重置为严格。目录外的更新器、子程序及换到其他位置的 EXE 仍需单独加入。不要把共享目录或隧道客户端所在目录作为保护范围。
+升级 TunnelLatch 不会自动扩大已有规则。要保护整个安装目录，请在 **保护中心** 点击应用旁的循环箭头并确认新范围。扩大范围后，本机回环会重置为严格模式。目录外的更新器、子程序及移到其他位置的 EXE 仍需单独加入。不要选择共享目录或隧道客户端所在目录。
 
 ## 本机回环
 
@@ -69,6 +69,6 @@ IPv6 回环 `::1` 始终阻断。回环许可不依赖所选网卡是否在线�
 
 Copyright 2026 TunnelLatch contributors
 
-本项目从 1.2.0 起采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`，只限第 3 版）。分发本软件或修改版，或者让他人通过网络使用修改版时，必须按同一许可证提供对应的完整源码。1.1.0 及更早的版本，以及在此之前公开的源码，仍按当时所附的 Apache-2.0 授权。
+本项目采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`，只限第 3 版）。分发本软件或修改版，或者让他人通过网络使用修改版时，必须按同一许可证提供对应的完整源码。历史源码的授权以当时随附的许可证为准。
 
 第三方依赖、Rust 标准库和安装包使用的 NSIS 保留各自的许可证，声明和全文见发布包和安装目录中的 `THIRD_PARTY.txt`。软件按“原样”提供，不附带任何担保。
