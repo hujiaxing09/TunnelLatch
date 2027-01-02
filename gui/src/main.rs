@@ -684,6 +684,11 @@ fn run_light(state: Option<relay::State>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Once there is a service, only an administrator can speak to it.
+fn allowed() -> anyhow::Result<bool> {
+    Ok(pipe::service_status()?.is_none() || unsafe { IsUserAnAdmin() }.as_bool())
+}
+
 fn argument(name: &str) -> bool {
     std::env::args().skip(1).any(|a| a == name)
 }
@@ -694,13 +699,17 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     if argument(relay::ARGUMENT) {
+        // Anybody can pass this argument, and what follows is shown as true.
+        if !desktop::started_by_itself() || !allowed()? {
+            return Ok(());
+        }
         let _claim = desktop::share_claim();
         return relay::receive().map_or(Ok(()), |state| run_light(Some(state)));
     }
     if desktop::reveal() {
         return Ok(());
     }
-    if pipe::service_status()?.is_some() && !unsafe { IsUserAnAdmin() }.as_bool() {
+    if !allowed()? {
         return desktop::elevate(&std::env::current_exe()?);
     }
     let desktop::Start::First(_claim) = desktop::claim(Duration::from_secs(15)) else {

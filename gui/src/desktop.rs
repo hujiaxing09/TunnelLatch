@@ -181,7 +181,9 @@ pub fn reveal() -> bool {
     unsafe {
         while let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), previous, INBOX, PCWSTR::null()) {
             // Any program can use this name. It must not keep us from opening.
-            if let Some((pid, path)) = owner(window)
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if let Some((path, _)) = program(pid)
                 && pid != std::process::id()
                 && tunnellatch::wfp::lower(&path) == me
             {
@@ -195,15 +197,26 @@ pub fn reveal() -> bool {
     false
 }
 
-fn owner(window: HWND) -> Option<(u32, String)> {
+/// The path of a process and when it was started.
+fn program(pid: u32) -> Option<(String, u64)> {
     use tunnellatch::process::{Handle, identity};
-    let mut pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (path, _) = identity(Handle(process).0).ok()?;
-        Some((pid, path))
-    }
+    let access = PROCESS_QUERY_LIMITED_INFORMATION;
+    let process = Handle(unsafe { OpenProcess(access, false, pid) }.ok()?);
+    identity(process.0).ok()
+}
+
+/// Whether a process of this very file has started this one. It has to run
+/// still, as its number could belong to any other process afterwards.
+pub fn started_by_itself() -> bool {
+    let me = std::process::id();
+    let check = || {
+        let all = tunnellatch::process::snapshot().ok()?;
+        let parent = all.into_iter().find(|(pid, ..)| *pid == me)?.1;
+        let (path, created) = program(parent)?;
+        let file = real_name(&std::env::current_exe().ok()?)?;
+        Some(tunnellatch::wfp::lower(&path) == file && created <= program(me)?.1)
+    };
+    check() == Some(true)
 }
 
 pub enum Start {
@@ -371,6 +384,25 @@ fn a_program_is_the_same_under_every_name_of_its_folder() {
     assert!(real_name(&folder.join("Missing.exe")).is_none());
     let _ = std::fs::remove_dir(&link);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_a_process_of_this_file_counts_as_its_start() {
+    // This one was started by the test runner.
+    assert!(!started_by_itself());
+    let name = "desktop::isolated_copy_of_the_test_program";
+    let copy = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", name])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&copy.stdout);
+    assert!(copy.status.success() && text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "needs to be started by the test above"]
+fn isolated_copy_of_the_test_program() {
+    assert!(started_by_itself());
 }
 
 #[test]
