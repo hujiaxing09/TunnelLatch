@@ -3,8 +3,9 @@
 <#
 Checks the tray icon without the interface: that closing the window ends the
 process that has drawn it, that the icon, the menu and a second start load it
-again as it was, that there is always exactly one process, and what this saves
-in comparison with a hidden window. Uses the real service, tray icon and mouse,
+again as it was, that there is always exactly one process, also if the next one
+fails or is not a real one, and what this saves in comparison with a hidden
+window. Uses the real service, tray icon and mouse,
 creates a service, WFP rules and a task, restarts Explorer, and removes
 everything at the end. Disposable machines with a signed-in desktop only.
 #>
@@ -25,6 +26,29 @@ $settings = 'HKCU:\Software\TunnelLatch'
 . "$PSScriptRoot\Desktop.ps1"
 Confirm-Free
 
+Add-Type @'
+using System;
+using System.Diagnostics;
+using System.Threading.Tasks;
+public static class TLHandover {
+    // Ends one of the two processes a moment after the next one has appeared.
+    public static Task<bool> End(int old, bool next, int wait) {
+        return Task.Run(() => {
+            var time = Stopwatch.StartNew();
+            while (time.ElapsedMilliseconds < 20000) {
+                foreach (var found in Process.GetProcessesByName("TunnelLatch")) {
+                    if (found.Id == old) continue;
+                    time.Restart();
+                    while (time.ElapsedMilliseconds < wait) { }
+                    try { (next ? found : Process.GetProcessById(old)).Kill(); } catch { }
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+}
+'@
 function Set-Setting([string] $name, [int] $value) {
     if (!(Test-Path $settings)) { New-Item $settings | Out-Null }
     Set-ItemProperty $settings $name $value -Type DWord
@@ -57,6 +81,41 @@ function Exit-Light([string] $what, [scriptblock] $how) {
     Back $what $how
     Check (@(Get-Uis).Count -eq 1 -and @(Get-Uis)[0].Id -eq $id) "$what  only one process"
 }
+function Test-Icon($process) { $r = New-Object TLDesktop+RECT; [TLDesktop]::Icon((Get-Tray $process), [ref] $r) -ge 0 }
+# The button in the title bar can be behind another window.
+function Send-Close { $null = [TLDesktop]::PostMessage((Get-Main $ui), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+# Starts the next process like an interface, and passes on that all is well.
+function Start-Stranger([string] $what) {
+    $before = "$(@(Get-Uis).Id)"
+    $info = New-Object Diagnostics.ProcessStartInfo $exe, '--relay'
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $stranger = [Diagnostics.Process]::Start($info)
+    try {
+        $stranger.StandardInput.Write("page = `"Home`"`ninstalled = true`nerror = `"`"`nlogs = []`n`n# complete`n")
+        $stranger.StandardInput.Close()
+    } catch { Write-Host "        $_" }
+    $ended = $stranger.WaitForExit(10000)
+    if (!$ended) { $stranger.Kill() }
+    $said = $stranger.StandardOutput.ReadToEnd()
+    Check ($ended -and !$said -and "$(@(Get-Uis).Id)" -eq $before) "$what  it ends without a word"
+}
+# The window as it is on the screen, once it rests and nothing is over it.
+function Get-Look {
+    $w = Get-Main $ui
+    [TLDesktop]::Move(5, 5)
+    foreach ($try in 1..20) {
+        $look = [TLDesktop]::Look($w)
+        Start-Sleep -Milliseconds 500
+        $moves = [TLDesktop]::Differ($look, [TLDesktop]::Look($w))
+        if ([TLDesktop]::OnTop($w) -and $moves -lt 0.01) { break }
+        Write-Host ('        no picture yet, {0:n1}% move, in front {1}' -f (100 * $moves), (Get-Front $w))
+        $front = Get-Stranger
+        if ($front) { $null = [TLDesktop]::ShowWindow($front.Window, 6) }
+    }
+    , $look
+}
 # What the process needs while nobody does anything.
 function Measure-Rest([string] $what) {
     Start-Sleep 4
@@ -72,6 +131,8 @@ function Get-Rect { $r = [TLDesktop]::Place((Get-Main $ui)); "$($r.Left) $($r.To
 $next = $null
 $logon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $restart = (Get-ItemProperty $logon).AutoRestartShell
+$instead = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\TunnelLatch.exe'
+if (Test-Path $instead) { throw "$instead exists." }
 $saved = if (Test-Path $settings) { Get-ItemProperty $settings }
 try {
     Wait-Desktop
@@ -95,11 +156,12 @@ try {
     Write-Host 'Only the icon'
     # The edge of the window flashes as long as the adapter is missing.
     Set-Protection disable
-    # Something else than the page that opens first.
-    Open-Page 229
-    [TLDesktop]::Move(5, 5)
+    # Above the taskbar and the notifications, which are in the picture otherwise.
+    $null = [TLDesktop]::MoveWindow((Get-Main $ui), 0, 0, 860, 580, $true)
     Start-Sleep 1
-    $look = [TLDesktop]::Look((Get-Main $ui))
+    # Something else than the page that opens first.
+    $null = Test-Step { Open-Page 229 } { !(Get-Stranger) }
+    $look = Get-Look
     $rect = Get-Rect
     $count = @(Get-Log).Count
     Enter-Light 'closed window'
@@ -110,10 +172,9 @@ try {
     $null = Click-Icon $ui
     Check (Wait-For { Test-Shown $ui } 30) 'a click on the icon loads the window'
     Start-Sleep 2
-    [TLDesktop]::Move(5, 5)
-    Start-Sleep 1
+    $now = Get-Look
     Check ((Get-Rect) -eq $rect) "the window is where it was  $(Get-Rect), $rect before"
-    $differ = [TLDesktop]::Differ($look, [TLDesktop]::Look((Get-Main $ui)))
+    $differ = [TLDesktop]::Differ($look, $now)
     Check ($differ -lt 0.03) ('it shows the same page with the same events, {0:n1}% differ' -f (100 * $differ))
     Check (@(Get-Log).Count -eq $count) 'nothing was reported again'
     Back 'click on the icon'
@@ -126,6 +187,15 @@ try {
     $second = Start-Process $exe -PassThru
     Check ($second.WaitForExit(20000)) 'the second start ends'
     Exit-Light 'second start' {}
+
+    Write-Host 'A next process that no interface has started'
+    Start-Stranger 'beside the window'
+    Enter-Light 'closed window'
+    $count = @(Get-Log).Count
+    Start-Stranger 'beside the icon'
+    Start-Sleep 5
+    Check ((Test-Icon $ui) -and @(Get-Log).Count -eq $count) 'the icon is the same and nothing was reported'
+    Exit-Light 'after that' { Click-Icon $ui }
 
     Write-Host 'Place of the window'
     $w = Get-Main $ui
@@ -212,6 +282,69 @@ try {
     Show-ByIcon 'click on the icon'
     Check (@(Get-Uis).Count -eq 1 -and $ui.Id -eq $closed.Id) 'it is still the same process'
 
+    Write-Host 'The next process fails'
+    # Windows starts this program instead of it, with these arguments in front.
+    $stub = "$home_\tlstub.exe"
+    Add-Type -OutputAssembly $stub -OutputType WindowsApplication @'
+using System;
+using System.Threading;
+public static class Program {
+    public static void Main(string[] args) {
+        if (args[0] == "answers") {
+            using (var output = Console.OpenStandardOutput()) output.WriteByte(49);
+            Console.In.ReadToEnd();
+        }
+        if (args[1] == "hangs") Thread.Sleep(60000);
+    }
+}
+'@
+    foreach ($case in 'silent ends', 'silent hangs', 'answers ends', 'answers hangs') {
+        $same = $ui.Id
+        $count = @(Get-Log).Count
+        New-Item $instead -Force | Out-Null
+        Set-ItemProperty $instead Debugger "`"$stub`" $case"
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Send-Close
+        $met = Wait-For { Get-Process tlstub -ErrorAction SilentlyContinue } 5
+        Remove-Item $instead -Recurse
+        $said = Wait-For { @(Get-Log).Count -gt $count } 30
+        $seconds = $clock.Elapsed.TotalSeconds
+        Check ($said -and ($met -or $case -like '*ends')) ('{0}  the log says so after {1:n1} s  {2}' -f $case, $seconds, @(Get-Log)[-1])
+        if ($case -like '*ends') { Check ($seconds -lt 8) "$case  nothing waits for it" }
+        Check (!(Get-Process tlstub -ErrorAction SilentlyContinue)) "$case  nothing is left of it"
+        Check (@(Get-Uis).Count -eq 1 -and $ui.Id -eq $same -and (Test-Hidden $ui) -and (Test-Icon $ui)) "$case  the window is still in memory and has its icon"
+        Show-ByIcon $case
+    }
+    Enter-Light 'after all of them'
+    Exit-Light 'after all of them' { Click-Icon $ui }
+
+    Write-Host 'One of the two is ended by force'
+    foreach ($next in $true, $false) {
+        $left = 0
+        foreach ($wait in 0, 15, 30, 45, 60, 90) {
+            $old = $ui
+            $name = '{0} one after {1} ms' -f $(if ($next) { 'the next' } else { 'the last' }), $wait
+            $done = [TLHandover]::End($old.Id, $next, $wait)
+            Send-Close
+            $null = $done.Wait(25000)
+            $done = $done.Result
+            Start-Sleep 2
+            $all = @(Get-Uis)
+            if ($all.Count -eq 0) {
+                # There is nobody who could show an icon, as with any program.
+                Check $done "$name  nothing is left"
+                Start-Ui $home_
+                continue
+            }
+            $left++
+            $script:ui = $all[0]
+            Check ($done -and $all.Count -eq 1 -and ($ui.Id -eq $old.Id) -eq $next -and (Test-Icon $ui)) "$name  the other one has the icon"
+            Show-ByIcon $name
+        }
+        Write-Host "  ----  $left of 6 times, the other one went on"
+        if ($next) { Check ($left -gt 0) 'the window stays if there is no icon yet' }
+    }
+
     Write-Host 'Started at sign-in'
     Stop-Ui
     $action = New-ScheduledTaskAction -Execute $exe -Argument '--tray' -WorkingDirectory $home_
@@ -281,10 +414,17 @@ try {
     Start-Sleep 5
     Exit-Light 'icon in the new taskbar' { Click-Icon $ui }
 
-    Write-Host 'Started before the taskbar'
-    Stop-Ui
+    Write-Host 'No taskbar for the next icon'
     Stop-Process -Name explorer -Force
     $null = Wait-For { (Get-Bar) -eq [IntPtr]::Zero }
+    $same = $ui.Id
+    Send-Close
+    Check (Wait-For { Test-Hidden $ui }) 'the window closes'
+    Check (Wait-For { Test-Shown $ui } 30) 'it comes back, as there is no other way to it'
+    Check (@(Get-Uis).Count -eq 1 -and $ui.Id -eq $same) "only the same process  $(@(Get-Log)[-1])"
+
+    Write-Host 'Started before the taskbar'
+    Stop-Ui
     $script:ui = Start-Process $exe '--tray' -PassThru
     Start-Sleep 5
     Check (!$ui.HasExited -and (Get-Main $ui) -eq [IntPtr]::Zero) 'it waits for a place for its icon'
@@ -295,6 +435,8 @@ try {
     Exit-Light 'icon that came later' { Click-Icon $ui }
 } finally {
     Set-ItemProperty $logon AutoRestartShell $restart
+    if (Test-Path $instead) { Remove-Item $instead -Recurse }
+    Get-Process tlstub -ErrorAction SilentlyContinue | Stop-Process -Force
     if (!(Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
     Stop-Ui
     Unregister-ScheduledTask $task -Confirm:$false -ErrorAction SilentlyContinue

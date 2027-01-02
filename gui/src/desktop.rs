@@ -669,9 +669,20 @@ pub fn shown(tray: &TrayIcon) -> bool {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool()
 }
 
-pub fn remove_tray(tray: TrayIcon) {
+/// Also if the icon is that of another process, which has just ended.
+pub fn remove_tray(tray: Option<TrayIcon>) {
     drop(tray);
     forget_icon();
+}
+
+/// Whether the menu of the icon is open. Its window must not go meanwhile.
+pub fn menu_open() -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as _,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }.is_ok()
+        && info.flags.contains(GUI_INMENUMODE)
 }
 
 /// `quit` outlasts a file dialog, during which nobody listens to the inbox.

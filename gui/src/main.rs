@@ -23,6 +23,7 @@ use anyhow::Context as _;
 use control::{Action, Reply, Report, Status, Tone, Update};
 use desktop::Ask;
 use eframe::egui::*;
+use relay::Step;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -398,14 +399,19 @@ impl Window {
             // update tries again.
             self.tray_tone = tone;
         }
-        match self.successor.as_ref().and_then(relay::Successor::ready) {
-            Some(false) => {
-                self.successor = None;
-                self.panel
-                    .log("节能托盘未能启动，界面保留在内存中".into(), true);
+        // A request for the window is on its way then, and comes first.
+        let asked = self.inbox.as_ref().is_some_and(desktop::Inbox::asked);
+        match self.successor.as_mut().map(relay::Successor::step) {
+            Some(Step::Failed) => self.stay("它没有显示图标就结束了，或没有响应"),
+            Some(Step::Ready) if !asked && !self.panel.busy && !desktop::menu_open() => {
+                self.hand_over();
             }
-            // What the user has started before gets its answer first.
-            Some(true) if !self.panel.busy => self.hand_over(),
+            Some(Step::Done) if !asked => {
+                // The graphics driver can take a while to end. Whoever asks for
+                // the window meanwhile has to find the next process.
+                self.inbox = None;
+                std::process::exit(0);
+            }
             _ => {}
         }
         shown
@@ -415,48 +421,72 @@ impl Window {
     /// nothing is left to finish. Closing the window instead would need a
     /// frame, which a hidden window never gets.
     fn quit(&mut self) -> ! {
-        self.successor = None;
-        if let Some(tray) = self.tray.take() {
-            desktop::remove_tray(tray);
-        }
+        self.remove_icon();
         std::process::exit(0);
     }
 
-    /// The window is hidden and stays as it is until the new process answers, so
-    /// it can come back at once.
+    fn remove_icon(&mut self) {
+        self.successor = None;
+        desktop::remove_tray(self.tray.take());
+    }
+
+    /// The window is hidden and stays as it is until the new process has an icon,
+    /// so it can come back at once.
     fn leave(&mut self) {
         let Some(inbox) = &self.inbox else { return };
         let send = inbox.sender();
         match relay::Successor::start(move || send(Ask::Wake)) {
             Ok(successor) => self.successor = Some(successor),
-            Err(e) => self
-                .panel
-                .log(format!("节能托盘未能启动，界面保留在内存中  {e:#}"), true),
+            Err(e) => self.stay(&format!("{e:#}")),
         }
     }
 
-    /// Ends this process. Its tray icon stays for the next one, which replaces
-    /// it. Does nothing if the user wants the window back.
-    fn hand_over(&mut self) {
-        if self.inbox.as_ref().is_some_and(desktop::Inbox::asked) {
-            return;
+    /// Ends the new process, and has the only icon again.
+    fn take_back(&mut self) {
+        if self.successor.take().is_some() && self.tray.is_none() {
+            self.show_tray();
         }
-        let Some(successor) = self.successor.take() else {
+    }
+
+    /// Goes on like the ordinary tray, as there is no new process.
+    fn stay(&mut self, reason: &str) {
+        self.take_back();
+        let mut info = "节能托盘未能启动，界面保留在内存中";
+        if !self.tray.as_ref().is_some_and(desktop::shown)
+            && let Some(inbox) = &self.inbox
+        {
+            // The user could not reach a hidden window.
+            info = "节能托盘未能启动，任务栏也没有图标，已重新显示窗口";
+            inbox.sender()(Ask::Show);
+        }
+        self.panel.log(format!("{info}  {reason}"), true);
+    }
+
+    fn hand_over(&mut self) {
+        let Some(successor) = &mut self.successor else {
             return;
         };
         let place = self.main.and_then(desktop::Place::of);
-        let state = relay::State::new(&self.panel, place.or(self.place.take()));
-        match successor.give(&state) {
-            Ok(()) => {
-                // The graphics driver can take a while to end. Whoever asks for
-                // the window meanwhile has to find the next process.
-                self.inbox = None;
-                std::process::exit(0);
-            }
-            Err(e) => self
-                .panel
-                .log(format!("节能托盘未能启动，界面保留在内存中  {e:#}"), true),
+        let state = relay::State::new(&self.panel, place.or(self.place.clone()));
+        // After a restart of Explorer, both would bring back their icons, and
+        // there can be only one.
+        self.tray = None;
+        if let Err(e) = successor.give(&state) {
+            self.stay(&format!("{e:#}"));
         }
+    }
+
+    /// Leaves the icon to another process, as an event loop cannot start twice
+    /// in this one.
+    fn replace(&mut self) -> anyhow::Result<()> {
+        // Nobody would read its messages.
+        self.inbox = None;
+        self.successor = Some(relay::Successor::start(|| {})?);
+        while self.successor.is_some() {
+            self.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
 }
 
@@ -512,7 +542,7 @@ impl Interface {
                         Ask::Quit => window.quit(),
                         Ask::Show => {
                             window.start_hidden = false;
-                            window.successor = None;
+                            window.take_back();
                             window.wanted = true;
                         }
                         Ask::Wake => {}
@@ -564,11 +594,8 @@ impl eframe::App for Interface {
     // Runs before the graphics device is torn down, which can take a while.
     fn on_exit(&mut self) {
         let mut window = self.0.borrow_mut();
-        window.successor = None;
         window.inbox = None;
-        if let Some(tray) = window.tray.take() {
-            desktop::remove_tray(tray);
-        }
+        window.remove_icon();
     }
 }
 
@@ -579,10 +606,10 @@ impl Window {
         // to show the window.
         if std::mem::take(&mut self.wanted) && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        } else if self.tray.is_some() {
+        } else if self.tray.is_some() || self.successor.is_some() {
             let hidden = std::mem::take(&mut self.start_hidden);
             let closed = tray_visibility(ctx, hidden, self.panel.close_to_tray);
-            if closed && self.panel.light_tray {
+            if closed && self.panel.light_tray && self.successor.is_none() {
                 self.leave();
             }
         }
@@ -662,8 +689,13 @@ fn open(window: Option<Rc<RefCell<Window>>>) -> anyhow::Result<()> {
 /// Loads the interface when it is wanted, and not before.
 fn run_light(state: Option<relay::State>) -> anyhow::Result<()> {
     desktop::use_real_pixels();
+    let relayed = state.is_some();
     let window = Rc::new(RefCell::new(Window::new(true, state)?));
-    light::wait(&window);
+    light::wait(&window, || {
+        if relayed {
+            relay::answer();
+        }
+    });
     {
         let mut window = window.borrow_mut();
         window.raise = true;
@@ -673,13 +705,7 @@ fn run_light(state: Option<relay::State>) -> anyhow::Result<()> {
     }
     if let Err(e) = open(Some(window.clone())) {
         complain(&e);
-        // The icon stays. An event loop cannot start twice in one process.
-        let successor = relay::Successor::start(|| {})?;
-        if successor.wait() {
-            let mut window = window.borrow_mut();
-            window.successor = Some(successor);
-            window.hand_over();
-        }
+        window.borrow_mut().replace()?;
     }
     Ok(())
 }

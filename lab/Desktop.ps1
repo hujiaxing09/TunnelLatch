@@ -90,10 +90,15 @@ public static class TLDesktop {
         }
         return list.ToArray();
     }
+    // The end of a fade can be rounded to the next value, which nobody sees.
+    static bool Same(int a, int b) {
+        for (int i = 0; i < 32; i += 8) if (Math.Abs((a >> i & 255) - (b >> i & 255)) > 2) return false;
+        return true;
+    }
     public static double Differ(int[] a, int[] b) {
         if (a.Length != b.Length || a.Length == 0) return 1;
         int n = 0;
-        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) n++;
+        for (int i = 0; i < a.Length; i++) if (!Same(a[i], b[i])) n++;
         return (double) n / a.Length;
     }
 }
