@@ -78,7 +78,7 @@ netsh wfp show boottimepolicy file=boot-enabled.xml
 .\lab\Test-Window.ps1 -Binaries target\debug -Disposable
 ```
 
-`Test-LightTray.ps1` 以同样的方式检查节能托盘模式，并输出窗口打开、隐藏和只有图标时的内存、CPU 和句柄占用。它会改写当前账户的界面设置并创建一个计划任务，结束时恢复。
+`Test-LightTray.ps1` 以同样的方式检查节能托盘模式，并输出窗口打开、隐藏和只有图标时的内存、CPU 和句柄占用。它会改写当前账户的界面设置，创建一个计划任务，并暂时通过注册表的映像劫持选项（`Image File Execution Options`）用替身代替新进程，结束时全部恢复。
 
 ```powershell
 .\lab\Test-LightTray.ps1 -Binaries target\debug -Disposable
