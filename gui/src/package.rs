@@ -239,9 +239,36 @@ fn logo(folder: &str, logo: &str) -> Option<PathBuf> {
     Some(sizes.min()?.1)
 }
 
+/// The entry that looks like the program `inner` of a package, and whether it is
+/// the one that starts it. None if that is not certain. `there` tells whether the
+/// installed version has such a file.
+fn likeness<'a>(programs: &'a [Program], inner: &str, there: bool) -> Option<(&'a Program, bool)> {
+    // Several can have the same picture, and then it does not matter which one.
+    let common = |found: &[&'a Program]| {
+        let (first, more) = found.split_first()?;
+        let same = |p: &&Program| !p.logo.is_empty() && p.logo.eq_ignore_ascii_case(&first.logo);
+        more.iter().all(same).then_some(*first)
+    };
+    let pick = |fits: &dyn Fn(&Program) -> bool| -> Vec<_> {
+        programs.iter().filter(|p| fits(p)).collect()
+    };
+    let mut own = pick(&|p| p.exe.eq_ignore_ascii_case(inner));
+    if own.is_empty() && !there {
+        // An update can move a program into another folder.
+        own = pick(&|p| name(&p.exe).eq_ignore_ascii_case(name(inner)));
+    }
+    if own.is_empty() {
+        // A helper without an icon belongs to the application, if there is one.
+        return Some((common(&pick(&|_| true))?, false));
+    }
+    Some((common(&own)?, true))
+}
+
 /// What a program of a package looks like in the version that is installed now.
+/// This has only what is certain.
+#[derive(Default)]
 pub struct Face {
-    pub id: String,
+    pub id: Option<String>,
     /// Whether the entry starts this program, and not another one.
     pub own: bool,
     pub file: Option<String>,
@@ -253,15 +280,17 @@ pub fn face(path: &str) -> Option<Face> {
     let (family, inner) = split(path)?;
     let folder = installed(&desktop_user().ok()?, &family).ok()?;
     let programs = programs(&folder).ok()?;
-    let same = |exe: &str| exe.eq_ignore_ascii_case(inner);
-    let named = |exe: &str| name(exe).eq_ignore_ascii_case(name(inner));
-    let own = programs.iter().find(|p| same(&p.exe));
-    let own = own.or_else(|| programs.iter().find(|p| named(&p.exe)));
-    let entry = own.or(programs.first())?;
+    let file = real_file(&folder, inner);
+    let Some((entry, own)) = likeness(&programs, inner, file.is_some()) else {
+        return Some(Face {
+            file,
+            ..Default::default()
+        });
+    };
     Some(Face {
-        id: entry.id.clone(),
-        own: own.is_some(),
-        file: real_file(&folder, own.map_or(inner, |p| &p.exe)),
+        id: Some(entry.id.clone()),
+        own,
+        file: file.or_else(|| real_file(&folder, &entry.exe).filter(|_| own)),
         logo: logo(&folder, &entry.logo),
     })
 }
@@ -511,6 +540,53 @@ mod tests {
         ] {
             fails(id, &exe, &all, "无法确认应用的标识");
         }
+    }
+
+    #[test]
+    fn a_picture_is_only_shown_if_it_is_certain() {
+        let entry = |id: &str, exe: &str, logo: &str| Program {
+            id: id.into(),
+            exe: exe.into(),
+            logo: logo.into(),
+        };
+        let find = |programs: &[Program], inner: &str, there: bool| {
+            likeness(programs, inner, there).map(|(p, own)| (p.id.clone(), own))
+        };
+        let found = |id: &str, own: bool| Some((id.to_owned(), own));
+        let one = [entry("App", r"bin\Main.exe", "a.png")];
+        let two = [
+            entry("App", r"bin\Main.exe", "a.png"),
+            entry("Tool", r"tool\Tool.exe", "b.png"),
+        ];
+        assert_eq!(find(&two, r"BIN\main.exe", true), found("App", true));
+        assert_eq!(find(&two, r"tool\tool.exe", true), found("Tool", true));
+        // Moved by an update, or another file of the same name.
+        assert_eq!(find(&two, r"old\tool.exe", false), found("Tool", true));
+        assert_eq!(find(&two, r"old\tool.exe", true), None);
+        // A helper belongs to the package, and not to one of several entries.
+        for there in [true, false] {
+            assert_eq!(find(&one, "helper.exe", there), found("App", false));
+            assert_eq!(find(&two, "helper.exe", there), None);
+            assert_eq!(find(&[], "helper.exe", there), None);
+        }
+        // Two entries start the same file, or files of the same name.
+        for (path, there) in [("main.exe", true), (r"old\main.exe", false)] {
+            let twins = |logo: &str, folder: &str| {
+                [
+                    entry("App", "main.exe", "a.png"),
+                    entry("Twin", &format!("{folder}main.exe"), logo),
+                ]
+            };
+            assert_eq!(find(&twins("b.png", ""), path, there), None);
+            assert_eq!(find(&twins("A.png", ""), path, there), found("App", true));
+            if !there {
+                assert_eq!(find(&twins("b.png", r"x\"), path, there), None);
+            }
+        }
+        // What is not in the manifest is not the same.
+        let unknown = ["App", "Twin"].map(|id| entry(id, "main.exe", ""));
+        assert_eq!(find(&unknown, "main.exe", true), None);
+        assert_eq!(find(&unknown[..1], "main.exe", true), found("App", true));
     }
 
     #[test]

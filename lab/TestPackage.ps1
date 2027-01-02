@@ -30,11 +30,14 @@ function New-Package([string] $name, [string] $publisher, [int] $version, [strin
     $source = "$work\$alias$version"
     Place "$source\main.exe"
     Place "$source\child\tlprobe.exe"
+    # Not in the manifest, and without an icon.
+    Place "$source\other\tlprobe.exe"
+    Place "$source\helper.exe"
     Add-Type -AssemblyName System.Drawing
-    foreach ($color in 'Red', 'Blue') {
+    foreach ($color in 'Red', 'Blue', 'Transparent') {
         $picture = New-Object Drawing.Bitmap 150, 150
         $graphics = [Drawing.Graphics]::FromImage($picture)
-        $graphics.Clear([Drawing.Color]::$color)
+        $graphics.FillEllipse((New-Object Drawing.SolidBrush ([Drawing.Color]::$color)), 15, 15, 120, 120)
         $graphics.Dispose()
         $picture.Save("$source\$color.png")
         $picture.Dispose()

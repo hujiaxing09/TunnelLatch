@@ -322,6 +322,7 @@ kind = 53
     $title = 'TunnelLatch update test'
     Update-Entries 4 @{ Id = 'App' }, @{ Id = 'Twin'; Logo = 'Blue.png' }
     Launch $rule $main -Scope $scope -Offers "App=$title=red", "Twin=$title=blue" -Pick Twin -What 'two entries that only differ in their ID'
+    Icon $rule none -What 'two entries of one program with different pictures'
     $entries = @{ Id = 'App'; Title = 'Update viewer' },
         @{ Id = 'Tool'; Title = 'Update tool'; Exe = 'child\tlprobe.exe'; Logo = 'Blue.png' },
         @{ Id = 'Inner'; Title = 'Update helper'; Hidden = $true }
@@ -334,6 +335,10 @@ kind = 53
     Check (!(Test-Path -LiteralPath (Split-Path $rule))) 'nothing is left of version 1'
     Icon $rule red -What 'a program after the update of its package'
     Icon $oldTool blue -What 'another program of it, which has its own'
+    $folder = Split-Path $rule
+    Icon "$folder\moved\tlprobe.exe" blue -What 'a program that the update has moved'
+    Icon "$folder\other\tlprobe.exe" none -What 'another file with the name of an entry'
+    Icon "$folder\helper.exe" none -What 'a helper of one of several entries'
     # The interface belongs to another user than the desktop. What Explorer has
     # for somebody else cannot be read, but the files of the package can.
     $other = New-Administrator
@@ -343,13 +348,16 @@ kind = 53
     $next = New-Package $name $publisher 6 tlupdate $entries
     Launch $rule ($tool -replace '_5\.0\.0\.0_', '_6.0.0.0_') -Scope $scope -Offers $offers -Pick Tool -Update $next -What 'an entry that is updated after it was chosen'
     Expect $alias blocked 'version 6, which came after the choice,'
-    Update-Entries 7 @{ Id = 'App'; Hidden = $true }, @{ Id = 'Tool'; Title = 'Update tool'; Exe = 'child\tlprobe.exe' }
+    Update-Entries 7 @{ Id = 'App'; Hidden = $true }, @{ Id = 'Tool'; Title = 'Update tool'; Exe = 'child\tlprobe.exe'; Logo = 'Transparent.png' }
     Launch $rule $tool -Scope $scope -Pick Tool -What 'the only entry, not the hidden one of the registered program'
     Launch $rule $tool -Scope $scope -Pick Tool -As $other -What 'the only entry, by another administrator'
+    Icon $tool none -What 'an entry with an empty picture'
+    Icon $tool none -As $other -What 'an entry with an empty picture, by another administrator'
     Update-Entries 8 @{ Id = 'App'; Hidden = $true }
     Launch $rule $main -Refused 'hidden' -Scope $scope -What 'nothing but a hidden entry'
     Update-Entries 9 @{ Id = 'App' }
     Launch $rule $main -Scope $scope -Pick App -What 'version 9 has one entry again'
+    Icon "$folder\helper.exe" red -What 'a helper of the only entry'
 
     Write-Host 'Removing the protection'
     $null = Ctl disable

@@ -37,8 +37,7 @@ fn registered(factory: &IWICImagingFactory, entry: &str) -> Option<ColorImage> {
         let alpha = WICBitmapUsePremultipliedAlpha;
         let bitmap = factory.CreateBitmapFromHBITMAP(handle, palette, alpha);
         let _ = DeleteObject(handle.into());
-        // An empty picture would look like a mistake.
-        pixels(&bitmap.ok()?.into()).filter(|image| image.pixels.iter().any(|p| p.a() > 0))
+        pixels(&bitmap.ok()?.into())
     }
 }
 
@@ -79,6 +78,7 @@ fn picture(factory: &IWICImagingFactory, file: &Path) -> Option<ColorImage> {
 
 /// A rule keeps the path of the version that was added. An update can remove
 /// that file, while the rule covers the next one by `scope` or as a package.
+/// None is better than the icon of another program.
 fn find(factory: &IWICImagingFactory, path: &str, scope: Option<&str>) -> Option<ColorImage> {
     if path.starts_with(ENTRIES) {
         return registered(factory, path);
@@ -87,7 +87,7 @@ fn find(factory: &IWICImagingFactory, path: &str, scope: Option<&str>) -> Option
         return None;
     }
     if let Some(face) = package::face(path) {
-        let entry = || registered(factory, &format!("{ENTRIES}{}", face.id));
+        let entry = || registered(factory, &format!("{ENTRIES}{}", face.id.as_deref()?));
         let file = || extract(factory, face.file.as_deref()?);
         // Another program of the package may look different from its entry.
         let image = if face.own {
@@ -99,6 +99,10 @@ fn find(factory: &IWICImagingFactory, path: &str, scope: Option<&str>) -> Option
     }
     if Path::new(path).is_file() {
         return extract(factory, path);
+    }
+    if package::is(path) {
+        // Nobody knows its version, for example during an update.
+        return None;
     }
     let new = scope::latest(scope?, name(path))?;
     extract(factory, new.to_str()?)
@@ -116,10 +120,11 @@ fn pixels(bitmap: &IWICBitmapSource) -> Option<ColorImage> {
         source
             .CopyPixels(std::ptr::null(), w * 4, &mut pixels)
             .ok()?;
-        Some(ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            &pixels,
-        ))
+        let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
+        // There is nothing to see in a single color. Explorer puts one behind an
+        // empty picture, black or that of the theme.
+        let seen = image.pixels.iter().any(|p| *p != image.pixels[0]);
+        seen.then_some(image)
     }
 }
 
@@ -241,16 +246,20 @@ impl Icons {
     }
 }
 
-/// The picture of a tile, on the kind of thread that loads it for the window.
+/// Runs on the kind of thread that loads the icons for the window.
 #[cfg(test)]
-pub fn load(path: &str) -> Option<ColorImage> {
+fn with_factory<T>(run: impl FnOnce(&IWICImagingFactory) -> Option<T>) -> Option<T> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
         let class = &CLSID_WICImagingFactory;
-        let factory: IWICImagingFactory =
-            CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).ok()?;
-        find(&factory, path, None)
+        run(&CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).ok()?)
     }
+}
+
+/// The picture of a tile.
+#[cfg(test)]
+pub fn load(path: &str) -> Option<ColorImage> {
+    with_factory(|factory| find(factory, path, None))
 }
 
 #[cfg(test)]
@@ -289,6 +298,23 @@ mod tests {
         let id = wait(&mut icons, &ctx, &path, None);
         assert_eq!(icons.get(&ctx, &path.to_uppercase(), None), Some(id));
         assert_eq!(icons.cache.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_picture_is_none() {
+        let file = std::env::temp_dir().join(format!("tl-empty-{}.png", std::process::id()));
+        let load = |image: &image::RgbaImage| {
+            image.save(&file).unwrap();
+            with_factory(|factory| picture(factory, &file))
+        };
+        for alpha in [0, 100, 255] {
+            let mut image = image::RgbaImage::from_pixel(48, 48, image::Rgba([200, 0, 0, alpha]));
+            image.get_pixel_mut(20, 20).0 = [0, 0, 200, alpha];
+            assert_eq!(load(&image).is_some(), alpha > 0);
+            image.get_pixel_mut(20, 20).0 = [200, 0, 0, alpha];
+            assert!(load(&image).is_none(), "{alpha}");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
