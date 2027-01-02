@@ -9,15 +9,39 @@ use std::{
 };
 use windows::{
     Win32::{
-        Graphics::Imaging::*,
+        Foundation::SIZE,
+        Graphics::{Gdi::*, Imaging::*},
         Storage::FileSystem::GetDriveTypeW,
         System::Com::*,
-        UI::{Shell::SHDefExtractIconW, WindowsAndMessaging::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::HSTRING,
 };
 
+/// Before the ID of an entry in the Start menu, to start it or for its icon.
+pub const ENTRIES: &str = r"shell:AppsFolder\";
+
+/// The icon that Windows shows for the entry. None for another user, whose
+/// entries this one cannot see.
+fn registered(factory: &IWICImagingFactory, entry: &str) -> Option<ColorImage> {
+    unsafe {
+        let image: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(entry), None).ok()?;
+        let size = SIZE { cx: 48, cy: 48 };
+        let handle = image.GetImage(size, SIIGBF_ICONONLY).ok()?;
+        let palette = HPALETTE::default();
+        let alpha = WICBitmapUsePremultipliedAlpha;
+        let bitmap = factory.CreateBitmapFromHBITMAP(handle, palette, alpha);
+        let _ = DeleteObject(handle.into());
+        // An empty picture would look like a mistake.
+        pixels(&bitmap.ok()?).filter(|image| image.pixels.iter().any(|p| p.a() > 0))
+    }
+}
+
 fn extract(factory: &IWICImagingFactory, path: &str) -> Option<ColorImage> {
+    if path.starts_with(ENTRIES) {
+        return registered(factory, path);
+    }
     let bytes = path.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
         return None;
@@ -34,7 +58,13 @@ fn extract(factory: &IWICImagingFactory, path: &str) -> Option<ColorImage> {
         }
         let bitmap = factory.CreateBitmapFromHICON(icon);
         let _ = DestroyIcon(icon);
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &bitmap.ok()?).ok()?;
+        pixels(&bitmap.ok()?)
+    }
+}
+
+fn pixels(bitmap: &IWICBitmap) -> Option<ColorImage> {
+    unsafe {
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, bitmap).ok()?;
         let (mut w, mut h) = (0, 0);
         source.GetSize(&mut w, &mut h).ok()?;
         if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
@@ -98,6 +128,18 @@ impl Icons {
 
     pub fn retain(&mut self, paths: &std::collections::HashSet<String>) {
         self.cache.retain(|key, _| paths.contains(key));
+    }
+}
+
+/// The picture for an entry of the Start menu, on the kind of thread that
+/// loads it for the window.
+#[cfg(test)]
+pub fn load(entry: &str) -> Option<ColorImage> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        extract(&factory, &format!("{ENTRIES}{entry}"))
     }
 }
 

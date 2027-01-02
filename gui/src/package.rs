@@ -1,10 +1,18 @@
 //! Starts a packaged application (MSIX) the way the Start menu does, by the
 //! Application User Model ID that is registered for the user at the desktop.
 //! Its files cannot be started directly without losing the package identity.
-use crate::process::{self, name};
-use anyhow::{Context, Result, ensure};
+//!
+//! What can be started is what Explorer lists for that user. `GetAppListEntries`
+//! only knows the packages of its own user, which is another one if somebody
+//! else confirmed the elevation. Entries that the package hides are not listed,
+//! although their IDs would work.
+use crate::{
+    app_icon,
+    process::{self, name},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::path::Path;
-use tunnellatch::{policy::Snapshot, scope, wfp::lower};
+use tunnellatch::{policy::Snapshot, scope};
 use windows::{
     Management::Deployment::PackageManager,
     Win32::{
@@ -14,15 +22,33 @@ use windows::{
         System::{Com::*, RemoteDesktop::*, Variant::VARIANT},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{BSTR, HSTRING, PWSTR, w},
+    core::{HSTRING, PWSTR, w},
 };
 
-/// One entry of a package that Windows can start.
+/// One entry of the package in the Start menu.
 #[derive(Clone, Debug, PartialEq)]
-struct Entry {
-    id: String,
-    /// Below the folder of the package.
-    exe: String,
+pub struct Entry {
+    pub id: String,
+    /// Its name there, in the language of the user.
+    pub title: String,
+    /// The program that it starts. Empty if that could not be confirmed.
+    pub exe: String,
+    /// Why it cannot be started.
+    pub refusal: Option<String>,
+}
+
+/// Only the user can tell which of several entries is meant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub path: String,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Launch {
+    /// Holds the name of the entry.
+    Started(String),
+    Choose(Choice),
 }
 
 /// Family name and the path inside the package for a file in `WindowsApps`,
@@ -49,17 +75,6 @@ pub fn follows_updates(path: &str, state: &Snapshot) -> bool {
 }
 
 pub const ONE_VERSION: &str = "这条规则只保护当前版本，更新后启动的新版本可能不受保护。请先把保护范围改为 MSIX 包名目录，或从开始菜单打开";
-
-/// The entry that starts this program. With several entries only an exact
-/// match counts. A single one is the application itself, even if it starts
-/// the registered program through another file.
-fn choose<'a>(entries: &'a [Entry], inner: &str) -> Option<&'a Entry> {
-    let mut same = entries.iter().filter(|e| lower(&e.exe) == lower(inner));
-    match (same.next(), same.next(), entries) {
-        (Some(one), None, _) | (None, None, [one]) => Some(one),
-        _ => None,
-    }
-}
 
 /// Copies a text that Windows allocated for the caller.
 fn take(text: PWSTR) -> Option<String> {
@@ -116,7 +131,27 @@ fn installed(user: &HSTRING, family: &str) -> Result<String> {
     Ok(found[0].InstalledPath()?.to_string())
 }
 
-fn entries(folder: &str) -> Result<Vec<Entry>> {
+/// IDs and names of what the Start menu of the user lists for this family.
+fn listed(shell: &IShellDispatch2, family: &str) -> Result<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    unsafe {
+        let items = shell
+            .NameSpace(&VARIANT::from("shell:AppsFolder"))?
+            .Items()?;
+        for i in 0..items.Count()? {
+            let item = items.Item(&VARIANT::from(i))?;
+            let id = item.Path()?.to_string();
+            let package = id.split_once('!').map(|(package, _)| package);
+            if package.is_some_and(|package| package.eq_ignore_ascii_case(family)) {
+                found.push((id, item.Name()?.to_string()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// IDs of all entries of a package, and the program of each below its folder.
+fn programs(folder: &str) -> Result<Vec<(String, String)>> {
     let file = HSTRING::from(Path::new(folder).join("AppxManifest.xml").as_path());
     let mut found = Vec::new();
     unsafe {
@@ -126,80 +161,122 @@ fn entries(folder: &str) -> Result<Vec<Entry>> {
         let list = factory.CreateManifestReader(&stream)?.GetApplications()?;
         while list.GetHasCurrent()?.as_bool() {
             let entry = list.GetCurrent()?;
-            // An entry without a program of its own is no reason to guess.
+            // Some are web pages or run in a program of another package.
             let exe = entry.GetStringValue(w!("Executable")).ok().and_then(take);
-            found.push(Entry {
-                id: take(entry.GetAppUserModelId()?).context("应用没有标识")?,
-                exe: exe.unwrap_or_default().replace('/', "\\"),
-            });
+            found.push((
+                take(entry.GetAppUserModelId()?).context("应用没有标识")?,
+                exe.unwrap_or_default().replace('/', "\\"),
+            ));
             let _ = list.MoveNext()?;
         }
     }
     Ok(found)
 }
 
-/// The ID to start, after comparing what is installed with the rules.
-fn resolve(path: &str, folder: &str, entries: &[Entry], state: &Snapshot) -> Result<String> {
-    let (family, inner) = split(path).context("不是应用包中的程序")?;
-    let entry = choose(entries, inner).context("应用包中有多个入口，无法确认要启动哪一个")?;
-    let known = entry.id.split_once('!').is_some_and(|(package, app)| {
-        package.eq_ignore_ascii_case(&family)
-            && !app.is_empty()
-            && app
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-    });
-    ensure!(known && !entry.exe.is_empty(), "无法确认应用的标识");
-    let exe = format!("{}\\{}", folder.trim_end_matches('\\'), entry.exe);
-    // The whole folder of this version, so that is also true for the next one.
-    let covered = scope::package(path).is_some_and(|all| scope::contains(&all, &exe));
-    ensure!(
-        covered && state.contains(&exe),
-        "当前版本的 {} 不在保护范围内",
-        name(&exe)
-    );
-    ensure!(
-        !state.waiting_for(&exe) && !state.is_unconfirmed(&exe),
-        "当前版本的 {} 尚未获得授权",
-        name(&exe)
-    );
-    Ok(entry.id.clone())
+/// The file itself, in the folder where it really is. A package can also name
+/// a program that is somewhere else.
+fn real_file(folder: &str, exe: &str) -> Option<String> {
+    if exe.is_empty() {
+        return None;
+    }
+    let file = std::fs::canonicalize(Path::new(folder).join(exe)).ok()?;
+    let path = file.to_str().filter(|_| file.is_file())?;
+    Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned())
 }
 
-/// Every doubt ends here, before anything was started.
-pub fn launch(path: &str, state: &Snapshot) -> Result<()> {
-    launch_after(path, state, || {})
+/// Compares what an entry starts with the rule of `path`. Its name or order
+/// says nothing.
+fn refusal(path: &str, id: &str, exe: &str, state: &Snapshot) -> Option<String> {
+    let app = id.split_once('!').map_or("", |(_, app)| app);
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
+    if app.is_empty() || !app.chars().all(plain) {
+        return Some("无法确认应用的标识".into());
+    }
+    if exe.is_empty() {
+        return Some("无法确认它启动的程序".into());
+    }
+    // The whole folder of this version, so that is also true for the next one.
+    let covered = scope::package(path).is_some_and(|all| scope::contains(&all, exe));
+    if !covered || !state.contains(exe) {
+        return Some(format!("当前版本的 {} 不在保护范围内", name(exe)));
+    }
+    (state.waiting_for(exe) || state.is_unconfirmed(exe))
+        .then(|| format!("当前版本的 {} 尚未获得授权", name(exe)))
+}
+
+const FAILED: &str = "未能启动此 MSIX 应用，请从开始菜单打开";
+const NO_ENTRY: &str = "开始菜单中没有登记此应用的入口，它可能只由其他程序打开，不能从这里启动";
+
+/// The entry that is meant, or None if the user has to choose. Another one in
+/// the Start menu is a reason to ask, even if it cannot be started from here.
+fn select<'a>(entries: &'a [Entry], wanted: Option<&str>) -> Result<Option<&'a Entry>> {
+    Ok(match (wanted, entries) {
+        (_, []) => bail!("{NO_ENTRY}"),
+        (Some(id), _) => Some(
+            entries
+                .iter()
+                .find(|e| e.id == id)
+                .context("所选入口已不在开始菜单中，请重新点击「启动」")?,
+        ),
+        (None, [one]) => Some(one),
+        (None, several) => {
+            let none = several.iter().all(|e| e.refusal.is_some());
+            several.first().filter(|_| none)
+        }
+    })
+}
+
+/// Every doubt ends here, before anything was started. `entry` is the ID that
+/// the user has chosen, which is checked like any other.
+pub fn launch(path: &str, entry: Option<&str>, state: &Snapshot) -> Result<Launch> {
+    launch_after(path, entry, state, || {})
 }
 
 /// `checked` runs between the last check and the start. A test installs an
 /// update there.
-pub fn launch_after(path: &str, state: &Snapshot, checked: impl FnOnce()) -> Result<()> {
+pub fn launch_after(
+    path: &str,
+    entry: Option<&str>,
+    state: &Snapshot,
+    checked: impl FnOnce(),
+) -> Result<Launch> {
     ensure!(follows_updates(path, state), "{ONE_VERSION}");
-    find(path, state)
-        .and_then(|(shell, id)| {
-            checked();
-            process::open(&shell, &format!(r"shell:AppsFolder\{id}"), "", "")
-        })
-        .context("未能启动此 MSIX 应用，请从开始菜单打开")
+    let (shell, entries) = find(path, state).context(FAILED)?;
+    let Some(entry) = select(&entries, entry)? else {
+        return Ok(Launch::Choose(Choice {
+            path: path.to_owned(),
+            entries,
+        }));
+    };
+    if let Some(reason) = &entry.refusal {
+        return Err(anyhow!("{}  {reason}", entry.title)).context(FAILED);
+    }
+    checked();
+    let target = format!("{}{}", app_icon::ENTRIES, entry.id);
+    process::open(&shell, &target, "", "").context(FAILED)?;
+    Ok(Launch::Started(entry.title.clone()))
 }
 
-fn find(path: &str, state: &Snapshot) -> Result<(IShellDispatch2, String)> {
+/// Everything that the Start menu has for the package, with what is known
+/// about each entry.
+fn find(path: &str, state: &Snapshot) -> Result<(IShellDispatch2, Vec<Entry>)> {
     let (family, _) = split(path).context("不是应用包中的程序")?;
     let folder = installed(&desktop_user()?, &family)?;
-    let id = resolve(path, &folder, &entries(&folder)?, state)?;
+    let programs = programs(&folder)?;
     let shell = process::desktop().context("无法连接资源管理器")?;
-    // The Explorer of the signed-in user has to know the same ID.
-    let listed = unsafe {
-        shell
-            .NameSpace(&VARIANT::from("shell:AppsFolder"))
-            .and_then(|apps| apps.ParseName(&BSTR::from(id.as_str())))
-            .and_then(|item| item.Path())
-    };
-    ensure!(
-        listed.is_ok_and(|listed| listed.to_string().eq_ignore_ascii_case(&id)),
-        "开始菜单中没有登记此应用"
-    );
-    Ok((shell, id))
+    let listed = listed(&shell, &family).context("无法读取开始菜单中登记的应用")?;
+    let entries = listed.into_iter().map(|(id, title)| {
+        let program = programs.iter().find(|(p, _)| p.eq_ignore_ascii_case(&id));
+        let exe = program.and_then(|(_, exe)| real_file(&folder, exe));
+        let exe = exe.unwrap_or_default();
+        Entry {
+            refusal: refusal(path, &id, &exe, state),
+            id,
+            title,
+            exe,
+        }
+    });
+    Ok((shell, entries.collect()))
 }
 
 /// The registered ID a running process has, None for an ordinary program.
@@ -223,14 +300,18 @@ pub fn same_user_as_the_desktop(pid: u32) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tunnellatch::wfp::lower;
 
     const OLD: &str = r"C:\Program Files\WindowsApps\A.B_1.0.0.0_x64__0123456789abc\bin\Main.exe";
     const NEW: &str = r"C:\Program Files\WindowsApps\A.B_2.0.0.0_x64__0123456789abc";
 
-    fn entry(app: &str, exe: &str) -> Entry {
-        Entry {
-            id: format!("A.B_0123456789abc!{app}"),
-            exe: exe.into(),
+    const ID: &str = "A.B_0123456789abc!App";
+
+    fn state(scope: &str) -> Snapshot {
+        Snapshot {
+            paths: vec![OLD.into()],
+            scopes: vec![scope.into()],
+            ..Default::default()
         }
     }
 
@@ -251,19 +332,40 @@ mod tests {
     }
 
     #[test]
-    fn only_one_possible_entry_is_started() {
-        let main = entry("App", r"bin\main.exe");
-        let other = entry("Tool", "tool.exe");
-        let twin = entry("Safe", r"BIN\Main.exe");
-        let inner = r"bin\Main.exe";
-        assert_eq!(choose(&[other.clone(), main.clone()], inner), Some(&main));
-        // The same program with another entry, or one of several others.
-        assert_eq!(choose(&[main.clone(), twin], inner), None);
-        assert_eq!(choose(&[main.clone(), other.clone()], "gone.exe"), None);
-        assert_eq!(choose(&[], inner), None);
-        // An update renamed the program of the only entry.
-        let only = [other];
-        assert_eq!(choose(&only, inner), only.first());
+    fn one_entry_starts_and_several_are_a_question() {
+        let entry = |app: &str, refusal: Option<&str>| Entry {
+            id: format!("A.B_0123456789abc!{app}"),
+            title: format!("{app} title"),
+            exe: format!(r"{NEW}\{app}.exe"),
+            refusal: refusal.map(str::to_owned),
+        };
+        let (main, tool) = (entry("App", None), entry("Tool", None));
+        let bad = entry("Web", Some("no program"));
+        let fails = |entries: &[Entry], wanted: Option<&str>, text: &str| {
+            let e = select(entries, wanted).unwrap_err().to_string();
+            assert!(e.contains(text), "{e}");
+        };
+        let only = [main.clone()];
+        assert_eq!(select(&only, None).unwrap(), Some(&main));
+        // Neither the order nor the registered file decides.
+        for two in [
+            [main.clone(), tool.clone()],
+            [tool.clone(), main.clone()],
+            [main.clone(), bad.clone()],
+            [bad.clone(), main.clone()],
+        ] {
+            assert_eq!(select(&two, None).unwrap(), None);
+            assert_eq!(select(&two, Some(&main.id)).unwrap(), Some(&main));
+        }
+        // One that cannot be started is only found to say why.
+        let both = [main, bad.clone()];
+        assert_eq!(select(&both, Some(&bad.id)).unwrap(), Some(&bad));
+        let none = [bad.clone(), bad.clone()];
+        assert_eq!(select(&none, None).unwrap(), Some(&bad));
+        // It was removed while the user was choosing.
+        fails(&both, Some(&tool.id), "重新点击");
+        fails(&[], None, "没有登记此应用的入口");
+        fails(&[], Some(ID), "没有登记此应用的入口");
     }
 
     /// The update can come after every check, so the rule has to cover the next
@@ -271,11 +373,6 @@ mod tests {
     #[test]
     fn only_a_rule_for_all_versions_may_start_by_id() {
         let scope = r"C:\Program Files\WindowsApps\A.B_";
-        let state = |scope: &str| Snapshot {
-            paths: vec![OLD.into()],
-            scopes: vec![scope.into()],
-            ..Default::default()
-        };
         let all = state(scope);
         assert!(follows_updates(OLD, &all));
         assert!(all.contains(&format!(r"{NEW}\renamed\other.exe")));
@@ -283,7 +380,7 @@ mod tests {
         let exact = state("");
         assert!(exact.contains(OLD) && !follows_updates(OLD, &exact));
         let mut ran = false;
-        let e = launch_after(OLD, &exact, || ran = true).unwrap_err();
+        let e = launch_after(OLD, None, &exact, || ran = true).unwrap_err();
         assert!(!ran && e.to_string() == ONE_VERSION);
         // A rule of another program says nothing about this one.
         let other = Snapshot {
@@ -298,43 +395,60 @@ mod tests {
     #[test]
     fn the_installed_version_has_to_be_protected_and_free() {
         let scope = r"C:\Program Files\WindowsApps\A.B_";
-        let mut state = Snapshot {
-            paths: vec![OLD.into()],
-            scopes: vec![scope.into()],
-            ..Default::default()
+        let all = state(scope);
+        // Other programs of the package count as well, whatever their names.
+        for exe in [r"bin\main.exe", r"bin\renamed.exe", "tool.exe"] {
+            let exe = format!(r"{NEW}\{exe}");
+            assert_eq!(refusal(OLD, ID, &exe, &all), None);
+        }
+        let exe = format!(r"{NEW}\bin\main.exe");
+        let fails = |id: &str, exe: &str, state: &Snapshot, text: &str| {
+            let reason = refusal(OLD, id, exe, state).expect("it would start");
+            assert!(reason.contains(text), "{reason}");
         };
-        let entries = [entry("App", r"bin\main.exe")];
-        let id = "A.B_0123456789abc!App";
-        assert_eq!(resolve(OLD, NEW, &entries, &state).unwrap(), id);
-        let fails = |entries: &[Entry], state: &Snapshot, text: &str| {
-            let e = resolve(OLD, NEW, entries, state).unwrap_err().to_string();
-            assert!(e.contains(text), "{e}");
-        };
-        state.waiting = vec![0];
-        fails(&entries, &state, "尚未获得授权");
-        state.waiting.clear();
-        state.unconfirmed = vec![0];
-        fails(&entries, &state, "尚未获得授权");
-        state.unconfirmed.clear();
-        // Another disk, where the rule does not apply.
-        let moved = NEW.replace("C:", "D:");
-        assert!(resolve(OLD, &moved, &entries, &state).is_err());
-        fails(&[entry("App", "")], &state, "无法确认应用的标识");
+        let mut held = all.clone();
+        held.waiting = vec![0];
+        fails(ID, &exe, &held, "尚未获得授权");
+        held.waiting.clear();
+        held.unconfirmed = vec![0];
+        fails(ID, &exe, &held, "尚未获得授权");
+        // Another disk, where the rule does not apply, and another package.
+        for other in [
+            exe.replace("C:", "D:"),
+            exe.replace("A.B_", "A.B2_"),
+            r"C:\Apps\Tool\main.exe".into(),
+        ] {
+            fails(ID, &other, &all, "不在保护范围内");
+        }
+        fails(ID, &exe, &state(""), "不在保护范围内");
+        fails(ID, "", &all, "无法确认它启动的程序");
         for id in [
-            "Other_0123456789abc!App",
             "A.B_0123456789abc",
+            "A.B_0123456789abc!",
             r"A.B_0123456789abc!a\b",
         ] {
-            let bad = Entry {
-                id: id.into(),
-                exe: r"bin\main.exe".into(),
-            };
-            fails(&[bad], &state, "无法确认应用的标识");
+            fails(id, &exe, &all, "无法确认应用的标识");
         }
-        fails(
-            &[entry("A", "a.exe"), entry("B", "b.exe")],
-            &state,
-            "多个入口",
-        );
+    }
+
+    #[test]
+    fn only_a_file_that_exists_in_its_real_folder_is_confirmed() {
+        let dir = std::env::temp_dir().join(format!("TL package {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join(r"bin\Main.exe"), "").unwrap();
+        std::fs::write(dir.with_extension("exe"), "").unwrap();
+        let folder = dir.to_str().unwrap();
+        let found = real_file(folder, r"bin\main.exe").unwrap();
+        assert!(lower(&found).ends_with(r"\bin\main.exe") && !found.starts_with(r"\\?\"));
+        for missing in ["", "bin", "gone.exe"] {
+            assert_eq!(real_file(folder, missing), None, "{missing}");
+        }
+        // The way out of the folder is not part of the path any more.
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let outside = real_file(folder, &format!(r"..\{name}.exe")).unwrap();
+        assert!(!outside.contains(".."));
+        assert!(!scope::contains(&format!(r"{folder}\"), &outside));
+        std::fs::remove_file(dir.with_extension("exe")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

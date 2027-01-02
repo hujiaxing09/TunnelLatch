@@ -311,12 +311,38 @@ kind = 53
     Restart-Service TunnelLatch
     Expect $alias blocked 'package after a service restart'
     Write-Host (Ctl status)
-    Update-Package (New-Package $name $publisher 4 tlupdate -Twin)
-    $package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
-    Launch $rule -Refused 'entries' -Scope $scope -What 'two entries with the same program'
-    Update-Package (New-Package $name $publisher 5 tlupdate)
-    $package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
-    Launch $rule "$($package.InstallLocation)\main.exe" -Scope $scope -What 'version 5 has one entry again'
+
+    Write-Host 'Entries in the Start menu'
+    function Update-Entries([int] $version, [hashtable[]] $entries) {
+        Update-Package (New-Package $name $publisher $version tlupdate $entries)
+        $script:package = Get-AppxPackage $name | Where-Object Publisher -eq $publisher
+        $script:main = "$($package.InstallLocation)\main.exe"
+        $script:tool = "$($package.InstallLocation)\child\tlprobe.exe"
+    }
+    $title = 'TunnelLatch update test'
+    Update-Entries 4 @{ Id = 'App' }, @{ Id = 'Twin'; Logo = 'Blue.png' }
+    Launch $rule $main -Scope $scope -Offers "App=$title=red", "Twin=$title=blue" -Pick Twin -What 'two entries that only differ in their ID'
+    $entries = @{ Id = 'App'; Title = 'Update viewer' },
+        @{ Id = 'Tool'; Title = 'Update tool'; Exe = 'child\tlprobe.exe'; Logo = 'Blue.png' },
+        @{ Id = 'Inner'; Title = 'Update helper'; Hidden = $true }
+    $offers = 'App=Update viewer=red', 'Tool=Update tool=blue'
+    Update-Entries 5 $entries
+    Launch $rule $main -Scope $scope -Offers $offers -Pick App -What 'the first of two entries, a hidden one is not offered'
+    Launch $rule $tool -Scope $scope -Offers $offers -Pick Tool -What 'the second of two entries'
+    # The interface belongs to another user than the desktop. Only the icons of
+    # somebody else cannot be read.
+    $other = New-Administrator
+    Launch $rule $tool -Scope $scope -Offers ($offers -replace '=\w+$', '=none') -Pick Tool -As $other -What 'the second of two entries, by another administrator'
+    $next = New-Package $name $publisher 6 tlupdate $entries
+    Launch $rule ($tool -replace '_5\.0\.0\.0_', '_6.0.0.0_') -Scope $scope -Offers $offers -Pick Tool -Update $next -What 'an entry that is updated after it was chosen'
+    Expect $alias blocked 'version 6, which came after the choice,'
+    Update-Entries 7 @{ Id = 'App'; Hidden = $true }, @{ Id = 'Tool'; Title = 'Update tool'; Exe = 'child\tlprobe.exe' }
+    Launch $rule $tool -Scope $scope -Pick Tool -What 'the only entry, not the hidden one of the registered program'
+    Launch $rule $tool -Scope $scope -Pick Tool -As $other -What 'the only entry, by another administrator'
+    Update-Entries 8 @{ Id = 'App'; Hidden = $true }
+    Launch $rule $main -Refused 'hidden' -Scope $scope -What 'nothing but a hidden entry'
+    Update-Entries 9 @{ Id = 'App' }
+    Launch $rule $main -Scope $scope -Pick App -What 'version 9 has one entry again'
 
     Write-Host 'Removing the protection'
     $null = Ctl disable
@@ -334,6 +360,7 @@ kind = 53
     }
     $listener.Stop()
     Remove-TestPackages
+    Remove-Administrator
     Remove-Item -Recurse -Force -LiteralPath $work
     Remove-Item -Recurse -Force -LiteralPath $home_
 }

@@ -61,16 +61,20 @@ function Back([string] $what, [scriptblock] $how = {}) {
 }
 function Show-ByMenu([string] $what) { Back $what { Choose-Entry $ui 0 } }
 function Show-ByIcon([string] $what) { Back $what { Click-Icon $ui } }
+# Percent of one core.
+function Get-Load([double] $seconds) {
+    $ui.Refresh()
+    $before = $ui.TotalProcessorTime
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Milliseconds (1000 * $seconds)
+    $ui.Refresh()
+    100 * ($ui.TotalProcessorTime - $before).TotalMilliseconds / $clock.ElapsedMilliseconds
+}
 # It reads the state and the processes every few seconds, which takes little. The
 # last frames while a window goes away do not count.
 function Check-Idle([string] $what, [int] $seconds = 4) {
     Start-Sleep 3
-    $ui.Refresh()
-    $before = $ui.TotalProcessorTime
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    Start-Sleep $seconds
-    $ui.Refresh()
-    $load = 100 * ($ui.TotalProcessorTime - $before).TotalMilliseconds / $clock.ElapsedMilliseconds
+    $load = Get-Load $seconds
     Check ($load -lt 10) ('{0}  leaves the processor alone, {1:n1}% of a core' -f $what, $load)
 }
 function Get-Usage {
@@ -208,7 +212,14 @@ kind = 53
     Write-Host 'A listed program that is at work'
     Add-Type -OutputAssembly "$home_\TLBusy.exe" -OutputType ConsoleApplication @'
 class TLBusy {
-    static void Main() {
+    static void Main(string[] args) {
+        if (args.Length > 0) {
+            // A group of processes that have nothing to do.
+            var start = new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "0");
+            start.UseShellExecute = false;
+            for (int i = int.Parse(args[0]); i > 0; i--) System.Diagnostics.Process.Start(start);
+            System.Threading.Thread.Sleep(-1);
+        }
         var random = new System.Random();
         while (true) {
             int work = random.Next(5, 90);
@@ -236,6 +247,35 @@ class TLBusy {
     Check-Idle 'another page' 12
     $busy.Kill()
     $busy.WaitForExit()
+
+    Write-Host 'Groups of processes that open and close'
+    $group = Start-Process "$home_\TLBusy.exe" 20 -PassThru -WindowStyle Hidden
+    Check (Wait-For { @(Get-Process TLBusy).Count -eq 21 }) 'a program with 20 more processes runs'
+    Open-Page 177
+    Start-Sleep 3
+    # The row of the main process, which is the only group.
+    function Switch-Group { $r = [TLDesktop]::Place((Get-Main $ui)); [TLDesktop]::Click($r.Left + 430, $r.Top + 31 + 230, $false) }
+    foreach ($what in 'opens', 'closes') {
+        Check (Test-Step { $script:before = [TLDesktop]::Look((Get-Main $ui)); Switch-Group; Start-Sleep 1 } { Test-Change 0.02 }) "the group $what"
+    }
+    Switch-Group
+    Start-Sleep 1
+    # New numbers draw the page, but not more often than every 4 seconds. If the
+    # group still moved, there would be no rest in between.
+    $loads = foreach ($n in 1..6) { Get-Load 1.5 }
+    $rest = ($loads | Measure-Object -Minimum).Minimum
+    Check ($rest -lt 10) ('an open group leaves the processor alone between two updates, {0} % of a core' -f (($loads | ForEach-Object { '{0:n1}' -f $_ }) -join ' '))
+    $start = Get-Usage
+    foreach ($n in 1..40) { Switch-Group; Start-Sleep -Milliseconds 400 }
+    Start-Sleep 2
+    $end = Get-Usage
+    Check ($end.Private -lt $start.Private + 8 -and $end.Handles -lt $start.Handles + 20) "40 changes take no more memory  $(Show-Usage $end), $(Show-Usage $start) before"
+    # It goes away in the middle of a movement.
+    Switch-Group
+    Hide 'window with a moving group'
+    Check-Idle 'window with a moving group'
+    Show-ByIcon 'window with a moving group'
+    Get-Process TLBusy | ForEach-Object { $_.Kill(); $_.WaitForExit() }
     $null = Ctl remove 2
     Set-Protection enable
     Open-Page 125

@@ -5,6 +5,8 @@ use tasks::{Detail, Service, Target, key};
 use tunnellatch::{network::Identity, policy::Snapshot};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+const WINDOWS: &str = r"c:\windows";
+
 fn fixture() -> Panel {
     let adapter = Adapter {
         identity: Identity {
@@ -68,21 +70,23 @@ fn fixture() -> Panel {
             (key(p), detail)
         })
         .collect();
+    let policy = Snapshot {
+        enabled: true,
+        granted: true,
+        interface: Some(adapter.identity.clone()),
+        paths,
+        ..Default::default()
+    };
     p.receive(
         Update {
             reply: None,
             report: Report {
                 installed: true,
+                owners: owner::read(&groups, &policy, WINDOWS),
                 groups: Some(groups),
                 details,
                 unreadable: Vec::new(),
-                policy: Some(Snapshot {
-                    enabled: true,
-                    granted: true,
-                    interface: Some(adapter.identity.clone()),
-                    paths,
-                    ..Default::default()
-                }),
+                policy: Some(policy),
                 adapters: Some(vec![adapter]),
                 error: String::new(),
             },
@@ -90,6 +94,32 @@ fn fixture() -> Panel {
         None,
     );
     p
+}
+
+/// Every text on the screen and its color.
+fn texts(output: FullOutput) -> Vec<(String, Color32)> {
+    let text = |shape| match shape {
+        Shape::Text(text) => {
+            let color = text.galley.job.sections[0].format.color;
+            Some((text.galley.job.text.clone(), color))
+        }
+        _ => None,
+    };
+    let shapes = output.shapes.into_iter();
+    shapes.filter_map(|s| text(s.shape)).collect()
+}
+
+/// What a window of this size shows, once it has measured itself.
+fn look(ctx: &Context, panel: &mut Panel, size: Vec2) -> Vec<(String, Color32)> {
+    let mut shown = Vec::new();
+    for _ in 0..3 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        shown = texts(ctx.run(input, |ctx| panel.draw(ctx)));
+    }
+    shown
 }
 
 fn only(process: Process) -> Target {
@@ -269,13 +299,6 @@ fn short_dialog_can_grow_and_fit_after_resize() {
     assert!(tall > short + 100., "{short} -> {tall}");
     assert!(measure(Dialog::Source(a), id, vec2(1080., 720.)) > tall);
     measure(Dialog::Adapter, Id::new("adapters"), size);
-    let paths: Vec<_> = (0..40)
-        .map(|n| format!(r"C:\Apps\Browser\tool{n}.exe"))
-        .collect();
-    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
-    let list = children::Children::new(r"c:\apps\browser\browser.exe", &paths);
-    let id = Id::new(("children", &list.root));
-    measure(Dialog::Children(list), id, size);
     let edit = loopback::Edit::new(
         r"C:\App\main.exe",
         vec!["child.exe".into()],
@@ -286,64 +309,170 @@ fn short_dialog_can_grow_and_fit_after_resize() {
     // The whole path stays readable without squeezing the dialog.
     let mut main = only(fixture().report.groups.unwrap().remove(0).main);
     let id = Id::new(("end", main.process.pid));
-    let short = measure(Dialog::End(main.clone()), id, size);
+    let short = measure(Dialog::End(main.clone(), None), id, size);
     main.process.path = format!(r"C:\{}\tool.exe", "VeryLongFolderName".repeat(10));
-    assert!(measure(Dialog::End(main.clone()), id, size) > short + 20.);
+    assert!(measure(Dialog::End(main.clone(), None), id, size) > short + 20.);
     let id = Id::new(("process", main.process.pid));
-    measure(Dialog::Process(main), id, size);
+    measure(Dialog::Process(main, None), id, size);
 }
 
 #[test]
-fn bulk_add_lists_every_image_and_submits_only_the_checked_ones() {
+fn a_closed_group_tells_what_is_outside_and_programs_join_one_by_one() {
     let mut panel = fixture();
-    let policy = panel.report.policy.as_mut().unwrap();
-    policy.enabled = false;
-    // Its folder is shared, so there is nothing to choose.
-    let root = r"C:\Program Files\editor.exe";
-    panel.plan_app(root);
-    assert!(matches!(panel.next.take(), Some(Action::Edit(cmd)) if cmd == format!("add {root}")));
     let ctx = Context::default();
     style::fonts(&ctx).unwrap();
     panel.page = Page::Processes;
-    frame(&ctx, &mut panel, vec![]);
     let group = &mut panel.report.groups.as_mut().unwrap()[0];
     let mut helper = group.others[0].clone();
     helper.pid += 1;
-    helper.path = tunnellatch::wfp::lower(&helper.path);
-    group.others.push(helper.clone());
-    helper.pid += 1;
     helper.path = r"C:\Other\Renderer.exe".into();
     group.others.push(helper);
-    let main = panel.report.groups.as_ref().unwrap()[0].main.clone();
-    click_row(&ctx, &mut panel, &main, "join-all");
-    // The first click only opens the list. Foreign folders start unchecked.
-    assert!(panel.next.is_none());
-    let Some(Dialog::Children(list)) = &mut panel.dialog else {
-        panic!("no confirmation list");
-    };
-    assert_eq!(list.root, r"c:\apps\browser\browser.exe");
+    let group = group.clone();
+    let size = vec2(1080., 720.);
+    let count =
+        |list: &[(String, Color32)], text: &str| list.iter().filter(|(t, _)| t == text).count();
+    let closed = look(&ctx, &mut panel, size);
     assert_eq!(
-        list.items
-            .iter()
-            .map(|i| i.path.as_str())
-            .collect::<Vec<_>>(),
-        [r"D:\Shared Tools\Renderer.exe", r"C:\Other\Renderer.exe"]
+        (count(&closed, "2 个在范围外"), count(&closed, "加入保护")),
+        (1, 0)
     );
-    assert!(list.selected().is_empty());
-    let id = Id::new(("children", &list.root));
-    for _ in 0..3 {
-        frame(&ctx, &mut panel, vec![]);
+    assert!(!closed.iter().any(|(t, _)| t.contains("一键")));
+    click_row(&ctx, &mut panel, &group.main, "row");
+    let open = look(&ctx, &mut panel, size);
+    assert_eq!(count(&open, "加入保护"), 2);
+    for p in &group.others {
+        click_row(&ctx, &mut panel, p, "join");
+        assert!(panel.dialog.is_none());
+        let command = format!("add-children {}|{}", group.main.path, p.path);
+        assert!(matches!(panel.next.take(), Some(Action::Batch(cmd)) if cmd == command));
     }
-    let area = ctx.memory(|m| m.area_rect(id).unwrap());
-    let submit = area.right_bottom() - vec2(24. + 55., 24. + 18.);
-    click(&ctx, &mut panel, submit);
-    assert!(panel.next.is_none() && panel.dialog.is_some());
-    // Tick the second row, which sits directly above the footer.
-    click(&ctx, &mut panel, area.center_bottom() - vec2(0., 24. + 80.));
-    click(&ctx, &mut panel, submit);
-    assert!(panel.dialog.is_none());
-    assert!(matches!(panel.next.take(), Some(Action::Batch(cmd))
-        if cmd == r"add-children C:\Apps\Browser\Browser.exe|C:\Other\Renderer.exe"));
+}
+
+#[test]
+fn a_program_in_a_shared_folder_is_added_by_its_path() {
+    let mut panel = fixture();
+    panel.report.policy.as_mut().unwrap().enabled = false;
+    let root = r"C:\Program Files\editor.exe";
+    panel.plan_app(root);
+    assert!(matches!(panel.next.take(), Some(Action::Edit(cmd)) if cmd == format!("add {root}")));
+}
+
+#[test]
+fn the_list_names_scope_and_loopback_in_plain_text() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = grouped_fixture();
+    let s = panel.report.policy.as_mut().unwrap();
+    let root = s.paths[0].clone();
+    s.scopes = vec![String::new(); s.paths.len()];
+    s.scopes[1] = r"D:\工作目录\测试程序 A\".into();
+    s.loopback = ["8080,9000", "compatible", "strict", "strict", "443"]
+        .map(|mode| mode.parse().unwrap())
+        .into();
+    s.loopback_granted = true;
+    panel.expanded_families.insert(root.clone());
+    let shown = look(&ctx, &mut panel, vec2(1500., 1000.));
+    let dim = style::Colors::new(false).dim;
+    for text in [
+        format!("本机回环 自定义  ·  仅此路径  ·  {root}"),
+        r"本机回环 兼容  ·  D:\工作目录\测试程序 A\*".into(),
+        r"本机回环 严格  ·  仅此路径  ·  C:\Program Files\TunnelLatch\tlprobe.exe".into(),
+        r"本机回环 自定义  ·  D:\Shared Tools\Renderer.exe".into(),
+    ] {
+        let found = shown.contains(&(text.clone(), dim));
+        assert!(found, "{text} not in {shown:#?}");
+    }
+    for (text, _) in &shown {
+        for gone in ["8080", "443", "更新后仍受保护"] {
+            assert!(!text.contains(gone), "{text}");
+        }
+    }
+    // The number of wider rules is still said above the list.
+    let risk = "3 条规则可访问本机回环";
+    assert!(shown.iter().any(|(t, _)| t.contains(risk)));
+}
+
+/// Where the second group is in every frame of 1/60 s, as long as the window
+/// asks for more of them.
+fn play(ctx: &Context, panel: &mut Panel, time: &mut f64) -> Vec<f32> {
+    let below = panel.report.groups.as_ref().unwrap()[1].main.clone();
+    let mut tops = Vec::new();
+    loop {
+        *time += 1. / 60.;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 720.))),
+            time: Some(*time),
+            ..Default::default()
+        };
+        let mut top = f32::NAN;
+        let output = ctx.run(input, |ctx| {
+            panel.draw(ctx);
+            // Afterwards it would be the position in the frame before.
+            if let Some(next) = ctx.read_response(monitor::row_id(&below, "row")) {
+                top = next.rect.top();
+            }
+        });
+        tops.push(top);
+        if !output.viewport_output[&ViewportId::ROOT]
+            .repaint_delay
+            .is_zero()
+        {
+            return tops;
+        }
+        assert!(tops.len() < 60, "it never comes to rest");
+    }
+}
+
+#[test]
+fn groups_fold_smoothly_and_then_nothing_is_drawn() {
+    for motion in [true, false] {
+        let ctx = Context::default();
+        style::fonts(&ctx).unwrap();
+        let mut panel = fixture();
+        (panel.page, panel.motion) = (Page::Processes, motion);
+        // A program that exists has an icon, which is drawn as soon as another
+        // thread has loaded it.
+        let groups = panel.report.groups.as_mut().unwrap();
+        groups.retain(|g| !g.root.ends_with("chrome.exe"));
+        for p in groups.iter().flat_map(|g| g.others.iter().chain([&g.main])) {
+            assert!(!std::path::Path::new(&p.path).exists(), "{}", p.path);
+        }
+        let root = groups[0].root.clone();
+        let child = groups[0].others[0].clone();
+        let mut time = 0.;
+        let closed = *play(&ctx, &mut panel, &mut time).last().unwrap();
+        for open in [true, false, true] {
+            if open {
+                panel.expanded.insert(root.clone());
+            } else {
+                panel.expanded.remove(&root);
+            }
+            let before = time;
+            let tops = play(&ctx, &mut panel, &mut time);
+            // The last one confirms that nothing else is to be drawn.
+            let moving = time - before - 1. / 60.;
+            let end = *tops.last().unwrap();
+            assert_eq!(end, if open { closed + 56. } else { closed });
+            if motion {
+                assert!((0.12..=0.18).contains(&moving), "{moving} s");
+                let forth = |w: &[f32]| if open { w[0] <= w[1] } else { w[0] >= w[1] };
+                assert!(tops.windows(2).all(forth), "{tops:?}");
+                let between = |y: &&f32| **y > closed && **y < closed + 56.;
+                assert!(tops.iter().filter(between).count() > 5, "{tops:?}");
+            } else {
+                assert!(tops.len() <= 2 && tops[0] == end, "{tops:?}");
+            }
+            assert_eq!(play(&ctx, &mut panel, &mut time), [end], "still moving");
+            let row = ctx.read_response(monitor::row_id(&child, "row"));
+            assert_eq!(row.is_some(), open);
+        }
+        // Changes of a search are no reason to move.
+        for query in ["renderer", "", "nothing", ""] {
+            panel.query = query.into();
+            let frames = play(&ctx, &mut panel, &mut time).len();
+            assert!(frames <= 2, "{query}: {frames} frames");
+        }
+    }
 }
 
 #[test]
@@ -394,6 +523,8 @@ fn grouped_fixture() -> Panel {
     policy.paths.swap(0, 2);
     policy.paths.push(child.clone());
     policy.families.insert(group.main.path.clone(), vec![child]);
+    let groups = panel.report.groups.as_ref().unwrap();
+    panel.report.owners = owner::read(groups, policy, WINDOWS);
     panel
 }
 
@@ -448,7 +579,7 @@ fn protection_groups_collapse_after_add_and_toggle_independently() {
     panel.receive(
         Update {
             report,
-            reply: Some(Ok(String::new())),
+            reply: Some(Ok(Reply::Done(String::new()))),
         },
         None,
     );
@@ -700,11 +831,9 @@ fn an_unavailable_launch_looks_blocked_and_says_why() {
             let output = ctx.run(input, |ctx| panel.draw(ctx));
             cursor = output.platform_output.cursor_icon;
             shown.clear();
-            for shape in output.shapes {
-                if let Shape::Text(text) = shape.shape {
-                    shown.push_str(text.galley.text());
-                    shown.push('\n');
-                }
+            for (text, _) in texts(output) {
+                shown.push_str(&text);
+                shown.push('\n');
             }
         }
         (cursor, shown)
@@ -764,7 +893,7 @@ fn enter_confirms_only_harmless_dialogs_and_f5_refreshes() {
     );
     assert!(panel.dialog.is_none());
     let main = panel.report.groups.as_ref().unwrap()[0].main.clone();
-    panel.dialog = Some(Dialog::End(only(main)));
+    panel.dialog = Some(Dialog::End(only(main), None));
     assert!(press(&mut panel, Key::Enter).is_none());
     assert!(press(&mut panel, Key::F5).is_none());
     assert!(panel.dialog.is_some());
@@ -820,7 +949,7 @@ fn enter_never_confirms_danger_even_with_the_button_focused() {
             &|| edit(format!("remove-family {path}|C:\\child.exe")),
             true,
         ),
-        (&|| Dialog::End(main.clone()), true),
+        (&|| Dialog::End(main.clone(), None), true),
         (&|| edit(format!("add {path}")), false),
         (&|| edit("select id auto".into()), false),
     ];
@@ -948,11 +1077,11 @@ fn process_groups_expand_independently_and_actions_target_one_row() {
     frame(&ctx, &mut panel, vec![]);
     // A program outside the rules is still part of the application.
     click_row(&ctx, &mut panel, child, "end");
-    assert!(matches!(panel.dialog.take(), Some(Dialog::End(t)) if t.process.pid == 9042));
+    assert!(matches!(panel.dialog.take(), Some(Dialog::End(t, _)) if t.process.pid == 9042));
     click_row(&ctx, &mut panel, main, "row");
     assert!(panel.expanded.is_empty());
     click_row(&ctx, &mut panel, main, "end");
-    assert!(matches!(panel.dialog, Some(Dialog::End(ref t)) if t.process.pid == 8012));
+    assert!(matches!(panel.dialog, Some(Dialog::End(ref t, _)) if t.process.pid == 8012));
     assert!(panel.next.is_none());
 }
 
@@ -991,11 +1120,12 @@ fn a_service_is_stopped_and_what_must_stay_cannot_be_ended() {
                     process: p.clone(),
                     service: Some(agent.clone()),
                 };
-                let Dialog::End(target) = dialog else {
+                let Dialog::End(target, owner) = dialog else {
                     panic!("another dialog");
                 };
                 assert_eq!(Action::End(target.clone()).verb(), "停止服务");
                 assert_eq!(target, wanted);
+                assert_eq!(owner.unwrap().app, p.path);
             } else if by_key.is_some() {
                 assert_eq!(panel.notice.take().unwrap().1, "多个服务共用");
             }
@@ -1006,6 +1136,177 @@ fn a_service_is_stopped_and_what_must_stay_cannot_be_ended() {
     panel.report.details.clear();
     click_row(&ctx, &mut panel, service, "end");
     assert!(panel.dialog.is_none() && panel.next.is_none());
+}
+
+const PACKAGE: &str = r"C:\Program Files\WindowsApps\Vendor.Suite_2.0.0.0_x64__0123456789abc";
+
+fn choice() -> package::Choice {
+    let entry = |app: &str, title: &str, exe: &str, refusal: Option<&str>| package::Entry {
+        id: format!("Vendor.Suite_0123456789abc!{app}"),
+        title: title.into(),
+        exe: match exe {
+            "" => String::new(),
+            exe => format!(r"{PACKAGE}\{exe}"),
+        },
+        refusal: refusal.map(str::to_owned),
+    };
+    package::Choice {
+        path: format!(r"{PACKAGE}\Viewer.exe"),
+        entries: vec![
+            entry("Viewer", "Vendor 查看器", "Viewer.exe", None),
+            entry("Editor", "Vendor 编辑器", r"bin\Editor.exe", None),
+            entry("Web", "Vendor Web", "", Some("无法确认它启动的程序")),
+        ],
+    }
+}
+
+#[test]
+fn several_entries_are_a_question_that_only_a_choice_answers() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    panel.busy = true;
+    let ask = |panel: &mut Panel| {
+        let update = Update {
+            report: panel.report.clone(),
+            reply: Some(Ok(Reply::Choose(choice()))),
+        };
+        panel.receive(update, None);
+    };
+    ask(&mut panel);
+    assert!(!panel.busy && panel.next.is_none());
+    let shown = look(&ctx, &mut panel, vec2(1080., 720.));
+    for text in [
+        "Vendor 查看器",
+        "Vendor 编辑器",
+        "Vendor Web",
+        "Viewer  ·  Viewer.exe",
+        "Editor  ·  Editor.exe",
+        "Web  ·  无法确认它启动的程序",
+    ] {
+        assert!(shown.iter().any(|(t, _)| t == text), "{text}");
+    }
+    let row = |ctx: &Context, n: usize| {
+        let id = Id::new(("entry", &choice().entries[n].id));
+        ctx.read_response(id).unwrap()
+    };
+    // No key answers by itself, and the one that cannot start stays.
+    for key in [Key::Enter, Key::Space] {
+        key_press(&ctx, &mut panel, key, Modifiers::NONE);
+        assert!(panel.next.is_none() && panel.dialog.is_some());
+    }
+    click(&ctx, &mut panel, row(&ctx, 2).rect.center());
+    assert!(panel.next.is_none() && panel.dialog.is_some());
+    let wanted = choice().entries[1].id.clone();
+    for by_key in [false, true] {
+        settle(&ctx, &mut panel);
+        if by_key {
+            row(&ctx, 1).request_focus();
+            key_press(&ctx, &mut panel, Key::Enter, Modifiers::NONE);
+        } else {
+            click(&ctx, &mut panel, row(&ctx, 1).rect.center());
+        }
+        assert!(panel.dialog.is_none());
+        let Some(Action::Launch(path, Some(id))) = panel.next.take() else {
+            panic!("nothing was chosen");
+        };
+        assert_eq!((path, &id), (choice().path, &wanted));
+        ask(&mut panel);
+    }
+    // Leaving it starts nothing. Nothing can be chosen while something runs.
+    panel.busy = true;
+    settle(&ctx, &mut panel);
+    click(&ctx, &mut panel, row(&ctx, 1).rect.center());
+    assert!(panel.next.is_none());
+    key_press(&ctx, &mut panel, Key::Escape, Modifiers::NONE);
+    assert!(panel.dialog.is_none() && panel.next.is_none());
+}
+
+#[test]
+fn rows_and_confirmations_say_whose_process_it_is() {
+    let ctx = Context::default();
+    style::fonts(&ctx).unwrap();
+    let mut panel = fixture();
+    panel.page = Page::Processes;
+    let group = panel.report.groups.as_ref().unwrap()[0].clone();
+    let (main, child) = (&group.main, &group.others[0]);
+    let agent = Service {
+        name: "VendorAgent".into(),
+        title: "远程维护代理".into(),
+        own: true,
+    };
+    let details = &mut panel.report.details;
+    details.get_mut(&key(child)).unwrap().services = vec![agent.clone()];
+    panel.expanded.insert(group.root.clone());
+    let size = vec2(1500., 900.);
+    let c = style::Colors::new(false);
+    let shown = look(&ctx, &mut panel, size);
+    for (text, color) in [
+        ("Renderer.exe", c.fg),
+        ("所属 Browser.exe", c.dim),
+        (
+            r"PID 9042  ·  服务 远程维护代理  ·  D:\Shared Tools\Renderer.exe",
+            c.blue,
+        ),
+        ("主程序", c.dim),
+    ] {
+        assert!(
+            shown.contains(&(text.into(), color)),
+            "{text} in {shown:#?}"
+        );
+    }
+    assert!(!shown.iter().any(|(t, _)| t == "归属未知"));
+    // The smallest window has less room, but leaves none of it out.
+    let small = look(&ctx, &mut panel, vec2(830., 540.));
+    for (text, color) in [
+        ("Renderer.exe", c.fg),
+        ("PID 9042  ·  服务 远程维护代理", c.blue),
+        ("所属 Browser.exe", c.dim),
+    ] {
+        assert!(
+            small.contains(&(text.into(), color)),
+            "{text} in {small:#?}"
+        );
+    }
+    click_row(&ctx, &mut panel, child, "end");
+    let shown = look(&ctx, &mut panel, size);
+    let Some(Dialog::End(target, owner)) = panel.dialog.take() else {
+        panic!("no confirmation");
+    };
+    assert_eq!(target.service, Some(agent));
+    let facts = panel.facts(&target, owner.as_ref());
+    assert_eq!(
+        facts
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("程序", "Renderer.exe"),
+            ("服务", "远程维护代理（VendorAgent）"),
+            ("PID", "9042"),
+            ("父进程", "Browser.exe（PID 8012）"),
+            ("会话", "1，桌面"),
+            ("完整路径", child.path.as_str()),
+            ("所属应用", "Browser.exe"),
+            ("主程序", main.path.as_str()),
+            ("归属依据", "由它的进程 Browser.exe（PID 8012）启动"),
+        ]
+    );
+    for (name, value) in &facts {
+        let has = |text: &str| shown.iter().any(|(t, _)| t == text);
+        assert!(has(name) && has(value), "{name} {value}");
+    }
+    // Whatever cannot be told is said, and nothing can be ended then.
+    panel.report.owners.remove(&key(child));
+    let shown = look(&ctx, &mut panel, size);
+    assert!(shown.contains(&("归属未知".into(), c.amber)));
+    click_row(&ctx, &mut panel, child, "end");
+    assert!(panel.dialog.is_none() && panel.next.is_none());
+    let row = ctx.read_response(monitor::row_id(child, "row")).unwrap();
+    row.request_focus();
+    key_press(&ctx, &mut panel, Key::Delete, Modifiers::NONE);
+    assert!(panel.dialog.is_none());
+    assert!(panel.notice.take().unwrap().1.contains("归属未知"));
 }
 
 #[test]
@@ -1048,7 +1349,7 @@ fn searching_and_sorting_keep_every_button_with_its_process() {
     assert!(top(&ctx, &browser).is_some() && top(&ctx, &probe).is_none());
     assert!(panel.expanded.is_empty());
     click_row(&ctx, &mut panel, &find(9042), "end");
-    assert!(matches!(panel.dialog, Some(Dialog::End(ref t)) if t.process.pid == 9042));
+    assert!(matches!(panel.dialog, Some(Dialog::End(ref t, _)) if t.process.pid == 9042));
 }
 
 #[test]
@@ -1088,11 +1389,12 @@ impl eframe::App for Gallery {
             "children",
             "adapter-many",
             "source-many",
-            "children-select",
+            "end-child",
             "loopback",
             "unknown",
             "blocked",
             "end",
+            "entries",
         ];
         if self.1 >= names.len() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1180,15 +1482,9 @@ impl eframe::App for Gallery {
                 }
                 12 => {
                     self.0.page = Page::Processes;
-                    self.0.dialog = Some(Dialog::Children(children::Children::new(
-                        r"c:\apps\browser\browser.exe",
-                        &[
-                            r"C:\Apps\Browser\crashpad.exe",
-                            r"C:\Program Files\nodejs\node.exe",
-                            r"D:\Shared Tools\Renderer.exe",
-                            r"C:\Windows\System32\cmd.exe",
-                        ],
-                    )));
+                    let child = self.0.report.groups.as_ref().unwrap()[0].others[0].clone();
+                    let owner = self.0.report.owners.get(&key(&child)).cloned();
+                    self.0.dialog = Some(Dialog::End(only(child), owner));
                 }
                 13 | 14 => {
                     self.0 = grouped_fixture();
@@ -1211,10 +1507,11 @@ impl eframe::App for Gallery {
                     s.reason = "所选网卡已断开".into();
                     self.0.report.adapters = Some(Vec::new());
                 }
+                17 => self.0.dialog = Some(Dialog::Launch(choice())),
                 16 => {
                     self.0.page = Page::Processes;
                     let main = self.0.report.groups.as_ref().unwrap()[0].main.clone();
-                    self.0.dialog = Some(Dialog::End(only(main)));
+                    self.0.dialog = Some(Dialog::End(only(main), None));
                 }
                 _ => {}
             }
